@@ -59,7 +59,7 @@ test("members, revenue, extra allowance, test flag and resend email", async () =
 
   let o = await (await call(env, "/admin/overview")).json();
   assert.equal(o.members.paying, 2); assert.equal(o.members.trialing, 1); assert.equal(o.members.off, 1);
-  assert.equal(o.revenue.monthly, Math.round((47 + 970 / 12) * 100) / 100);
+  assert.equal(o.revenue.monthly, Math.round((39 + 970 / 12) * 100) / 100);
   assert.deepEqual(o.members.byPlan.partner, { active: 0, trialing: 0, off: 1 });
 
   // Mark Pat as a test account: left out of the numbers.
@@ -80,7 +80,7 @@ test("members, revenue, extra allowance, test flag and resend email", async () =
   assert.deepEqual((await r.json()).bonus, { pd: 3, ai: 2, xray: 0 });
   const tok = (await (await call(env, "/admin/sign", { method: "POST", body: { id: "pro111aaa" } })).json()).token;
   const me = await (await call(env, "/auth/me", { origin: SITE, key: "", headers: { "X-Member-Token": tok } })).json();
-  assert.deepEqual(me.allowances, { pd: 5 + 3, ai: 3 + 2, xray: 0 });
+  assert.deepEqual(me.allowances, { valuations: 25 + 3 + 2, pd: 25 + 3 + 2, ai: 25 + 3 + 2, xray: 0 });
   r = await call(env, "/admin/member/bonus", { method: "POST", body: { id: "pro111aaa", pd: 0, ai: 0, xray: 0 } });
   assert.equal([...env.USAGE._m.keys()].some((k) => k.startsWith("bonus:")), false, "clearing removes it");
 
@@ -108,7 +108,7 @@ test("valuations list: the new log plus older ones from members' recent lists", 
 
 test("plans and prices", async () => {
   const d = await (await call(envNew(), "/admin/plans")).json();
-  assert.deepEqual(d.plans.map((p) => [p.id, p.monthly, p.annual]), [["trial", 0, 0], ["starter", 27, 270], ["pro", 47, 470], ["investor", 97, 970], ["partner", 197, 1970]]);
+  assert.deepEqual(d.plans.map((p) => [p.id, p.monthly, p.annual]), [["trial", 0, 0], ["starter", 19, 190], ["pro", 39, 390], ["investor", 97, 970], ["partner", 197, 1970]]);
   assert.equal(monthlyValue({ active: true, plan: "pro", status: "active" }), PLAN_PRICES.pro);
   assert.equal(monthlyValue({ active: true, plan: "pro", status: "active", test: true }), 0);
 });

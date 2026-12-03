@@ -85,12 +85,12 @@ test("sign up, create account with a password, sign in, use plan allowances, the
   res = await call(env, "/auth/me", { method: "GET", headers: { "X-Member-Token": d.token } });
   const me = await res.json();
   assert.equal(res.status, 200);
-  assert.deepEqual(me.allowances, { pd: 1, ai: 1, xray: 0 });
+  assert.deepEqual(me.allowances, { valuations: 2, pd: 2, ai: 2, xray: 0 });
   assert.equal(me.token, undefined, "a fresh 30-day token is not replaced");
 
   await hook(env, { contact_id: "abc123xyz", plan: "pro", status: "active" });
   res = await call(env, "/auth/me", { method: "GET", headers: { "X-Member-Token": d.token } });
-  assert.deepEqual((await res.json()).allowances, { pd: 5, ai: 3, xray: 0 });
+  assert.deepEqual((await res.json()).allowances, { valuations: 25, pd: 25, ai: 25, xray: 0 });
 
   await hook(env, { contact_id: "abc123xyz", status: "canceled" });
   res = await call(env, "/auth/me", { method: "GET", headers: { "X-Member-Token": d.token } });
@@ -166,4 +166,21 @@ test("admin can add a member by hand", async () => {
   const gm = (await g.json()).member;
   assert.equal(gm.plan, "partner");
   assert.equal(gm.pw, undefined);
+});
+
+test("one valuations allowance: HMO, commercial and renovation checks share it with Instant Valuations", async () => {
+  const env = { ...envNew(), ANTHROPIC_API_KEY: "k", PROPERTYDATA_API_KEY: "p" };
+  await hook(env, { contact_id: "shr111aaa", email: "s@example.com", plan: "starter", status: "active" });
+  const tok = (await (await call(env, "/admin/sign", { headers: { Authorization: "Bearer " + "a".repeat(40) }, body: { id: "shr111aaa" } })).json()).token;
+  const month = new Date().toISOString().slice(0, 7);
+  env.USAGE._m.set(`pdv:${month}:shr111aaa`, "5");
+  env.USAGE._m.set(`month:${month}:shr111aaa`, "2");
+  let st = await (await call(env, "/pd/status", { method: "GET", headers: { "X-Member-Token": tok } })).json();
+  assert.deepEqual([st.used, st.limit, st.left], [7, 8, 1], "Starter has 8, and checks count against them");
+  const me = await (await call(env, "/auth/me", { method: "GET", headers: { "X-Member-Token": tok } })).json();
+  assert.equal(me.used.valuations, 7);
+  env.USAGE._m.set(`pdv:${month}:shr111aaa`, "6");
+  const r = await call(env, "/hmo-check", { headers: { "X-Member-Token": tok }, body: {} });
+  assert.equal(r.status, 429, "a check is refused once Instant Valuations have used the allowance");
+  assert.match((await r.json()).error, /all 8 valuations/);
 });
