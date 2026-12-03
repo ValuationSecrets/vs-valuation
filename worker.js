@@ -1960,15 +1960,30 @@ async function handleAvmTest(env, url, cors) {
       return json({ tuning, areas, overall: avmSummary(rows), byType: Object.fromEntries(Object.entries(byType).map(([k, v]) => [k, avmSummary(v)])) }, 200, cors);
     }
     if (url.pathname === "/avm-test/repeat") {
-      // Repeat-sales check across every cached area (no credits).
-      const rows = [];
+      // Repeat-sales check across every cached area (no credits unless ?wide=N).
+      const rows = [], fetched = [];
+      const wide = Math.min(500, parseInt(url.searchParams.get("wide") || "0", 10) || 0);
       let cursor;
       do {
         const page = await env.USAGE.list({ prefix: "avmsold2:", cursor, limit: 1000 });
         for (const k of page.keys) {
-          const raw = await env.USAGE.get(k.name);
+          let raw = await env.USAGE.get(k.name);
           if (!raw) continue;
           const pc = pdPostcode(k.name.slice("avmsold2:".length));
+          if (wide && pc) {
+            // Test only: a wider pull of sold prices (1 credit per area, cached 30 days) to find more repeat sales.
+            const wkey = "avmsold5:" + pc.replace(" ", "");
+            raw = await env.USAGE.get(wkey);
+            if (!raw) {
+              try {
+                await new Promise((r) => setTimeout(r, 3000)); // stay under 12 calls per 30 seconds
+                const d = await pdGet(env, "sold-prices-per-sqf", { postcode: pc, points: String(wide) });
+                raw = JSON.stringify(((d.data && d.data.raw_data) || []).map((r) => ({ date: r.date, address: r.address, price: r.price, sqf: r.sqf, type: r.type, distance: r.distance, bedrooms: r.bedrooms, class: r.class, tenure: r.tenure })));
+                await env.USAGE.put(wkey, raw, { expirationTtl: PD_CACHE_TTL });
+              } catch (e) { fetched.push(pc + " failed: " + (e && e.message)); continue; }
+            }
+            fetched.push(pc + " " + JSON.parse(raw).length);
+          }
           const area = pc ? await pdGrowth(env, pdDistrict(pc), false) : null;
           rows.push(...avmRepeatSales(JSON.parse(raw), area, { minUplift: num("min"), calibration: tuning.calibration }));
         }
@@ -1976,7 +1991,7 @@ async function handleAvmTest(env, url, cors) {
       } while (cursor);
       const byType = {};
       for (const r of rows.filter((x) => x.kind === "refurb")) (byType[r.type] = byType[r.type] || []).push(r);
-      return json({ overall: avmRepeatSummary(rows), refurbByType: Object.fromEntries(Object.entries(byType).map(([k, v]) => [k, avmRepeatSummary(v).refurb])), rows: rows.map(({ kind, type, months, uplift, gdvErr, flipErr, asIsErr }) => ({ kind, type, months, uplift, gdvErr, flipErr, asIsErr })) }, 200, cors);
+      return json({ fetched, overall: avmRepeatSummary(rows), refurbByType: Object.fromEntries(Object.entries(byType).map(([k, v]) => [k, avmRepeatSummary(v).refurb])), rows: rows.map(({ kind, type, months, uplift, gdvErr, flipErr, asIsErr }) => ({ kind, type, months, uplift, gdvErr, flipErr, asIsErr })) }, 200, cors);
     }
     if (url.pathname === "/avm-test/summary") {
       const rows = [], areas = [];
