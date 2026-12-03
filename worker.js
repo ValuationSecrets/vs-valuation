@@ -79,7 +79,7 @@ export default {
       if (!originOk) return json({ error: "This website is not allowed to send X-Ray requests." }, 403, cors);
       return handleXray(request, env, url, cors);
     }
-    if (request.method === "GET" && (url.pathname === "/avm-test" || url.pathname === "/avm-test/summary" || url.pathname === "/avm-test/repeat")) {
+    if (request.method === "GET" && (url.pathname === "/avm-test" || url.pathname === "/avm-test/summary" || url.pathname === "/avm-test/repeat" || url.pathname === "/avm-test/vs-pd")) {
       if (env.AVM_TEST_OPEN !== "1" || !env.USAGE) return json({ error: "Not found" }, 404, cors);
       return handleAvmTest(env, url, cors);
     }
@@ -1989,6 +1989,45 @@ async function handleAvmTest(env, url, cors) {
       const byType = {};
       for (const r of rows) (byType[r.type] = byType[r.type] || []).push(r);
       return json({ tuning, areas, overall: avmSummary(rows), byType: Object.fromEntries(Object.entries(byType).map(([k, v]) => [k, avmSummary(v)])) }, 200, cors);
+    }
+    if (url.pathname === "/avm-test/vs-pd") {
+      // Head-to-head on real recent sales in one area: our value (earlier sales only) vs PropertyData's
+      // /valuation-sale (1 credit per sale, today's model, so it may already know the sale) vs the actual price.
+      const pc = pdPostcode(url.searchParams.get("postcode"));
+      if (!pc) return json({ error: "Please give a full postcode." }, 400, cors);
+      const n = Math.min(10, Math.max(1, parseInt(url.searchParams.get("n") || "5", 10) || 5));
+      const key = "avmtest:vspd:" + pc.replace(" ", "") + ":" + n;
+      const hit = await env.USAGE.get(key);
+      if (hit) return json(JSON.parse(hit), 200, cors);
+      const sold = await avmSold(env, pc);
+      const area = await pdGrowth(env, pdDistrict(pc), true);
+      const growthRate = avmGrowthRate(area);
+      const tests = sold.filter((r) => avmStandard(r) && avmType(r.type) && Number(r.sqf) >= 300 && Number(r.price) > 10000 && !isNaN(new Date(r.date)))
+        .sort((a, b) => String(b.date).localeCompare(String(a.date))).slice(0, n);
+      const rows = [];
+      for (const t of tests) {
+        const type = avmType(t.type);
+        const ours = avmValue({ subject: { type, sqft: Number(t.sqf), exclude: t.address }, sold, asOf: t.date, growthRate, condition: 3 });
+        const m = String(t.address || "").toUpperCase().match(/[A-Z]{1,2}[0-9][0-9A-Z]?\s*[0-9][A-Z]{2}/);
+        const salePc = (m && pdPostcode(m[0])) || pc;
+        let pd = null, pdErr = null;
+        try {
+          await new Promise((r) => setTimeout(r, 2600));
+          const d = await pdGet(env, "valuation-sale", { postcode: salePc, internal_area: String(Math.round(Number(t.sqf))), property_type: type, construction_date: "1914_2000", bedrooms: String(Math.min(5, Math.max(1, Number(t.bedrooms) || 3))), bathrooms: "1", finish_quality: "average", outdoor_space: type === "flat" ? "none" : "garden", off_street_parking: "0" });
+          const r = d.result || {};
+          pd = { estimate: Math.round(Number(r.estimate) || 0), confidence: r.confidence || null };
+        } catch (e) { pdErr = e && e.message; }
+        const price = Number(t.price);
+        rows.push({
+          address: t.address, date: t.date, type, sqft: Number(t.sqf), bedrooms: t.bedrooms || null, price,
+          ours: ours.ok ? ours.asIsValue : null, oursErr: ours.ok ? Math.round((ours.asIsValue / price - 1) * 1000) / 10 : null, oursConfidence: ours.ok ? ours.confidence : null,
+          gdv: ours.ok ? ours.refinanceValue : null, resale: ours.ok ? ours.resaleValue : null,
+          pd: pd && pd.estimate || null, pdErr: pd && pd.estimate ? Math.round((pd.estimate / price - 1) * 1000) / 10 : null, pdConfidence: pd && pd.confidence, pdFailed: pdErr,
+        });
+      }
+      const out = { postcode: pc, at: new Date().toISOString(), rows };
+      await env.USAGE.put(key, JSON.stringify(out), { expirationTtl: PD_CACHE_TTL });
+      return json(out, 200, cors);
     }
     if (url.pathname === "/avm-test/repeat") {
       // Repeat-sales check across every cached area (no credits unless ?wide=N).
