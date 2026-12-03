@@ -42,6 +42,19 @@ test("/pd/value adds the three AVM values when switched on", async () => {
   assert.equal(v.member, "member1"); assert.equal(v.postcode, "LS6 3HN"); assert.equal(v.saleValue, 240000); assert.equal(v.resaleValue, d.resaleValue);
 });
 
+test("/pd/value with AVM_V2=1 still returns the three values (v2 sets the level)", async () => {
+  const env = { USAGE: kv(), PROPERTYDATA_API_KEY: "x", ALLOWED_ORIGINS: "https://valuationsecrets.co.uk", MEMBER_SECRET: "s".repeat(40), AVM_ENABLED: "1", AVM_V2: "1" };
+  const tok = await memberToken(env);
+  const req = new Request("https://w/pd/value", { method: "POST", headers: { Origin: "https://valuationsecrets.co.uk", "X-Member-Token": tok, "content-type": "application/json" },
+    body: JSON.stringify({ postcode: "LS6 3HN", address: "1 Test Street", propertyType: "terraced_house", constructionDate: "pre_1914", internalAreaSqft: 1000, bedrooms: 3, bathrooms: 1, finishQuality: "average", outdoorSpace: "garden", parking: 0 }) });
+  const res = await worker.fetch(req, env, {});
+  const d = await res.json();
+  assert.equal(res.status, 200, JSON.stringify(d));
+  assert.ok(d.avm && d.avm.ok, JSON.stringify(d.avm));
+  assert.ok(d.avm.evidence.v2 && d.avm.evidence.v2.factor > 0, JSON.stringify(d.avm.evidence));
+  assert.ok(d.refinanceValue < d.resaleValue);
+});
+
 test("/avm-test is off unless AVM_TEST_OPEN=1, and returns no addresses", async () => {
   const env = { USAGE: kv(), PROPERTYDATA_API_KEY: "x" };
   let res = await worker.fetch(new Request("https://w/avm-test?postcode=LS6 3HN"), env, {});

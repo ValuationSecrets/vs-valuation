@@ -1609,7 +1609,7 @@ async function handlePd(request, env, url, cors) {
       // Until the back-test is signed off, the headline as-is figure stays PropertyData's unless AVM_ASIS=1.
       if (env.AVM_ENABLED === "1") {
         try {
-          const a = await avmForProperty(env, pc, p, v.estimate);
+          const a = await avmForProperty(env, pc, p, v.estimate, address);
           out.avm = a;
           if (a && a.ok) {
             out.refinanceValue = a.refinanceValue;
@@ -2296,15 +2296,39 @@ async function avmAsking(env, pc) {
   await env.USAGE.put(key, JSON.stringify(rows), { expirationTtl: PD_CACHE_TTL });
   return rows;
 }
-async function avmForProperty(env, pc, p, crossCheck) {
-  const [sold, asking, area] = [await avmSold(env, pc), await avmAsking(env, pc), await pdGrowth(env, pdDistrict(pc), true)];
-  return avmValue({
+async function avmForProperty(env, pc, p, crossCheck, address) {
+  const [pdSold, asking, area] = [await avmSold(env, pc), await avmAsking(env, pc), await pdGrowth(env, pdDistrict(pc), true)];
+  const v2On = env.AVM_V2 === "1";
+  // With AVM_V2=1 our own Land Registry + EPC sales for the area are added when already built (avmlr:).
+  const sold = v2On ? avmMergeSold(pdSold, JSON.parse(await env.USAGE.get("avmlr:" + pc.replace(" ", "")) || "[]")) : pdSold;
+  const base = {
     subject: { type: p.property_type, sqft: p.internal_area },
-    sold, asking, area,
-    condition: AVM_FINISH_COND[p.finish_quality] || 3,
-    crossCheck,
+    sold, asking, area, crossCheck,
     calibration: parseFloat(env.AVM_CALIBRATION) || undefined,
-  });
+  };
+  const a = avmValue({ ...base, condition: AVM_FINISH_COND[p.finish_quality] || 3 });
+  if (!v2On || !a.ok) return a;
+  // v2 sets the level (average condition market value); the v1 bands keep the spread between
+  // needs work, refreshed and high-end, so every figure is scaled by the same factor.
+  let last = null;
+  if (address) { try { last = await avmLastSale(env, address + ", " + pc, pc, new Date()); } catch (e) {} }
+  const w = avmValueV2({ subject: { type: p.property_type, sqft: p.internal_area, bedrooms: p.bedrooms || null, address: address ? address + ", " + pc : pc }, sold, area, lastSale: last, calibration: parseFloat(env.AVM_V2_CALIBRATION) || undefined });
+  const mid = avmValue({ ...base, condition: 3 });
+  return avmApplyV2(a, mid.ok ? mid.asIsValue : null, w);
+}
+
+// Scale every v1 figure so its average-condition value matches v2's (factor limited to 0.7 to 1.4).
+export function avmApplyV2(a, v1Mid, w) {
+  if (!a || !a.ok || !w || !w.ok || !(v1Mid > 0)) return a;
+  const k = Math.min(1.4, Math.max(0.7, w.value / v1Mid));
+  const r = (x) => avmRound(x * k);
+  return {
+    ...a,
+    asIsValue: r(a.asIsValue), low: r(a.low), high: r(a.high),
+    refinanceValue: r(a.refinanceValue), refinanceRange: a.refinanceRange.map(r),
+    resaleValue: r(a.resaleValue), resaleRange: a.resaleRange.map(r),
+    evidence: { ...a.evidence, v2: { value: w.value, factor: Math.round(k * 1000) / 1000, lastSale: w.parts.lastValue, lastWeight: w.parts.lastWeight, floorArea: w.parts.floorArea, comparables: w.parts.comparables } },
+  };
 }
 
 // GET /avm-test?postcode=LS6 3HN  back-tests one area (1 to 2 credits, cached 30 days, no addresses returned).

@@ -90,3 +90,14 @@ test("Land Registry sales join to EPC floor areas and merge without duplicates",
   const merged = avmMergeSold([{ address: "58, Newport View, LS6 3BX", date: "2026-10-14", price: 341000, sqf: 1160 }], rows);
   assert.equal(merged.length, 1);
 });
+
+test("v2 rescales the three values by one factor, within limits", async () => {
+  const { avmApplyV2 } = await import("../worker.js");
+  const a = { ok: true, asIsValue: 200000, low: 180000, high: 220000, refinanceValue: 250000, refinanceRange: [240000, 260000], resaleValue: 270000, resaleRange: [260000, 290000], evidence: {} };
+  const out = avmApplyV2(a, 200000, { ok: true, value: 220000, parts: { floorArea: {} } });
+  assert.equal(out.refinanceValue, 275000);
+  assert.equal(out.resaleValue, 297000);
+  assert.equal(out.evidence.v2.factor, 1.1);
+  assert.equal(avmApplyV2(a, 200000, { ok: true, value: 900000, parts: { floorArea: {} } }).asIsValue, 280000);
+  assert.equal(avmApplyV2(a, 200000, { ok: false }), a);
+});
