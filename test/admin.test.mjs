@@ -112,3 +112,24 @@ test("plans and prices", async () => {
   assert.equal(monthlyValue({ active: true, plan: "pro", status: "active" }), PLAN_PRICES.pro);
   assert.equal(monthlyValue({ active: true, plan: "pro", status: "active", test: true }), 0);
 });
+
+test("site content: saved from the dashboard, read by the site, checked", async () => {
+  const env = envNew();
+  let d = await (await call(env, "/content", { origin: SITE, key: "" })).json();
+  assert.equal(d.content, null, "nothing saved yet: the site keeps its own text");
+  assert.equal((await call(env, "/content", { origin: "https://evil.example", key: "" })).headers.get("Access-Control-Allow-Origin"), null, "other sites' pages can't read it");
+  assert.equal((await call(env, "/admin/content", { method: "POST", key: "wrong", body: {} })).status, 401);
+  let r = await call(env, "/admin/content", { method: "POST", body: { banner: { show: false, title: "Webinar:", text: "Thu <b>7pm</b>", button: "Book", link: "javascript:alert(1)" } } });
+  assert.equal(r.status, 400, "only https links");
+  r = await call(env, "/admin/content", { method: "POST", body: { banner: { show: false, title: "Webinar:", text: "Thu <b>7pm</b>", button: "Book", link: "https://example.com/x" }, quick: { headline: "x".repeat(81) } } });
+  assert.equal(r.status, 400, "too long");
+  r = await call(env, "/admin/content", { method: "POST", body: { banner: { show: false, title: "Webinar:", text: "Thu <b>7pm</b>", button: "Book", link: "https://example.com/x" }, quick: { headline: "Value any UK home" } } });
+  assert.equal(r.status, 200);
+  const res = await call(env, "/content", { origin: SITE, key: "" });
+  assert.equal(res.headers.get("Cache-Control"), "public, max-age=60");
+  d = await res.json();
+  assert.equal(d.content.banner.show, false);
+  assert.equal(d.content.banner.text, "Thu  b 7pm /b ".replace(/\s+/g, " ").trim(), "no tags kept");
+  assert.equal(d.content.quick.headline, "Value any UK home");
+  assert.equal(d.content.quick.intro, "", "empty = keep the page's own text");
+});
