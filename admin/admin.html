@@ -67,6 +67,7 @@ label { display: block; font-size: 13px; color: var(--muted); margin-bottom: 4px
     <button data-tab="members">Members</button>
     <button data-tab="valuations">Valuations</button>
     <button data-tab="plans">Plans</button>
+    <button data-tab="content">Site content</button>
   </nav>
   <div class="right hide" id="who"><span id="stamp"></span><button class="btn alt" id="refresh" style="padding:5px 10px">Refresh</button><button class="btn alt" id="logout" style="padding:5px 10px">Sign out</button></div>
 </header>
@@ -86,6 +87,7 @@ label { display: block; font-size: 13px; color: var(--muted); margin-bottom: 4px
   <section id="members" class="hide"></section>
   <section id="valuations" class="hide"></section>
   <section id="plans" class="hide"></section>
+  <section id="content" class="hide"></section>
 </main>
 
 <script>
@@ -142,7 +144,7 @@ label { display: block; font-size: 13px; color: var(--muted); margin-bottom: 4px
     key = ""; cache = {};
     try { sessionStorage.removeItem(KEY); } catch (e) {}
     $("login").classList.remove("hide"); $("tabs").classList.add("hide"); $("who").classList.add("hide");
-    ["overview", "members", "valuations", "plans"].forEach(function (t) { $(t).classList.add("hide"); });
+    ["overview", "members", "valuations", "plans", "content"].forEach(function (t) { $(t).classList.add("hide"); });
     $("loginMsg").textContent = msg || "";
   }
 
@@ -150,7 +152,7 @@ label { display: block; font-size: 13px; color: var(--muted); margin-bottom: 4px
   function show(tab) {
     current = tab;
     Array.prototype.forEach.call(document.querySelectorAll("#tabs button"), function (b) { b.classList.toggle("on", b.getAttribute("data-tab") === tab); });
-    ["overview", "members", "valuations", "plans"].forEach(function (t) { $(t).classList.toggle("hide", t !== tab); });
+    ["overview", "members", "valuations", "plans", "content"].forEach(function (t) { $(t).classList.toggle("hide", t !== tab); });
     try { history.replaceState(null, "", "#" + tab); } catch (e) {}
     load(tab);
   }
@@ -163,7 +165,7 @@ label { display: block; font-size: 13px; color: var(--muted); margin-bottom: 4px
     if (cache[tab] && !force) return;
     cache[tab] = true;
     loading(sec);
-    var p = tab === "overview" ? loadOverview(sec) : tab === "members" ? loadMembers(sec) : tab === "valuations" ? loadValuations(sec) : loadPlans(sec);
+    var p = tab === "overview" ? loadOverview(sec) : tab === "members" ? loadMembers(sec) : tab === "valuations" ? loadValuations(sec) : tab === "content" ? loadContent(sec) : loadPlans(sec);
     p.then(stamp).catch(function (e) { cache[tab] = false; failed(sec, e); });
   }
 
@@ -388,11 +390,63 @@ label { display: block; font-size: 13px; color: var(--muted); margin-bottom: 4px
     });
   }
 
+  // ---------- Site content ----------
+  function loadContent(sec) {
+    return api("/admin/content").then(function (d) {
+      var c = d.content || {};
+      var bn = c.banner || { show: true }, q = c.quick || {};
+      sec.textContent = "";
+      function inp(v, max, ph) { var e = el("input", { maxlength: String(max), placeholder: ph || "", style: "width:100%" }); e.value = v || ""; return e; }
+      var show = el("input", { type: "checkbox" }); show.checked = bn.show !== false;
+      var bTitle = inp(bn.title, 60, "Free live training:");
+      var bText = inp(bn.text, 160, "Finding below-market-value deals in 2027 · Thu 7pm GMT");
+      var bButton = inp(bn.button, 30, "Save my seat");
+      var bLink = inp(bn.link, 300, "https://...");
+      var qEyebrow = inp(q.eyebrow, 40, "Quick valuation");
+      var qHead = inp(q.headline, 80, "What's it really worth?");
+      var qIntro = el("textarea", { maxlength: "300", placeholder: "Enter a postcode and house number. You'll get an estimated value..." }); qIntro.value = q.intro || "";
+      var msg = el("div", { cls: "msg" });
+      var preview = el("div", { style: "display:flex;gap:12px;align-items:center;justify-content:space-between;flex-wrap:wrap;background:#eef3d6;border-radius:8px;padding:12px 14px;margin:12px 0" });
+      function drawPreview() {
+        preview.textContent = "";
+        preview.style.opacity = show.checked ? "1" : ".35";
+        preview.appendChild(el("span", null, [el("b", { text: bTitle.value || bTitle.placeholder }), " ", el("span", { cls: "muted", text: bText.value || bText.placeholder })]));
+        if (bButton.value || !bLink.value) preview.appendChild(el("span", { cls: "btn", style: "background:var(--deep);padding:6px 12px;font-size:13px", text: bButton.value || bButton.placeholder }));
+      }
+      [show, bTitle, bText, bButton, bLink].forEach(function (x) { x.addEventListener("input", drawPreview); });
+      drawPreview();
+      var save = el("button", { cls: "btn", text: "Save and publish" });
+      save.addEventListener("click", function () {
+        save.disabled = true; msg.textContent = "";
+        api("/admin/content", { banner: { show: show.checked, title: bTitle.value, text: bText.value, button: bButton.value, link: bLink.value }, quick: { eyebrow: qEyebrow.value, headline: qHead.value, intro: qIntro.value } })
+          .then(function (r) { msg.className = "msg ok"; msg.textContent = "Saved " + when(r.content.updated) + ". The site shows it within a minute (refresh the page to see it)."; })
+          .catch(function (e) { msg.className = "msg err"; msg.textContent = e.message; })
+          .then(function () { save.disabled = false; });
+      });
+      sec.appendChild(el("div", { cls: "card" }, [
+        el("h2", { text: "Announcement banner (top of the members' dashboard)" }),
+        el("label", { style: "color:inherit;margin-bottom:12px" }, [show, " Show the banner"]),
+        el("div", { cls: "grid2" }, [field("Bold start", bTitle), field("Message", bText), field("Button text", bButton), field("Button link (optional)", bLink)]),
+        el("p", { cls: "muted", text: "Preview:" }), preview,
+        el("p", { cls: "muted", text: "With a link, the button opens it in a new tab. Without a link, the button keeps the page's own behaviour." }),
+      ]));
+      sec.appendChild(el("div", { cls: "card" }, [
+        el("h2", { text: "Quick valuation box" }),
+        el("div", { cls: "grid2" }, [field("Small label above", qEyebrow), field("Headline", qHead)]),
+        el("div", { style: "margin-top:12px" }, [field("Intro text", qIntro)]),
+      ]));
+      sec.appendChild(el("div", { cls: "card" }, [
+        el("p", { cls: "muted", text: "Leave a box empty to keep the site's own wording. Changes go live on the site within a minute, with no GHL editing." + (c.updated ? " Last saved " + when(c.updated) + "." : "") }),
+        el("div", { cls: "actions" }, [save]), msg,
+      ]));
+    });
+  }
+
   // ---------- Start ----------
   function start() {
     $("login").classList.add("hide"); $("tabs").classList.remove("hide"); $("who").classList.remove("hide");
     var h = (location.hash || "").slice(1);
-    show(["overview", "members", "valuations", "plans"].indexOf(h) >= 0 ? h : "overview");
+    show(["overview", "members", "valuations", "plans", "content"].indexOf(h) >= 0 ? h : "overview");
   }
   $("loginForm").addEventListener("submit", function (e) {
     e.preventDefault();

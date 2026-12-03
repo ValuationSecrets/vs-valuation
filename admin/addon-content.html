@@ -1,0 +1,40 @@
+<!-- VS site content add-on (Admin Dashboard > Site content). Append to the END of the Home custom code. -->
+<script>
+(function () {
+  var W = "https://vs-valuation.still-bonus-0cfa.workers.dev";
+  var content = null;
+  function apply() {
+    if (!content) return;
+    var b = content.banner || {}, q = content.quick || {};
+    var bn = document.querySelector("div.banner");
+    if (bn) {
+      bn.style.display = b.show === false ? "none" : "";
+      var bold = bn.querySelector("b"), muted = bn.querySelector(".muted"), btn = bn.querySelector("button, a.btn");
+      if (b.title && bold) bold.textContent = b.title;
+      if (b.text && muted) muted.textContent = b.text;
+      if (btn) {
+        if (b.button) btn.textContent = b.button;
+        if (b.link && !btn.getAttribute("data-vs-link")) {
+          btn.removeAttribute("data-toast");
+          btn.setAttribute("data-vs-link", "1");
+          btn.addEventListener("click", function (e) { e.preventDefault(); e.stopPropagation(); window.open(content.banner.link, "_blank", "noopener"); }, true);
+        }
+      }
+    }
+    var form = document.getElementById("quickForm");
+    var box = form && form.parentElement;
+    if (box) {
+      var eb = box.querySelector(".eyebrow"), h = box.querySelector("h2"), p = box.querySelector("p");
+      if (q.eyebrow && eb) eb.textContent = q.eyebrow;
+      if (q.headline && h) h.textContent = q.headline;
+      if (q.intro && p) p.textContent = q.intro;
+    }
+  }
+  fetch(W + "/content").then(function (r) { return r.ok ? r.json() : null; }).then(function (d) {
+    content = d && d.content;
+    apply();
+    setTimeout(apply, 1500);
+    window.addEventListener("hashchange", function () { setTimeout(apply, 50); });
+  }).catch(function () {});
+})();
+</script>
