@@ -1962,7 +1962,8 @@ async function handleAvmTest(env, url, cors) {
     if (url.pathname === "/avm-test/repeat") {
       // Repeat-sales check across every cached area (no credits unless ?wide=N).
       const rows = [], fetched = [];
-      const wide = Math.min(500, parseInt(url.searchParams.get("wide") || "0", 10) || 0);
+      const wide = url.searchParams.get("wide") === "1";
+      const only = url.searchParams.get("pc") ? pdPostcode(url.searchParams.get("pc")) : null;
       let cursor;
       do {
         const page = await env.USAGE.list({ prefix: "avmsold2:", cursor, limit: 1000 });
@@ -1970,19 +1971,31 @@ async function handleAvmTest(env, url, cors) {
           let raw = await env.USAGE.get(k.name);
           if (!raw) continue;
           const pc = pdPostcode(k.name.slice("avmsold2:".length));
+          if (only && pc !== only) continue;
           if (wide && pc) {
-            // Test only: a wider pull of sold prices (1 credit per area, cached 30 days) to find more repeat sales.
-            const wkey = "avmsold5:" + pc.replace(" ", "");
-            raw = await env.USAGE.get(wkey);
-            if (!raw) {
-              try {
-                await new Promise((r) => setTimeout(r, 3000)); // stay under 12 calls per 30 seconds
-                const d = await pdGet(env, "sold-prices-per-sqf", { postcode: pc, points: String(wide) });
-                raw = JSON.stringify(((d.data && d.data.raw_data) || []).map((r) => ({ date: r.date, address: r.address, price: r.price, sqf: r.sqf, type: r.type, distance: r.distance, bedrooms: r.bedrooms, class: r.class, tenure: r.tenure })));
-                await env.USAGE.put(wkey, raw, { expirationTtl: PD_CACHE_TTL });
-              } catch (e) { fetched.push(pc + " failed: " + (e && e.message)); continue; }
+            // Test only: pull more sold prices in floor-area bands (100 per band, 1 credit each, cached
+            // 30 days) and merge them, so there are more homes that sold twice.
+            const wkey = "avmsold6:" + pc.replace(" ", "");
+            let more = await env.USAGE.get(wkey);
+            if (!more) {
+              const all = [];
+              for (const [lo, hi] of [[150, 800], [801, 1150], [1151, 6000]]) {
+                try {
+                  await new Promise((r) => setTimeout(r, 2600)); // stay under 12 calls per 30 seconds
+                  const d = await pdGet(env, "sold-prices-per-sqf", { postcode: pc, points: "100", min_sqf: String(lo), max_sqf: String(hi) });
+                  all.push(...((d.data && d.data.raw_data) || []).map((r) => ({ date: r.date, address: r.address, price: r.price, sqf: r.sqf, type: r.type, distance: r.distance, bedrooms: r.bedrooms, class: r.class, tenure: r.tenure })));
+                } catch (e) { fetched.push(pc + " band " + lo + " failed: " + (e && e.message)); }
+              }
+              more = JSON.stringify(all);
+              if (all.length) await env.USAGE.put(wkey, more, { expirationTtl: PD_CACHE_TTL });
             }
-            fetched.push(pc + " " + JSON.parse(raw).length);
+            const seen = new Set(), merged = [];
+            for (const r of [...JSON.parse(raw), ...JSON.parse(more)]) {
+              const key = String(r.address).toLowerCase() + "|" + r.date + "|" + r.price;
+              if (!seen.has(key)) { seen.add(key); merged.push(r); }
+            }
+            raw = JSON.stringify(merged);
+            fetched.push(pc + " " + merged.length);
           }
           const area = pc ? await pdGrowth(env, pdDistrict(pc), false) : null;
           rows.push(...avmRepeatSales(JSON.parse(raw), area, { minUplift: num("min"), calibration: tuning.calibration }));
