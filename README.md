@@ -10,3 +10,9 @@ Cloudflare Worker behind valuationsecrets.co.uk: live checks, Equity X-Ray reque
 - `AVM_ASIS=1` also uses our own as-is value as the headline figure. Leave off until the back-test is signed off.
 - `AVM_TEST_OPEN=1` opens `GET /avm-test?postcode=...` and `GET /avm-test/summary` for back-testing (no addresses returned; max `AVM_TEST_DAILY`, default 30, new areas a day). Switch off after testing.
 - `AVM_CALIBRATION` (default 0.96, from the 3 Dec 2026 back-test) scales all three values. `/avm-test/summary?cal=1` recomputes the cached back-test without it. Price ranges are now ±12% (high), ±17% (medium), ±25% (low confidence).
+
+## Members and sign-in (GHL)
+GHL takes payments and sends emails; the Worker keeps the member list and signs members in with an emailed one-time link. Routes and settings are listed at the top of the "Members" section at the end of `worker.js`.
+- New secrets: `GHL_WEBHOOK_SECRET` (also typed into the GHL webhook header `X-VS-Secret`), `GHL_API_TOKEN` (GHL private integration, contacts read/write).
+- New vars: `GHL_LOGIN_FIELD_ID` (contact custom field "VS login link"), optional `GHL_LOGIN_TAG` (default `vs-login-link`), `SITE_URL`.
+- Per-plan monthly allowances (`PLAN_LIMITS`) replace `PD_MONTHLY_LIMIT` and `MONTHLY_LIMIT` for members with a record; tokens made by `/admin/sign` for ids without one keep the old limits.

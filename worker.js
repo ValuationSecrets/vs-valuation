@@ -9,6 +9,8 @@
 //   GET  /admin/history  Private list of every check (needs ADMIN_KEY)
 //   POST /admin/mark     Mark a saved check as a test or real (needs ADMIN_KEY)
 //   POST /xray/upload, DELETE /xray/upload, POST /xray/submit  Equity X-Ray requests (see the X-Ray section below)
+//   POST /hooks/ghl, POST /auth/start, POST /auth/redeem, GET /auth/me, POST/GET /admin/member
+//        Member sign-up (from GHL) and sign-in by emailed link (see "Members" at the end)
 //   GET  /admin/xray, GET /admin/xray-file  Private list of X-Ray requests and their files (needs ADMIN_KEY)
 // Runs on Cloudflare Workers. Keeps the Claude API key secret and only
 // answers requests from the websites listed in ALLOWED_ORIGINS.
@@ -62,9 +64,16 @@ export default {
       return json({ ok: true }, 200, cors);
     }
     if (url.pathname.startsWith("/admin/")) {
-      const machineRoute = request.method === "POST" && (url.pathname === "/admin/sign" || url.pathname === "/admin/block");
+      const machineRoute = (request.method === "POST" && (url.pathname === "/admin/sign" || url.pathname === "/admin/block")) || url.pathname === "/admin/member";
       if (!originOk && !machineRoute) return json({ error: "Not allowed." }, 403, cors);
       return handleAdmin(request, env, url, cors);
+    }
+    if (request.method === "POST" && url.pathname === "/hooks/ghl") {
+      return handleGhlHook(request, env, cors);
+    }
+    if (url.pathname.startsWith("/auth/")) {
+      if (!originOk) return json({ error: "This website is not allowed to sign members in." }, 403, cors);
+      return handleAuth(request, env, url, cors, ctx);
     }
     if (url.pathname.startsWith("/xray/")) {
       if (!originOk) return json({ error: "This website is not allowed to send X-Ray requests." }, 403, cors);
@@ -105,7 +114,8 @@ export default {
     }
     const day = new Date().toISOString().slice(0, 10);
     const dailyLimit = parseInt(env.DAILY_LIMIT || "10", 10);
-    const monthlyLimit = parseInt(env.MONTHLY_LIMIT || "0", 10);
+    const planAi = await planLimit(env, who.id, "ai");
+    const monthlyLimit = planAi !== null ? planAi : parseInt(env.MONTHLY_LIMIT || "0", 10);
     const globalLimit = parseInt(env.GLOBAL_DAILY_LIMIT || "300", 10);
     const counterKeys = { day: `day:${day}:${who.id}`, month: `month:${day.slice(0, 7)}:${who.id}`, global: `global:${day}` };
     const counts = {};
@@ -113,8 +123,8 @@ export default {
     if (counts.day >= dailyLimit) {
       return json({ error: `Daily limit reached (${dailyLimit} live checks). Please try again tomorrow.` }, 429, cors);
     }
-    if (monthlyLimit && counts.month >= monthlyLimit) {
-      return json({ error: `Monthly limit reached (${monthlyLimit} live checks).` }, 429, cors);
+    if ((monthlyLimit || planAi === 0) && counts.month >= monthlyLimit) {
+      return json({ error: `You've used all ${monthlyLimit} AI checks in your plan this month. They reset on ${pdResetDate()}.` }, 429, cors);
     }
     if (counts.global >= globalLimit) {
       return json({ error: "The live check is very busy today. Please try again tomorrow." }, 503, cors);
@@ -941,6 +951,9 @@ async function handleAdmin(request, env, url, cors) {
     await env.USAGE.put(key, JSON.stringify(rec), { expirationTtl: HISTORY_TTL });
     return json({ ok: true, key, test: rec.test }, 200, cors);
   }
+  if (url.pathname === "/admin/member" && (request.method === "GET" || request.method === "POST")) {
+    return handleAdminMember(request, env, url, cors);
+  }
   if (request.method === "POST" && url.pathname === "/admin/sign") {
     let b;
     try { b = await request.json(); } catch (e) { return json({ error: "Invalid request." }, 400, cors); }
@@ -1325,6 +1338,8 @@ function pdDistrict(pc) { return String(pc || "").split(" ")[0]; }
 async function pdLimit(env, id) {
   const own = parseInt((await env.USAGE.get("pdlimit:" + id)) || "", 10);
   if (own >= 0) return own;
+  const plan = await planLimit(env, id, "pd");
+  if (plan !== null) return plan;
   return parseInt(env.PD_MONTHLY_LIMIT || "2", 10);
 }
 async function pdRecent(env, id) {
@@ -1923,4 +1938,229 @@ async function handleAvmTest(env, url, cors) {
     console.error("avm test failed", e && e.stack ? e.stack : e);
     return json({ error: "The test could not finish." }, 502, cors);
   }
+}
+
+// ---------------------------------------------------------------------------
+// Members: sign-up through GHL checkout, sign-in by emailed link.
+//
+// GHL (GoHighLevel) takes the payment and sends the emails; this Worker keeps the member list
+// and signs members in. No GHL password is needed for the site.
+//
+//   POST /hooks/ghl     From GHL workflows (Order Submitted, Subscription Status Change).
+//                       Needs header X-VS-Secret = GHL_WEBHOOK_SECRET. Body (JSON, GHL merge fields):
+//                       { contact_id, email, first_name, plan, status }
+//                       plan: starter | pro | investor | partner, or a product name containing one.
+//                       status: active, trialing, paid... = on; cancelled, past_due, unpaid, refunded... = off.
+//   POST /auth/start    { email } from the site. If that email is an active member, makes a one-time
+//                       code (15 minutes) and asks GHL to email the sign-in link. The answer is the same
+//                       either way, so nobody can test which emails are members.
+//   POST /auth/redeem   { code } from the sign-in link. Answers { token, member }.
+//   GET  /auth/me       With X-Member-Token. Answers the member's name, plan, allowances and use this
+//                       month, plus a fresh token when the current one has under 10 days left.
+//   POST /admin/member  (ADMIN_KEY) Add or change a member by hand: { id, email, name, plan, status }.
+//   GET  /admin/member?email=… or ?id=…  (ADMIN_KEY) Look a member up.
+//
+// Settings:
+//   GHL_WEBHOOK_SECRET  secret, 32+ random characters, also typed into the GHL webhook header.
+//   GHL_API_TOKEN       secret, GHL private integration token (scopes: contacts read/write).
+//   GHL_LOGIN_FIELD_ID  var, id of the contact custom field "VS login link" (or GHL_LOGIN_FIELD_KEY).
+//   GHL_LOGIN_TAG       var, tag that starts the "Send sign-in link" workflow (default vs-login-link).
+//   SITE_URL            var, default https://valuationsecrets.co.uk
+//
+// KV: member:<id> = record, memberemail:<email> = id, login:<hash of code> = id (15 min).
+
+const GHL_API = "https://services.leadconnectorhq.com";
+const GHL_API_VERSION = "2021-07-28";
+const LOGIN_CODE_TTL = 15 * 60;
+const MEMBER_TOKEN_DAYS = 30;
+const MEMBER_REFRESH_DAYS = 10;
+
+// Monthly allowances per plan (from the build spec). pd = Property Data valuations,
+// ai = AI live checks (commercial, HMO, renovation), xray = Equity X-Rays.
+export const PLAN_LIMITS = {
+  trial: { name: "Free trial", pd: 1, ai: 1, xray: 0 },
+  starter: { name: "Starter", pd: 2, ai: 2, xray: 0 },
+  pro: { name: "Pro", pd: 5, ai: 3, xray: 0 },
+  investor: { name: "Investor", pd: 6, ai: 5, xray: 2 },
+  partner: { name: "Partner", pd: 10, ai: 10, xray: 5 },
+};
+const ON_STATUSES = ["active", "trialing", "trial", "paid", "succeeded", "success", "completed", "complete"];
+
+export function planFrom(s) {
+  const t = String(s || "").toLowerCase();
+  for (const p of ["partner", "investor", "pro", "starter"]) if (new RegExp("\\b" + p + "\\b").test(t)) return p;
+  return "";
+}
+export function statusOn(s) {
+  return ON_STATUSES.includes(String(s || "").toLowerCase().trim().replace(/[\s-]+/g, "_"));
+}
+function cleanEmail(s) {
+  const e = String(s || "").trim().toLowerCase();
+  return e.length <= 200 && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(e) ? e : "";
+}
+async function getMember(env, id) {
+  if (!env.USAGE || !id) return null;
+  try { return JSON.parse((await env.USAGE.get("member:" + id)) || "null"); } catch (e) { return null; }
+}
+async function memberByEmail(env, email) {
+  const id = email && (await env.USAGE.get("memberemail:" + email));
+  return id ? getMember(env, id) : null;
+}
+// The plan whose allowances apply. A trialing member gets trial allowances.
+function effectivePlan(m) {
+  if (!m) return "";
+  if (String(m.status || "").toLowerCase().startsWith("trial")) return "trial";
+  return PLAN_LIMITS[m.plan] ? m.plan : "";
+}
+async function planLimit(env, id, kind) {
+  const p = effectivePlan(await getMember(env, id));
+  return p ? PLAN_LIMITS[p][kind] : null;
+}
+
+async function saveMember(env, rec) {
+  const old = await getMember(env, rec.id);
+  const m = { ...(old || {}), ...Object.fromEntries(Object.entries(rec).filter(([, v]) => v !== undefined && v !== "")) };
+  m.updated = new Date().toISOString();
+  if (!m.joined) m.joined = m.updated;
+  m.active = statusOn(m.status);
+  await env.USAGE.put("member:" + m.id, JSON.stringify(m));
+  if (old && old.email && old.email !== m.email) await env.USAGE.delete("memberemail:" + old.email);
+  if (m.email) await env.USAGE.put("memberemail:" + m.email, m.id);
+  // The existing switch that every member route already checks.
+  if (m.active) await env.USAGE.delete("blocked:" + m.id);
+  else await env.USAGE.put("blocked:" + m.id, "1");
+  return m;
+}
+
+function memberView(m) {
+  const p = effectivePlan(m);
+  return { id: m.id, name: m.name || "", email: m.email || "", plan: m.plan || "", planName: p ? PLAN_LIMITS[p].name : "", status: m.status || "", active: !!m.active };
+}
+
+async function underLimit(env, key, max, ttl) {
+  const n = parseInt((await env.USAGE.get(key)) || "0", 10);
+  if (n >= max) return false;
+  await env.USAGE.put(key, String(n + 1), { expirationTtl: ttl });
+  return true;
+}
+
+async function ghl(env, method, path, body) {
+  const res = await fetch(GHL_API + path, {
+    method,
+    headers: { Authorization: "Bearer " + env.GHL_API_TOKEN, Version: GHL_API_VERSION, "Content-Type": "application/json", Accept: "application/json" },
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  if (!res.ok) throw new Error(`GHL ${method} ${path.split("/")[1]} ${res.status}`);
+  return res;
+}
+
+// Puts the link on the contact, then re-adds the tag that starts the GHL email workflow.
+async function sendLoginLink(env, m, link) {
+  const field = env.GHL_LOGIN_FIELD_ID ? { id: env.GHL_LOGIN_FIELD_ID } : { key: env.GHL_LOGIN_FIELD_KEY || "vs_login_link" };
+  const tag = env.GHL_LOGIN_TAG || "vs-login-link";
+  const cid = encodeURIComponent(m.id);
+  await ghl(env, "PUT", `/contacts/${cid}`, { customFields: [{ ...field, field_value: link }] });
+  await ghl(env, "DELETE", `/contacts/${cid}/tags`, { tags: [tag] }).catch(() => {});
+  await ghl(env, "POST", `/contacts/${cid}/tags`, { tags: [tag] });
+}
+
+async function handleGhlHook(request, env, cors) {
+  if (!env.GHL_WEBHOOK_SECRET || env.GHL_WEBHOOK_SECRET.length < 32) return json({ error: "Not set up." }, 503, cors);
+  if (!env.USAGE) return json({ error: "Not set up." }, 503, cors);
+  if (!sameKey(request.headers.get("X-VS-Secret") || "", env.GHL_WEBHOOK_SECRET)) return json({ error: "Not allowed." }, 401, cors);
+  let b;
+  try { b = await request.json(); } catch (e) { return json({ error: "Invalid request." }, 400, cors); }
+  const id = String(b.contact_id || b.contactId || "").trim();
+  if (!/^[A-Za-z0-9_-]{6,60}$/.test(id)) return json({ error: "Invalid contact id." }, 400, cors);
+  const old = await getMember(env, id);
+  const plan = planFrom(b.plan) || (old && old.plan) || "";
+  if (!plan) return json({ error: "Unknown plan." }, 400, cors);
+  const status = String(b.status || (old ? old.status : "active")).toLowerCase().trim().replace(/[\s-]+/g, "_").slice(0, 30);
+  const m = await saveMember(env, {
+    id, plan, status,
+    email: cleanEmail(b.email) || undefined,
+    name: String(b.first_name || b.name || "").slice(0, 60) || undefined,
+  });
+  return json({ ok: true, member: memberView(m) }, 200, cors);
+}
+
+async function handleAuth(request, env, url, cors, ctx) {
+  if (!env.USAGE) return json({ error: "Sign-in is not set up yet." }, 503, cors);
+  if (!env.MEMBER_SECRET || env.MEMBER_SECRET.length < 32) return json({ error: "Sign-in is not set up yet." }, 503, cors);
+  const ip = request.headers.get("CF-Connecting-IP") || "unknown";
+
+  if (request.method === "POST" && url.pathname === "/auth/start") {
+    let b;
+    try { b = await request.json(); } catch (e) { return json({ error: "Invalid request." }, 400, cors); }
+    const email = cleanEmail(b && b.email);
+    if (!email) return json({ error: "Please enter a valid email address." }, 400, cors);
+    if (!(await underLimit(env, "authip:" + ip, 10, 3600))) return json({ error: "Too many sign-in requests. Please try again in an hour." }, 429, cors);
+    const done = json({ ok: true, message: "If that email has a membership, a sign-in link is on its way. It works for 15 minutes." }, 200, cors);
+    if (!(await underLimit(env, "authmail:" + email, 3, 3600))) return done;
+    const m = await memberByEmail(env, email);
+    if (!m || !m.active) return done;
+    if (!env.GHL_API_TOKEN) return json({ error: "Sign-in emails are not set up yet." }, 503, cors);
+    const code = [...crypto.getRandomValues(new Uint8Array(24))].map((x) => x.toString(16).padStart(2, "0")).join("");
+    await env.USAGE.put("login:" + (await sha(code)), m.id, { expirationTtl: LOGIN_CODE_TTL });
+    const link = `${(env.SITE_URL || "https://valuationsecrets.co.uk").replace(/\/$/, "")}/#login=${code}`;
+    const send = sendLoginLink(env, m, link).catch((e) => console.error("sign-in email failed", e && e.message));
+    if (ctx && ctx.waitUntil) ctx.waitUntil(send); else await send;
+    return done;
+  }
+
+  if (request.method === "POST" && url.pathname === "/auth/redeem") {
+    let b;
+    try { b = await request.json(); } catch (e) { return json({ error: "Invalid request." }, 400, cors); }
+    const code = String((b && b.code) || "");
+    if (!(await underLimit(env, "authredeem:" + ip, 20, 3600))) return json({ error: "Too many tries. Please try again in an hour." }, 429, cors);
+    const bad = json({ error: "This sign-in link has expired or was already used. Please ask for a new one." }, 401, cors);
+    if (!/^[a-f0-9]{48}$/.test(code)) return bad;
+    const key = "login:" + (await sha(code));
+    const id = await env.USAGE.get(key);
+    if (!id) return bad;
+    await env.USAGE.delete(key);
+    const m = await getMember(env, id);
+    if (!m || !m.active) return json({ error: "This membership is not active." }, 403, cors);
+    return json({ ok: true, token: await makeMemberToken(env, id, MEMBER_TOKEN_DAYS), member: memberView(m) }, 200, cors);
+  }
+
+  if (request.method === "GET" && url.pathname === "/auth/me") {
+    const who = await verifyMember(request, env);
+    if (!who.ok) return json({ error: who.error }, who.status, cors);
+    const m = await getMember(env, who.id);
+    const p = effectivePlan(m);
+    const month = new Date().toISOString().slice(0, 7);
+    const [pdUsed, aiUsed] = await Promise.all([
+      env.USAGE.get(`pdv:${month}:${who.id}`), env.USAGE.get(`month:${month}:${who.id}`),
+    ]);
+    const out = {
+      ok: true,
+      member: m ? memberView(m) : { id: who.id, name: "", plan: "", planName: "", status: "active", active: true },
+      allowances: p ? { pd: PLAN_LIMITS[p].pd, ai: PLAN_LIMITS[p].ai, xray: PLAN_LIMITS[p].xray } : null,
+      used: { pd: parseInt(pdUsed || "0", 10), ai: parseInt(aiUsed || "0", 10) },
+      resets: pdResetDate(),
+    };
+    const exp = Number((request.headers.get("X-Member-Token") || "").split(".")[1] || 0);
+    if (exp - Date.now() / 1000 < MEMBER_REFRESH_DAYS * 86400) out.token = await makeMemberToken(env, who.id, MEMBER_TOKEN_DAYS);
+    return json(out, 200, cors);
+  }
+
+  if (request.method === "POST" && url.pathname === "/auth/logout") return json({ ok: true }, 200, cors);
+  return json({ error: "Not found" }, 404, cors);
+}
+
+async function handleAdminMember(request, env, url, cors) {
+  if (request.method === "GET") {
+    const m = url.searchParams.get("id") ? await getMember(env, url.searchParams.get("id")) : await memberByEmail(env, cleanEmail(url.searchParams.get("email")));
+    return m ? json({ ok: true, member: m }, 200, cors) : json({ error: "No such member." }, 404, cors);
+  }
+  let b;
+  try { b = await request.json(); } catch (e) { return json({ error: "Invalid request." }, 400, cors); }
+  const id = String((b && b.id) || "");
+  if (!/^[A-Za-z0-9_-]{6,60}$/.test(id)) return json({ error: "Invalid member id." }, 400, cors);
+  const old = await getMember(env, id);
+  const plan = planFrom(b.plan) || (old && old.plan);
+  if (!plan) return json({ error: "Plan must be starter, pro, investor or partner." }, 400, cors);
+  const m = await saveMember(env, { id, plan, status: String(b.status || (old && old.status) || "active").toLowerCase(), email: cleanEmail(b.email) || undefined, name: b.name ? String(b.name).slice(0, 60) : undefined });
+  return json({ ok: true, member: m }, 200, cors);
 }
