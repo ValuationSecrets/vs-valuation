@@ -85,7 +85,7 @@ export default {
       if (!originOk) return json({ error: "This website is not allowed to send X-Ray requests." }, 403, cors);
       return handleXray(request, env, url, cors);
     }
-    if (request.method === "GET" && (url.pathname === "/avm-test" || url.pathname === "/avm-test/summary" || url.pathname === "/avm-test/repeat" || url.pathname === "/avm-test/vs-pd")) {
+    if (request.method === "GET" && (url.pathname === "/avm-test" || url.pathname === "/avm-test/summary" || url.pathname === "/avm-test/repeat" || url.pathname === "/avm-test/vs-pd" || url.pathname === "/avm-test/h2h")) {
       if (env.AVM_TEST_OPEN !== "1" || !env.USAGE) return json({ error: "Not found" }, 404, cors);
       return handleAvmTest(env, url, cors);
     }
@@ -1726,7 +1726,7 @@ export function avmComparables(sold, subject, asOf, growthRate) {
     const t = avmType(r.type);
     if (!t || (t === "flat") !== isFlat) continue; // never mix flats and houses
     const idx = Math.pow(1 + (growthRate || 0), months / 12);
-    base.push({ price, sqf, months, t, miles: avmMiles(r.distance), psf: (price * idx) / sqf, date: r.date, address: r.address });
+    base.push({ price, sqf, months, t, miles: avmMiles(r.distance), psf: (price * idx) / sqf, date: r.date, address: r.address, bedrooms: r.bedrooms });
   }
   const pick = (sameTypeOnly, sizeLo, sizeHi) => base.filter((c) => (!sameTypeOnly || c.t === type) && c.sqf >= subject.sqft * sizeLo && c.sqf <= subject.sqft * sizeHi);
   let comps = pick(true, 0.6, 1.6);
@@ -1835,6 +1835,174 @@ export function avmValue(input) {
       crossCheckDiff: crossCheckDiff === null ? null : Math.round(crossCheckDiff * 1000) / 1000,
     },
   };
+}
+
+// ---------------------------------------------------------------------------
+// AVM v2 (3 Dec 2026, after the Hometrack head-to-head): fixes for the big misses.
+//  1. Floor-area check: a house whose recorded floor area is far below what its
+//     bedrooms or its neighbours suggest (e.g. a 4 bed semi at 581 sq ft) is valued
+//     on a typical floor area for its type instead, and says so.
+//  2. Nearest neighbours count for much more: distance weight falls off quickly and
+//     sales on the same street get a bonus (a cottage court or a premium road).
+//  3. Like-for-like price check: same type, same bedrooms, similar size, compared on
+//     price (not price per sq ft), so a bad floor area can't swing the answer.
+//  4. The home's own last sale (Land Registry), brought up to date with the area
+//     trend, is blended in. This is the anchor Hometrack shows on every report.
+// Not used for live valuations yet; GET /avm-test/h2h compares it with v1 on real sales.
+
+const AVM_STREET_WORDS = /\b(road|rd|street|st|avenue|ave|drive|mount|grove|view|lane|court|crescent|terrace|place|close|way|walk|gardens|villas|park|rise|hill|row|square|mews|green|parade|vale|wood|fold|garth|croft)\b/i;
+
+export function avmStreetKey(address) {
+  const segs = String(address || "").split(",").map((s) => s.trim()).filter(Boolean)
+    .filter((s) => !/^[A-Z]{1,2}[0-9][0-9A-Z]?(\s*[0-9][A-Z]{2})?$/i.test(s)) // postcode
+    .filter((s) => !/^(flat|apartment|unit)\b/i.test(s) && !/^[0-9][0-9a-z\-]*$/i.test(s));
+  const st = segs.filter((s) => AVM_STREET_WORDS.test(s));
+  const pick = st.length ? st[st.length - 1] : segs[0] || "";
+  return pick.toLowerCase().replace(/^[0-9a-z\-]*[0-9][0-9a-z\-]*\s+/, "").replace(/[^a-z ]/g, "").trim();
+}
+
+export function avmPostcodeOf(address) {
+  const m = String(address || "").toUpperCase().match(/\b([A-Z]{1,2}[0-9][0-9A-Z]?)\s*([0-9][A-Z]{2})\b/);
+  return m ? m[1] + " " + m[2] : null;
+}
+
+function avmMedian(a) {
+  const s = a.filter((x) => isFinite(x)).sort((x, y) => x - y);
+  if (!s.length) return null;
+  const m = Math.floor(s.length / 2);
+  return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2;
+}
+
+// Returns the floor area to use. Only ever raises an implausibly small house.
+export function avmCheckFloorArea(subject, sold) {
+  const sqft = Number(subject.sqft);
+  if (subject.type === "flat" || !(sqft > 0)) return { sqft, adjusted: false };
+  const same = (sold || []).filter((r) => avmType(r.type) === subject.type && Number(r.sqf) >= 300 && Number(r.sqf) <= 6000);
+  const beds = Number(subject.bedrooms) || 0;
+  const sameBeds = beds ? same.filter((r) => Number(r.bedrooms) === beds) : [];
+  const typical = avmMedian((sameBeds.length >= 5 ? sameBeds : same).map((r) => Number(r.sqf)));
+  if (!typical) return { sqft, adjusted: false };
+  const tooSmallForBeds = beds >= 3 && sqft < 150 * beds;
+  const tooSmallForArea = sqft < 0.6 * typical;
+  if (tooSmallForBeds || tooSmallForArea) return { sqft: Math.round(typical), adjusted: true, recorded: sqft, reason: tooSmallForBeds ? "small_for_bedrooms" : "small_for_area" };
+  return { sqft, adjusted: false };
+}
+
+export function avmIndexSale(price, date, asOf, growthRate) {
+  const years = avmMonthsBetween(new Date(date), asOf) / 12;
+  return Number(price) * Math.pow(1 + (growthRate || 0), years);
+}
+
+// input: { subject: {type, sqft, bedrooms?, address?, exclude?}, sold, asOf?, growthRate? | area?, lastSale?: {price, date}, calibration? }
+const AVM_V2_CALIBRATION = 1;
+export function avmValueV2(input) {
+  const asOf = input.asOf ? new Date(input.asOf) : new Date();
+  const s0 = input.subject || {};
+  if (!s0.type || !(s0.sqft > 0)) return { ok: false, reason: "details" };
+  const growthRate = input.growthRate !== undefined ? input.growthRate : avmGrowthRate(input.area);
+  const fa = avmCheckFloorArea(s0, input.sold);
+  const subject = { ...s0, sqft: fa.sqft };
+  const { comps, mixed } = avmComparables(input.sold, subject, asOf, growthRate);
+  if (comps.length < 4) return { ok: false, reason: "few_comparables", count: comps.length };
+  const street = avmStreetKey(s0.address || s0.exclude);
+  const pc = avmPostcodeOf(s0.address || s0.exclude);
+  const distScale = input.distScale ?? 0.15;
+  // Sold distances are measured from the searched postcode. When the subject itself is not at
+  // that postcode (the back-test), they say nothing about closeness to it, so only the
+  // same-postcode and same-street bonuses apply.
+  const distUsable = !(input.subjectMiles > 0.1);
+  for (const c of comps) {
+    const recency = Math.exp(-c.months / 18);
+    const dist = !distUsable ? 0.5 : c.miles === null ? 0.3 : 1 / (1 + Math.pow(c.miles / distScale, 1.5));
+    const size = Math.exp(-2 * Math.abs(Math.log(c.sqf / subject.sqft)));
+    const sameStreet = street && avmStreetKey(c.address) === street ? (input.streetBonus ?? 2.5) : 1;
+    const samePc = pc && avmPostcodeOf(c.address) === pc ? (input.postcodeBonus ?? 2) : 1;
+    c.w = recency * dist * size * (c.t === subject.type ? 1 : 0.5) * sameStreet * samePc;
+  }
+  const cal = input.calibration > 0 ? input.calibration : AVM_V2_CALIBRATION;
+  const psfValue = avmWeightedQuantile(comps, 0.5) * subject.sqft * cal;
+
+  // Like-for-like on price: same type, same bedrooms (when known), within 25% of the size.
+  const beds = Number(s0.bedrooms) || 0;
+  const sqftForMatch = fa.adjusted ? null : subject.sqft;
+  const like = comps.filter((c) => c.t === subject.type && (!sqftForMatch || (c.sqf >= sqftForMatch * 0.75 && c.sqf <= sqftForMatch * 1.33)))
+    .map((c) => ({ ...c, bedsMatch: beds && Number(c.bedrooms) === beds }));
+  const likeSet = beds && like.filter((c) => c.bedsMatch).length >= 4 ? like.filter((c) => c.bedsMatch) : like;
+  let priceValue = null;
+  if (likeSet.length >= 4) {
+    const items = likeSet.map((c) => ({ v: c.price * Math.pow(1 + (growthRate || 0), c.months / 12), w: c.w }));
+    priceValue = avmWeightedQuantile(items, 0.5) * cal;
+  }
+
+  // The home's own last sale, brought up to date.
+  let lastValue = null, lastWeight = 0, lastYears = null;
+  const ls = input.lastSale;
+  if (ls && Number(ls.price) > 20000 && !isNaN(new Date(ls.date)) && new Date(ls.date) < asOf) {
+    lastYears = avmMonthsBetween(new Date(ls.date), asOf) / 12;
+    if (lastYears <= 15) {
+      lastValue = avmIndexSale(ls.price, ls.date, asOf, growthRate);
+      lastWeight = lastYears <= 3 ? 0.5 : lastYears <= 8 ? 0.35 : 0.2;
+    }
+  }
+
+  let compValue = priceValue ? (psfValue * 0.5 + priceValue * 0.5) : psfValue;
+  if (fa.adjusted && priceValue) compValue = priceValue * 0.7 + psfValue * 0.3;
+  if (lastValue && Math.abs(lastValue / compValue - 1) > 0.4) lastWeight /= 2; // probably changed a lot since (extension, refurb or ruin)
+  const value = lastValue ? compValue * (1 - lastWeight) + lastValue * lastWeight : compValue;
+
+  return {
+    ok: true,
+    value: avmRound(value),
+    parts: {
+      psfValue: avmRound(psfValue), priceValue: avmRound(priceValue), lastValue: avmRound(lastValue),
+      lastWeight, lastYears: lastYears === null ? null : Math.round(lastYears * 10) / 10,
+      floorArea: fa, comparables: comps.length, likeForLike: likeSet.length, mixedTypes: mixed, street,
+    },
+  };
+}
+
+// Land Registry price paid history for one address (free public SPARQL endpoint), cached 30 days.
+export function avmMatchLrAddress(address, tx) {
+  const norm = (x) => String(x || "").toUpperCase().replace(/[^A-Z0-9]/g, "");
+  // Address order is [flat], number or name, street, ..., postcode; Land Registry splits it into saon, paon, street.
+  const flat = String(address || "").split(",").map(norm).filter(Boolean).join("");
+  const paon = norm(tx.paon), saon = norm(tx.saon), street = norm(tx.street);
+  if (!paon) return false;
+  const tail = paon + street;
+  if (!saon) return flat.startsWith(tail) && !/^(FLAT|APARTMENT|UNIT)/.test(flat);
+  return [saon, "FLAT" + saon, "APARTMENT" + saon, "UNIT" + saon].some((p) => flat.startsWith(p + tail));
+}
+async function lrHistory(env, postcode) {
+  const pc = pdPostcode(postcode);
+  if (!pc) return [];
+  const key = "lrpp:" + pc.replace(" ", "");
+  const hit = env.USAGE && await env.USAGE.get(key);
+  if (hit) { try { return JSON.parse(hit); } catch (e) {} }
+  const q = `PREFIX lrppi: <http://landregistry.data.gov.uk/def/ppi/>
+PREFIX lrcommon: <http://landregistry.data.gov.uk/def/common/>
+SELECT ?paon ?saon ?street ?amount ?date ?cat WHERE {
+  ?addr lrcommon:postcode "${pc}" .
+  ?tx lrppi:propertyAddress ?addr ; lrppi:pricePaid ?amount ; lrppi:transactionDate ?date .
+  OPTIONAL { ?tx lrppi:transactionCategory ?cat }
+  OPTIONAL { ?addr lrcommon:paon ?paon } OPTIONAL { ?addr lrcommon:saon ?saon } OPTIONAL { ?addr lrcommon:street ?street }
+}`;
+  try {
+    const r = await fetch("https://landregistry.data.gov.uk/landregistry/query?query=" + encodeURIComponent(q), { headers: { Accept: "application/sparql-results+json" } });
+    if (!r.ok) throw new Error("LR " + r.status);
+    const d = await r.json();
+    const v = (b, k) => (b[k] && b[k].value) || "";
+    const rows = (d.results && d.results.bindings || []).map((b) => ({ paon: v(b, "paon"), saon: v(b, "saon"), street: v(b, "street"), price: Number(v(b, "amount")), date: v(b, "date").slice(0, 10), cat: /additional/i.test(v(b, "cat")) ? "B" : "A" }));
+    if (env.USAGE) await env.USAGE.put(key, JSON.stringify(rows), { expirationTtl: PD_CACHE_TTL });
+    return rows;
+  } catch (e) { console.error("land registry lookup failed", pc, e && e.message); return []; }
+}
+// Latest standard sale of this address strictly before `before` (and not within 31 days of it).
+async function avmLastSale(env, address, postcode, before) {
+  const rows = await lrHistory(env, postcode);
+  const cut = new Date(before).getTime() - 31 * 864e5;
+  const mine = rows.filter((t) => t.cat === "A" && t.price > 0 && new Date(t.date).getTime() < cut && avmMatchLrAddress(address, t))
+    .sort((a, b) => b.date.localeCompare(a.date));
+  return mine[0] || null;
 }
 
 // Back-test on one area: value each of the most recent sales using only the sales before it,
@@ -1998,6 +2166,47 @@ async function handleAvmTest(env, url, cors) {
       const byType = {};
       for (const r of rows) (byType[r.type] = byType[r.type] || []).push(r);
       return json({ tuning, areas, overall: avmSummary(rows), byType: Object.fromEntries(Object.entries(byType).map(([k, v]) => [k, avmSummary(v)])) }, 200, cors);
+    }
+    if (url.pathname === "/avm-test/h2h") {
+      // Re-values every sale already in the vs-pd head-to-head with v2, from cached comparables
+      // (no PropertyData credits) plus the free Land Registry history. ?beds= takes a JSON map
+      // of address -> bedrooms to use where the sold data has none or it is wrong.
+      let beds = {};
+      try { beds = JSON.parse(url.searchParams.get("beds") || "{}"); } catch (e) {}
+      const opts = { calibration: tuning.calibration, distScale: num("dist"), streetBonus: num("street"), postcodeBonus: num("pcb") };
+      const noLast = url.searchParams.get("nolast") === "1";
+      const rows = [];
+      let cursor;
+      do {
+        const page = await env.USAGE.list({ prefix: "avmtest:vspd:", cursor, limit: 1000 });
+        for (const k of page.keys) {
+          const cached = JSON.parse(await env.USAGE.get(k.name) || "null");
+          if (!cached || !cached.rows) continue;
+          const pc = pdPostcode(cached.postcode);
+          const sold = JSON.parse(await env.USAGE.get("avmsold2:" + pc.replace(" ", "")) || "[]");
+          const area = await pdGrowth(env, pdDistrict(pc), false);
+          const growthRate = avmGrowthRate(area);
+          for (const t of cached.rows) {
+            const own = sold.find((r) => String(r.address).toLowerCase() === String(t.address).toLowerCase() && r.date === t.date) || {};
+            const bedrooms = Number(beds[t.address]) || Number(t.bedrooms) || Number(own.bedrooms) || null;
+            const salePc = avmPostcodeOf(t.address) || pc;
+            const last = noLast ? null : await avmLastSale(env, t.address, salePc, t.date);
+            const v2 = avmValueV2({ subject: { type: t.type, sqft: t.sqft, bedrooms, address: t.address, exclude: t.address }, sold, asOf: t.date, growthRate, lastSale: last, subjectMiles: avmMiles(own.distance), ...opts });
+            const err = (x) => x ? Math.round((x / t.price - 1) * 1000) / 10 : null;
+            rows.push({ address: t.address, date: t.date, type: t.type, sqft: t.sqft, bedrooms, price: t.price,
+              old: t.ours, oldErr: t.oursErr, pd: t.pd, pdErr: t.pdErr,
+              v2: v2.ok ? v2.value : null, v2Err: v2.ok ? err(v2.value) : null,
+              lastSale: last ? { price: last.price, date: last.date } : null, parts: v2.parts || { failed: v2.reason } });
+          }
+        }
+        cursor = page.list_complete ? null : page.cursor;
+      } while (cursor);
+      const sum = (key) => {
+        const e = rows.map((r) => r[key]).filter((x) => x !== null && x !== undefined).map(Math.abs).sort((a, b) => a - b);
+        const share = (lim) => e.length ? Math.round(e.filter((x) => x <= lim).length / e.length * 100) : null;
+        return { n: e.length, within5: share(5), within10: share(10), within15: share(15), medianAbsErr: e.length ? (e.length % 2 ? e[(e.length - 1) / 2] : (e[e.length / 2 - 1] + e[e.length / 2]) / 2) : null };
+      };
+      return json({ opts, summary: { old: sum("oldErr"), v2: sum("v2Err"), propertyData: sum("pdErr") }, rows }, 200, cors);
     }
     if (url.pathname === "/avm-test/vs-pd") {
       // Head-to-head on real recent sales in one area: our value (earlier sales only) vs PropertyData's
