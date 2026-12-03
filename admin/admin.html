@@ -224,11 +224,11 @@ label { display: block; font-size: 13px; color: var(--muted); margin-bottom: 4px
           return el("tr", { cls: "click", onclick: function () { openMember(m); } }, [
             td(el("div", null, [el("div", { text: m.name || "(no name)" }), el("div", { cls: "muted", text: m.email })])),
             td(PLAN_NAMES[m.plan] || m.plan), td(el("span", null, [statusPill(m), m.test ? " " : null, m.test ? el("span", { cls: "pill test", text: "test" }) : null])),
-            td((m.used.pd + m.used.ai) + " of " + a.pd, "num"), td(String(m.used.ai), "num"), td(day(m.joined)),
+            a.valuations ? td((m.used.pd + m.used.ai) + " of " + a.pd, "num") : td(m.used.pd + " of " + a.pd, "num"), a.valuations ? td(String(m.used.ai), "num") : td(m.used.ai + " of " + a.ai, "num"), td(day(m.joined)),
           ]);
         });
         list.textContent = "";
-        list.appendChild(table(["Member", "Plan", "Status", "Used valuations (all tools)", "Of which HMO, commercial or renovation", "Joined"], rows, { empty: members.length ? "No members match." : "No members yet." }));
+        list.appendChild(table(["Member", "Plan", "Status", "Used valuations", "Used HMO, commercial or renovation checks", "Joined"], rows, { empty: members.length ? "No members match." : "No members yet." }));
       }
       [q, planSel, stSel].forEach(function (x) { x.addEventListener("input", draw); });
       sec.appendChild(detail);
@@ -282,8 +282,8 @@ label { display: block; font-size: 13px; color: var(--muted); margin-bottom: 4px
       el("div", { text: "Joined" }), el("div", { text: when(m.joined) }),
       el("div", { text: "Last change" }), el("div", { text: when(m.updated) }),
       el("div", { text: "Password" }), el("div", { text: m.passwordSet ? "Set " + day(m.passwordSet) : (m.setupSent ? "Not set yet (account email sent " + day(m.setupSent) + ")" : "Not set yet") }),
-      el("div", { text: "This month" }), el("div", { text: (m.used.pd + m.used.ai) + " valuations used (" + m.used.pd + " Instant Valuations, " + m.used.ai + " HMO, commercial or renovation checks)" }),
-      el("div", { text: "Allowance" }), el("div", { text: m.allowances ? m.allowances.pd + " valuations (any tool) and " + m.allowances.xray + " X-Rays a month" : "None (not active)" }),
+      el("div", { text: "This month" }), el("div", { text: m.used.pd + " Instant Valuations, " + m.used.ai + " HMO, commercial or renovation checks" }),
+      el("div", { text: "Allowance" }), el("div", { text: m.allowances ? (m.allowances.valuations ? m.allowances.pd + " valuations (any tool) and " : m.allowances.pd + " valuations, " + m.allowances.ai + " AI checks, ") + m.allowances.xray + " X-Rays a month" : "None (not active)" }),
       el("div", { text: "Monthly value" }), el("div", { text: gbp(m.monthly, 2) }),
     ]));
     kids.push(el("div", { cls: "grid2" }, [
@@ -306,7 +306,8 @@ label { display: block; font-size: 13px; color: var(--muted); margin-bottom: 4px
     if (!isNew) {
       var b = m.bonus || { pd: 0, ai: 0, xray: 0 };
       var pd = el("input", { type: "number", min: "0", max: "100", value: String(b.pd) });
-      var ai = el("input", { type: "hidden", value: String(b.ai) });
+      var shared = !!(m.allowances && m.allowances.valuations);
+      var ai = el("input", { type: shared ? "hidden" : "number", min: "0", max: "100", value: String(b.ai) });
       var xr = el("input", { type: "number", min: "0", max: "100", value: String(b.xray) });
       var give = el("button", { cls: "btn alt", text: "Save extra allowance" });
       give.addEventListener("click", function () {
@@ -317,7 +318,7 @@ label { display: block; font-size: 13px; color: var(--muted); margin-bottom: 4px
       });
       kids.push(el("h2", { text: "Extra allowance this month", style: "margin-top:20px" }));
       kids.push(el("p", { cls: "muted", text: "On top of the plan, until the end of this month. Use it for goodwill or a top-up paid outside the site." }));
-      kids.push(el("div", { cls: "bar" }, [field("Valuations (any tool)", pd), ai, field("Equity X-Rays", xr), el("div", { style: "align-self:flex-end" }, [give])]));
+      kids.push(el("div", { cls: "bar" }, [field(shared ? "Valuations (any tool)" : "Instant Valuations", pd), shared ? ai : field("AI checks", ai), field("Equity X-Rays", xr), el("div", { style: "align-self:flex-end" }, [give])]));
     }
     kids.push(msg);
     box.appendChild(el("div", { cls: "card detail" }, kids));
@@ -382,11 +383,11 @@ label { display: block; font-size: 13px; color: var(--muted); margin-bottom: 4px
       sec.textContent = "";
       var rows = r[0].plans.map(function (p) {
         var n = members.filter(function (m) { return m.plan === p.id && m.active && !m.test && !/^trial/.test(m.status); }).length;
-        return el("tr", null, [td(p.name), td(p.monthly ? gbp(p.monthly) : "Free", "num"), td(p.annual ? gbp(p.annual) : "", "num"), td(String(p.pd), "num"), td(String(p.xray), "num"), td(p.id === "trial" ? "" : String(n), "num")]);
+        return el("tr", null, [td(p.name), td(p.monthly ? gbp(p.monthly) : "Free", "num"), td(p.annual ? gbp(p.annual) : "", "num"), td(String(p.pd), "num"), r[0].shared ? null : td(String(p.ai), "num"), td(String(p.xray), "num"), td(p.id === "trial" ? "" : String(n), "num")]);
       });
       sec.appendChild(el("div", { cls: "card" }, [el("h2", { text: "Plans and allowances" }),
-        table(["Plan", "Monthly", "Annual", "Valuations a month (any tool)", "X-Rays a month", "Count paying"], rows),
-        el("p", { cls: "muted", text: "Prices include VAT. The free trial is 7 days on Starter. Allowances reset on the 1st of each month. One valuations allowance covers Instant Valuations and the HMO, commercial and renovation checks. Prices are charged by Stripe through GHL, so a price change is made there (and here, so the revenue estimate matches). To give one member more this month, use Extra allowance on their page in Members." })]));
+        table(["Plan", "Monthly", "Annual", "Valuations a month" + (r[0].shared ? " (any tool)" : ""), r[0].shared ? null : "AI checks a month", "X-Rays a month", "Count paying"].filter(Boolean), rows),
+        el("p", { cls: "muted", text: "Prices include VAT. The free trial is 7 days on Starter. Allowances reset on the 1st of each month." + (r[0].shared ? " One valuations allowance covers Instant Valuations and the HMO, commercial and renovation checks." : "") + " Prices are charged by Stripe through GHL, so a price change is made there (and here, so the revenue estimate matches). To give one member more this month, use Extra allowance on their page in Members." })]));
     });
   }
 

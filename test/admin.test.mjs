@@ -7,7 +7,7 @@ const SITE = "https://valuationsecrets.co.uk";
 const SELF = "https://w";
 const ADMIN = "a".repeat(40);
 const HOOK = "h".repeat(40);
-const envNew = () => ({ USAGE: kv(), MEMBER_SECRET: "s".repeat(40), ALLOWED_ORIGINS: SITE, GHL_WEBHOOK_SECRET: HOOK, GHL_API_TOKEN: "pit-test", GHL_LOGIN_FIELD_ID: "fld", ADMIN_KEY: ADMIN });
+const envNew = () => ({ USAGE: kv(), MEMBER_SECRET: "s".repeat(40), ALLOWED_ORIGINS: SITE, GHL_WEBHOOK_SECRET: HOOK, GHL_API_TOKEN: "pit-test", GHL_LOGIN_FIELD_ID: "fld", ADMIN_KEY: ADMIN, PRICING_V2: "1" });
 const ghlCalls = [];
 globalThis.fetch = async (u, init = {}) => { ghlCalls.push({ url: String(u), method: init.method, body: init.body ? JSON.parse(init.body) : null }); return new Response("{}", { status: 200 }); };
 const call = (env, path, { method = "GET", body, headers = {}, origin = SELF, key = ADMIN } = {}) => {
@@ -132,4 +132,17 @@ test("site content: saved from the dashboard, read by the site, checked", async 
   assert.equal(d.content.banner.text, "Thu  b 7pm /b ".replace(/\s+/g, " ").trim(), "no tags kept");
   assert.equal(d.content.quick.headline, "Value any UK home");
   assert.equal(d.content.quick.intro, "", "empty = keep the page's own text");
+});
+
+test("old plans stay until PRICING_V2=1 is set", async () => {
+  const env = envNew(); delete env.PRICING_V2;
+  const d = await (await call(env, "/admin/plans")).json();
+  assert.equal(d.shared, false);
+  assert.deepEqual(d.plans.map((p) => [p.id, p.monthly, p.pd, p.ai, p.xray]), [["trial", 0, 1, 1, 0], ["starter", 27, 2, 2, 0], ["pro", 47, 5, 3, 0], ["investor", 97, 6, 5, 2], ["partner", 197, 10, 10, 5]]);
+  await hook(env, { contact_id: "old111aaa", email: "o@x.co", first_name: "Olu", plan: "Pro", status: "active" });
+  const tok = (await (await call(env, "/admin/sign", { method: "POST", body: { id: "old111aaa" } })).json()).token;
+  const me = await (await call(env, "/auth/me", { method: "GET", key: "", origin: SITE, headers: { "X-Member-Token": tok } })).json();
+  assert.deepEqual(me.allowances, { pd: 5, ai: 3, xray: 0 });
+  const on = await (await call(envNew(), "/admin/plans")).json();
+  assert.equal(on.shared, true);
 });

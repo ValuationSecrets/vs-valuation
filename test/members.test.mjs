@@ -6,7 +6,7 @@ function kv() { const m = new Map(); return { get: async (k) => (m.has(k) ? m.ge
 const ORIGIN = "https://valuationsecrets.co.uk";
 const HOOK = "h".repeat(40);
 function envNew() {
-  return { USAGE: kv(), MEMBER_SECRET: "s".repeat(40), ALLOWED_ORIGINS: ORIGIN, GHL_WEBHOOK_SECRET: HOOK, GHL_API_TOKEN: "pit-test", GHL_LOGIN_FIELD_ID: "fld123", ADMIN_KEY: "a".repeat(40) };
+  return { USAGE: kv(), MEMBER_SECRET: "s".repeat(40), ALLOWED_ORIGINS: ORIGIN, GHL_WEBHOOK_SECRET: HOOK, GHL_API_TOKEN: "pit-test", GHL_LOGIN_FIELD_ID: "fld123", ADMIN_KEY: "a".repeat(40), PRICING_V2: "1" };
 }
 const ghlCalls = [];
 globalThis.fetch = async (u, init = {}) => {
