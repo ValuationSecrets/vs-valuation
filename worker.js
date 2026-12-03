@@ -1762,6 +1762,9 @@ export function avmValue(input) {
   const sq = subject.sqft * cal;
   const asIs = q(AVM_COND_PCT[cond]) * sq;
   const gdv = q(AVM_GDV_PCT) * sq;
+  // Guide ranges: GDV from the lower half of the cosmetically refreshed (middle) band; resale from the top band.
+  const gdvLow = q(0.25) * sq, gdvHigh = q(0.5) * sq;
+  const flipLow = Math.max(q(0.75) * sq * marketAdj, gdvHigh), flipHigh = Math.max(q(0.95) * sq * marketAdj, flipLow);
   const flip = Math.max(q(AVM_FLIP_PCT) * sq * marketAdj, gdv);
 
   // Lender-style evidence: cosmetic-band sales in the last 12 months.
@@ -1786,7 +1789,9 @@ export function avmValue(input) {
     low: avmRound(asIs * (1 - margin)),
     high: avmRound(asIs * (1 + margin)),
     refinanceValue: avmRound(gdv),
+    refinanceRange: [avmRound(gdvLow), avmRound(gdvHigh)],
     resaleValue: avmRound(flip),
+    resaleRange: [avmRound(flipLow), avmRound(flipHigh)],
     confidence,
     condition: cond,
     evidence: {
@@ -1822,6 +1827,9 @@ export function avmBacktest(sold, area, opts = {}) {
       inRange: Number(t.price) >= v.low && Number(t.price) <= v.high,
       inBands: Number(t.price) >= v.evidence.bandsPsf.needsWork * Number(t.sqf) * 0.9 && Number(t.price) <= v.resaleValue * 1.1,
       confidence: v.confidence, comparables: v.evidence.comparables,
+      gdvWidth: Math.round(((v.refinanceRange[1] - v.refinanceRange[0]) / v.refinanceValue) * 1000) / 1000,
+      flipWidth: Math.round(((v.resaleRange[1] - v.resaleRange[0]) / v.resaleValue) * 1000) / 1000,
+      asIsWidth: Math.round(((v.high - v.low) / v.asIsValue) * 1000) / 1000,
     });
   }
   return { growthRate, rows, summary: avmSummary(rows) };
@@ -1842,6 +1850,10 @@ export function avmSummary(rows) {
     within20: pct((r) => Math.abs(r.error) <= 0.2),
     inRange: pct((r) => r.inRange),
     inBands: pct((r) => r.inBands),
+    widths: Object.fromEntries(["gdvWidth", "flipWidth", "asIsWidth"].map((k) => {
+      const xs = done.map((r) => r[k]).filter((x) => typeof x === "number").sort((a, b) => a - b);
+      return [k, xs.length ? { median: Math.round(xs[Math.floor(xs.length / 2)] * 1000) / 10, p90: Math.round(xs[Math.floor(xs.length * 0.9)] * 1000) / 10, max: Math.round(xs[xs.length - 1] * 1000) / 10, over20: Math.round((xs.filter((x) => x > 0.2).length / xs.length) * 1000) / 10 } : null];
+    })),
   };
 }
 
