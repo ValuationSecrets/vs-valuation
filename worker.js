@@ -2212,7 +2212,7 @@ async function avmSoldPlus(env, pc, useLr) {
 export function avmBacktest(sold, area, opts = {}) {
   const growthRate = avmGrowthRate(area);
   const tests = (sold || [])
-    .filter((r) => r.source !== "lr" && avmStandard(r) && avmType(r.type) && Number(r.sqf) >= 150 && Number(r.price) > 10000 && !isNaN(new Date(r.date)))
+    .filter((r) => (opts.lrTests || r.source !== "lr") && avmStandard(r) && avmType(r.type) && Number(r.sqf) >= 150 && Number(r.price) > 10000 && !isNaN(new Date(r.date)))
     .sort((a, b) => String(b.date).localeCompare(String(a.date)))
     .slice(0, opts.tests || 20);
   const rows = [];
@@ -2221,7 +2221,9 @@ export function avmBacktest(sold, area, opts = {}) {
       // v2 on the same sale (no own last sale here: that needs Land Registry, see /avm-test/h2h).
       const w = avmValueV2({ subject: { type: avmType(t.type), sqft: Number(t.sqf), bedrooms: Number(t.bedrooms) || null, address: t.address, exclude: t.address }, sold, asOf: t.date, growthRate, subjectMiles: avmMiles(t.distance), calibration: opts.calibration, distScale: opts.distScale, streetBonus: opts.streetBonus, postcodeBonus: opts.postcodeBonus });
       if (!w.ok) { rows.push({ date: t.date, type: avmType(t.type), price: Number(t.price), skipped: w.reason }); continue; }
-      rows.push({ date: t.date, type: avmType(t.type), sqft: Number(t.sqf), price: Number(t.price), asIs: w.value, error: Math.round((w.value / Number(t.price) - 1) * 1000) / 1000, floorAdjusted: w.parts.floorArea.adjusted });
+      // The confidence label members would see comes from the v1 spread (avmApplyV2 keeps it).
+      const v1 = avmValue({ subject: { type: avmType(t.type), sqft: Number(t.sqf), exclude: t.address }, sold, asOf: t.date, growthRate, condition: 3 });
+      rows.push({ date: t.date, type: avmType(t.type), sqft: Number(t.sqf), price: Number(t.price), asIs: w.value, error: Math.round((w.value / Number(t.price) - 1) * 1000) / 1000, floorAdjusted: w.parts.floorArea.adjusted, source: t.source === "lr" ? "lr" : "pd", confidence: v1.ok ? v1.confidence : "low" });
       continue;
     }
     const v = avmValue({ subject: { type: avmType(t.type), sqft: Number(t.sqf), exclude: t.address }, sold, asOf: t.date, growthRate, condition: 3, calibration: opts.calibration, beta: opts.beta, dist: opts.dist, recency: opts.recency });
@@ -2476,14 +2478,18 @@ async function handleAvmTest(env, url, cors) {
           const soldRaw = await env.USAGE.get("avmsold2:" + pc.replace(" ", ""));
           if (!soldRaw) continue;
           const area = await pdGrowth(env, pdDistrict(pc), false);
-          const bt = avmBacktest(await avmSoldPlus(env, pc, url.searchParams.get("lr") === "1"), area, { tests: parseInt(env.AVM_TEST_SALES || "20", 10), ...tuning });
+          if (url.searchParams.get("pc") && pdPostcode(url.searchParams.get("pc")) !== pc) continue;
+          const lrTests = url.searchParams.get("lrtest") === "1";
+          const bt = avmBacktest(await avmSoldPlus(env, pc, url.searchParams.get("lr") === "1" || lrTests), area, { tests: Math.min(400, parseInt(url.searchParams.get("tests") || env.AVM_TEST_SALES || "20", 10)), lrTests, ...tuning });
           areas.push({ postcode: pc, ...bt.summary }); rows.push(...bt.rows);
         }
         cursor = page.list_complete ? null : page.cursor;
       } while (cursor);
       const byType = {};
       for (const r of rows) (byType[r.type] = byType[r.type] || []).push(r);
-      return json({ tuning, areas, overall: avmSummary(rows), byType: Object.fromEntries(Object.entries(byType).map(([k, v]) => [k, avmSummary(v)])) }, 200, cors);
+      const byConf = {};
+      for (const r of rows) if (r.confidence) (byConf[r.confidence] = byConf[r.confidence] || []).push(r);
+      return json({ tuning, areas, overall: avmSummary(rows), byConfidence: Object.fromEntries(Object.entries(byConf).map(([k, v]) => [k, avmSummary(v)])), rows: url.searchParams.get("rows") === "1" ? rows.map((r) => ({ type: r.type, error: r.error, confidence: r.confidence, source: r.source })) : undefined, byType: Object.fromEntries(Object.entries(byType).map(([k, v]) => [k, avmSummary(v)])) }, 200, cors);
     }
     if (url.pathname === "/avm-test/db") {
       // Build our own sales database for one area a step at a time (?postcode=), or list areas (no postcode).

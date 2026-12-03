@@ -57,3 +57,13 @@ test("listing images rejects bad files", () => {
   assert.equal(listingImages([{ media_type: "image/png", data: "iVBORw0KGgo=" }]).length, 1);
   assert.throws(() => listingImages([{ media_type: "application/pdf", data: "abc" }]));
 });
+
+import { avmBacktest } from "../worker.js";
+test("back-test can use our Land Registry sales as test subjects and labels confidence", () => {
+  const sold = Array.from({ length: 80 }, (_, i) => ({ source: i % 2 ? "lr" : undefined, date: `2026-${String(1 + (i % 11)).padStart(2, "0")}-15`, address: `${i} A Road, LS6 3HN`, price: 200000 + (i % 7) * 15000, sqf: 900 + (i % 5) * 50, type: "Terraced", distance: "0.2 mi" }));
+  const without = avmBacktest(sold, null, { tests: 100, v2: true });
+  const withLr = avmBacktest(sold, null, { tests: 100, v2: true, lrTests: true });
+  assert.ok(withLr.rows.length > without.rows.length);
+  assert.ok(withLr.rows.filter((r) => r.source === "lr").length > 0);
+  assert.ok(withLr.rows.every((r) => r.skipped || ["high", "medium", "low"].includes(r.confidence)));
+});
