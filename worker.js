@@ -1590,6 +1590,10 @@ async function handlePd(request, env, url, cors) {
           if (a && a.ok) {
             out.refinanceValue = a.refinanceValue;
             out.resaleValue = a.resaleValue;
+            out.refinanceConfidence = a.refinanceConfidence;
+            out.resaleConfidence = a.resaleConfidence;
+            // Low confidence: show the sales behind the figure so the member can judge.
+            if (a.refinanceConfidence === "low" || a.resaleConfidence === "low") out.comparables = a.comparables;
             if (env.AVM_ASIS === "1") { out.saleValue = a.asIsValue; out.low = a.low; out.high = a.high; out.confidence = a.confidence; }
           }
         } catch (e) { console.error("avm failed", e && e.message); }
@@ -1783,6 +1787,18 @@ export function avmValue(input) {
   // Wider ranges after the back-test: only about a third of prices fell inside the old ones.
   const margin = { high: 0.12, medium: 0.17, low: 0.25 }[confidence];
 
+  // One figure plus a confidence level for GDV and resale (as PropertyData and Hometrack show values):
+  // half the width of the guide range, as a share of the figure: up to 5% High, up to 10% Medium, else Low.
+  // Never higher than the overall comparables confidence; GDV drops a level with under 3 refreshed sales in 12 months.
+  const lv = ["low", "medium", "high"];
+  const byWidth = (lo, hi, mid) => { const hw = (hi - lo) / 2 / mid; return hw <= 0.05 ? "high" : hw <= 0.1 ? "medium" : "low"; };
+  const cap = (c) => lv[Math.min(lv.indexOf(c), lv.indexOf(confidence))];
+  let refinanceConfidence = cap(byWidth(gdvLow, gdvHigh, gdv));
+  if (gdvEvidence < 3) refinanceConfidence = lv[Math.max(0, lv.indexOf(refinanceConfidence) - 1)];
+  const resaleConfidence = cap(byWidth(flipLow, flipHigh, flip));
+  const topComps = [...comps].sort((a, b) => b.w - a.w).slice(0, 8)
+    .map((c) => ({ address: c.address || null, date: c.date, price: c.price, sqft: c.sqf, type: c.t, miles: c.miles }));
+
   return {
     ok: true,
     asIsValue: avmRound(asIs),
@@ -1792,6 +1808,9 @@ export function avmValue(input) {
     refinanceRange: [avmRound(gdvLow), avmRound(gdvHigh)],
     resaleValue: avmRound(flip),
     resaleRange: [avmRound(flipLow), avmRound(flipHigh)],
+    refinanceConfidence,
+    resaleConfidence,
+    comparables: topComps,
     confidence,
     condition: cond,
     evidence: {

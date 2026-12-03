@@ -106,3 +106,10 @@ test("repeat sales: a refurbished flip lands near the resale figure", () => {
   assert.equal(avmRepeatSummary(rows).refurb.n, 1);
   assert.ok(!("address" in r));
 });
+
+test("GDV and resale each get a confidence level and the top comparables", () => {
+  const v = avmValue({ subject: { type: "terraced_house", sqft: 1000 }, sold: market(), area, asOf: "2026-12-02" });
+  for (const k of ["refinanceConfidence", "resaleConfidence"]) assert.ok(["high", "medium", "low"].includes(v[k]), `${k} ${v[k]}`);
+  assert.ok(["high", "medium", "low"].indexOf(v.resaleConfidence) >= ["high", "medium", "low"].indexOf(v.confidence), "never above overall confidence");
+  assert.ok(v.comparables.length > 0 && v.comparables.length <= 8 && v.comparables[0].price > 0);
+});
