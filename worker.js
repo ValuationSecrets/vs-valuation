@@ -2068,7 +2068,7 @@ export function avmMergeSold(pdRows, lrRows) {
   return [...(pdRows || []), ...(lrRows || []).filter((r) => !seen.has(key(r)))];
 }
 
-const EPC_STEP = 40;
+const EPC_STEP = 45; // about 15 KV writes per area in total (one per step)
 async function avmDbStep(env, pc) {
   const pcKey = pc.replace(" ", "");
   const done = await env.USAGE.get("avmlr:" + pcKey);
@@ -2145,7 +2145,8 @@ SELECT ?pc ?paon ?saon ?street ?amount ?date ?ptype ?cat WHERE {
       if (!facts) {
         try {
           const res = await fetch(`${EPC_BASE}/api/certificate?certificate_number=${encodeURIComponent(h.cert)}`, { headers: auth });
-          if (res.ok) { const doc = ((await res.json()) || {}).data; if (doc) { facts = epcFacts(doc); await env.USAGE.put(ck, JSON.stringify(facts), { expirationTtl: PD_CACHE_TTL * 12 }); } }
+          // No per-certificate cache write here: the free Workers plan allows only 1,000 KV writes a day.
+          if (res.ok) { const doc = ((await res.json()) || {}).data; if (doc) facts = epcFacts(doc); }
           else st.log.push("epc cert " + res.status);
         } catch (e) { st.log.push("epc cert error"); }
       }
