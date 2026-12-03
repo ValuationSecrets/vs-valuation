@@ -1,0 +1,80 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { avmValue, avmBacktest, avmWeightedQuantile, avmGrowthRate, avmType } from "../worker.js";
+
+// A made-up street market: terraced houses around £250/sq ft today, rising 4% a year,
+// with condition spread (needs work 0.85x, cosmetic 1.0x, high-end 1.15x) and noise.
+function market(seed = 1, n = 100) {
+  let s = seed;
+  const rnd = () => { s = (s * 16807) % 2147483647; return s / 2147483647; };
+  const out = [];
+  const today = new Date("2026-12-01");
+  for (let i = 0; i < n; i++) {
+    const months = rnd() * 30;
+    const date = new Date(today.getTime() - months * 30.4375 * 864e5).toISOString().slice(0, 10);
+    const sqf = Math.round(700 + rnd() * 700);
+    const c = rnd();
+    const cond = c < 0.25 ? 0.85 : c < 0.75 ? 1 : 1.15;
+    const psfThen = 250 * cond * (0.95 + rnd() * 0.1) / Math.pow(1.04, months / 12);
+    out.push({ date, address: `${i} Test Street`, price: Math.round(psfThen * sqf), sqf, type: i % 10 === 0 ? "Flat" : "Terraced", distance: (rnd() * 0.6).toFixed(2) + " mi", price_per_sqf: Math.round(psfThen) });
+  }
+  return out;
+}
+const area = { points: [{ label: "Dec 2019", value: 200000 }, { label: "Dec 2026", value: Math.round(200000 * Math.pow(1.04, 7)) }] };
+
+test("types map to PropertyData types", () => {
+  assert.equal(avmType("Terraced"), "terraced_house");
+  assert.equal(avmType("Semi-detached"), "semi-detached_house");
+  assert.equal(avmType("Detached"), "detached_house");
+  assert.equal(avmType("Flat"), "flat");
+  assert.equal(avmType("Other"), "");
+});
+
+test("growth rate from yearly points", () => {
+  assert.ok(Math.abs(avmGrowthRate(area) - 0.04) < 0.001);
+  assert.equal(avmGrowthRate(null), 0);
+});
+
+test("weighted quantile", () => {
+  const items = [1, 2, 3, 4, 5].map((v) => ({ v, w: 1 }));
+  assert.equal(avmWeightedQuantile(items, 0.5), 3);
+  assert.ok(avmWeightedQuantile(items, 0.1) >= 1);
+});
+
+test("three values are in order and near the true bands", () => {
+  const v = avmValue({ subject: { type: "terraced_house", sqft: 1000 }, sold: market(), area, asOf: "2026-12-02", condition: 3 });
+  assert.equal(v.ok, true);
+  assert.ok(v.refinanceValue < v.resaleValue, "GDV below flip");
+  assert.ok(Math.abs(v.asIsValue - 250000) / 250000 < 0.06, `as-is ${v.asIsValue}`);
+  assert.ok(v.resaleValue > 270000 && v.resaleValue < 305000, `flip ${v.resaleValue}`);
+  assert.ok(v.refinanceValue > 225000 && v.refinanceValue < 255000, `gdv ${v.refinanceValue}`);
+});
+
+test("as-is rises with condition", () => {
+  const vals = [1, 2, 3, 4, 5].map((c) => avmValue({ subject: { type: "terraced_house", sqft: 1000 }, sold: market(), area, asOf: "2026-12-02", condition: c }).asIsValue);
+  for (let i = 1; i < vals.length; i++) assert.ok(vals[i] >= vals[i - 1], vals.join(","));
+});
+
+test("ignores later sales and never mixes flats with houses", () => {
+  const sold = market().map((r) => ({ ...r, date: "2027-06-01" }));
+  assert.equal(avmValue({ subject: { type: "terraced_house", sqft: 1000 }, sold, area, asOf: "2026-12-02" }).ok, false);
+  const flats = avmValue({ subject: { type: "flat", sqft: 1000 }, sold: market(), area, asOf: "2026-12-02" });
+  assert.ok(!flats.ok || flats.evidence.comparables <= 10);
+});
+
+test("asking prices nudge the flip value within the cap", () => {
+  const sold = market();
+  const hot = Array.from({ length: 10 }, () => ({ type: "Terraced", price_per_sqf: 400 }));
+  const base = avmValue({ subject: { type: "terraced_house", sqft: 1000 }, sold, area, asOf: "2026-12-02" });
+  const up = avmValue({ subject: { type: "terraced_house", sqft: 1000 }, sold, asking: hot, area, asOf: "2026-12-02" });
+  assert.ok(up.resaleValue > base.resaleValue);
+  assert.ok(up.resaleValue <= base.resaleValue * 1.031 + 1000);
+  assert.equal(up.refinanceValue, base.refinanceValue, "GDV ignores asking prices");
+});
+
+test("back-test on the made-up market", () => {
+  const bt = avmBacktest(market(7, 120), area, { tests: 20 });
+  assert.ok(bt.summary.valued >= 15);
+  // Condition is hidden from the model here, so errors reflect the +/-15% condition spread.
+  assert.ok(bt.summary.medianAbsError < 15, JSON.stringify(bt.summary));
+});

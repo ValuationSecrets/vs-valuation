@@ -70,6 +70,10 @@ export default {
       if (!originOk) return json({ error: "This website is not allowed to send X-Ray requests." }, 403, cors);
       return handleXray(request, env, url, cors);
     }
+    if (request.method === "GET" && (url.pathname === "/avm-test" || url.pathname === "/avm-test/summary")) {
+      if (env.AVM_TEST_OPEN !== "1" || !env.USAGE) return json({ error: "Not found" }, 404, cors);
+      return handleAvmTest(env, url, cors);
+    }
     if (url.pathname.startsWith("/pd/")) {
       if (!originOk) return json({ error: "This website is not allowed to request valuations." }, 403, cors);
       if (!env.USAGE) return json({ error: "Valuations are not set up yet." }, 503, cors);
@@ -1562,6 +1566,19 @@ async function handlePd(request, env, url, cors) {
         area: await pdGrowth(env, pdDistrict(pc), true),
         used: repeat ? used : used + 1, limit, resetsOn: pdResetDate(),
       };
+      // Our own AVM: refinance (GDV), resale (flip) and as-is values. Switched on with AVM_ENABLED=1.
+      // Until the back-test is signed off, the headline as-is figure stays PropertyData's unless AVM_ASIS=1.
+      if (env.AVM_ENABLED === "1") {
+        try {
+          const a = await avmForProperty(env, pc, p, v.estimate);
+          out.avm = a;
+          if (a && a.ok) {
+            out.refinanceValue = a.refinanceValue;
+            out.resaleValue = a.resaleValue;
+            if (env.AVM_ASIS === "1") { out.saleValue = a.asIsValue; out.low = a.low; out.high = a.high; out.confidence = a.confidence; }
+          }
+        } catch (e) { console.error("avm failed", e && e.message); }
+      }
       if (!repeat) {
         const item = { key: cacheKey, at: new Date().toISOString(), postcode: pc, address, saleValue: out.saleValue, refinanceValue: out.refinanceValue, low, high };
         await env.USAGE.put("pdrecent:" + id, JSON.stringify([item, ...recent.filter((r) => r.key !== cacheKey)].slice(0, 50)));
@@ -1573,5 +1590,301 @@ async function handlePd(request, env, url, cors) {
     if (e instanceof PdError) return json({ error: e.message }, e.status, cors);
     console.error("pd route failed", e && e.stack ? e.stack : e);
     return json({ error: "The valuation could not finish. Please try again in a moment." }, 502, cors);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Our own AVM: three values from sold comparables
+// ---------------------------------------------------------------------------
+// Sold comparables come from PropertyData /sold-prices-per-sqf (Land Registry sales
+// matched to EPC floor areas). Each sale is brought to today's prices with the area
+// trend (/growth), weighted by recency, distance and size, and turned into a
+// weighted spread of price per sq ft. The spread is read as three condition bands:
+//   needs work      bottom quarter
+//   cosmetic        middle half (25th to 75th percentile)
+//   high-end        top quarter
+// Values (all x the subject's floor area):
+//   Refinance value (GDV)  lower half of the cosmetic band (37.5th percentile), sold evidence only
+//   Resale value (flip)    middle of the high-end band (87.5th percentile), nudged (capped) by asking prices
+//   Market value as-is     the percentile for its condition (from photos, or the finish the member picks)
+// The pure functions below take plain data, so they can be tested and back-tested offline.
+
+const AVM_COND_PCT = { 1: 0.1, 2: 0.25, 3: 0.5, 4: 0.7, 5: 0.85 };
+const AVM_FINISH_COND = { unmodernised: 1, below_average: 2, average: 3, high: 4, very_high: 5 };
+const AVM_GDV_PCT = 0.375;
+const AVM_FLIP_PCT = 0.875;
+const AVM_ASKING_PREMIUM = 1.04; // asking prices usually sit a few per cent above sold prices; tune from back-tests
+const AVM_MARKET_CAP = 0.03; // the asking-price nudge on the flip value is capped at +/-3%
+const AVM_MAX_MONTHS = 36;
+
+export function avmType(t) {
+  const s = String(t || "").toLowerCase();
+  if (/flat|maisonette|apartment|studio/.test(s)) return "flat";
+  if (/semi/.test(s)) return "semi-detached_house";
+  if (/terrace|town/.test(s)) return "terraced_house";
+  if (/detached|bungalow/.test(s)) return "detached_house";
+  return "";
+}
+
+function avmMonthsBetween(a, b) {
+  return (b.getTime() - a.getTime()) / (1000 * 60 * 60 * 24 * 30.4375);
+}
+
+function avmMiles(d) {
+  const m = /([\d.]+)\s*(mi|km|m)?/i.exec(String(d ?? ""));
+  if (!m) return null;
+  const x = Number(m[1]);
+  if (!isFinite(x)) return null;
+  const unit = (m[2] || "mi").toLowerCase();
+  return unit === "km" ? x * 0.621371 : unit === "m" ? x / 1609.34 : x;
+}
+
+// Yearly price change from the /growth points (labels hold years, e.g. "Dec 2019" or "2019").
+export function avmGrowthRate(area) {
+  const pts = (area && area.points) || [];
+  const year = (l) => { const m = /(19|20)\d{2}/.exec(String(l)); return m ? Number(m[0]) : null; };
+  const good = pts.filter((p) => Number(p.value) > 0 && year(p.label) !== null);
+  if (good.length < 2) return 0;
+  const a = good[0], b = good[good.length - 1];
+  const years = year(b.label) - year(a.label);
+  if (years <= 0) return 0;
+  const r = Math.pow(Number(b.value) / Number(a.value), 1 / years) - 1;
+  return Math.max(-0.1, Math.min(0.15, r));
+}
+
+export function avmWeightedQuantile(items, p) {
+  const s = items.filter((x) => x.w > 0).sort((a, b) => a.v - b.v);
+  if (!s.length) return null;
+  const total = s.reduce((t, x) => t + x.w, 0);
+  let acc = 0;
+  for (let i = 0; i < s.length; i++) {
+    const mid = acc + s[i].w / 2;
+    if (mid >= p * total) {
+      if (i === 0) return s[0].v;
+      const prevMid = acc - s[i - 1].w / 2;
+      const f = (p * total - prevMid) / (mid - prevMid);
+      return s[i - 1].v + f * (s[i].v - s[i - 1].v);
+    }
+    acc += s[i].w;
+  }
+  return s[s.length - 1].v;
+}
+
+function avmRound(x) {
+  if (!isFinite(x) || x <= 0) return null;
+  const step = x >= 1000000 ? 5000 : 1000;
+  return Math.round(x / step) * step;
+}
+
+// Picks and weights the comparables for one subject, as at a date (sales on or after it are ignored).
+export function avmComparables(sold, subject, asOf, growthRate) {
+  const type = subject.type;
+  const isFlat = type === "flat";
+  const base = [];
+  for (const r of sold || []) {
+    const price = Number(r.price), sqf = Number(r.sqf);
+    const d = new Date(r.date);
+    if (!(price > 10000) || !(sqf >= 150 && sqf <= 20000) || isNaN(d)) continue;
+    if (d >= asOf) continue;
+    if (subject.exclude && r.address && String(r.address).toLowerCase() === String(subject.exclude).toLowerCase()) continue;
+    const months = avmMonthsBetween(d, asOf);
+    if (months > AVM_MAX_MONTHS) continue;
+    const t = avmType(r.type);
+    if (!t || (t === "flat") !== isFlat) continue; // never mix flats and houses
+    const idx = Math.pow(1 + (growthRate || 0), months / 12);
+    base.push({ price, sqf, months, t, miles: avmMiles(r.distance), psf: (price * idx) / sqf, date: r.date, address: r.address });
+  }
+  const pick = (sameTypeOnly, sizeLo, sizeHi) => base.filter((c) => (!sameTypeOnly || c.t === type) && c.sqf >= subject.sqft * sizeLo && c.sqf <= subject.sqft * sizeHi);
+  let comps = pick(true, 0.6, 1.6);
+  let mixed = false;
+  if (comps.length < 8) comps = pick(true, 0.45, 2.2);
+  if (comps.length < 6 && !isFlat) { comps = pick(false, 0.45, 2.2); mixed = true; }
+  for (const c of comps) {
+    const recency = Math.exp(-c.months / 18);
+    const dist = c.miles === null ? 0.6 : 1 / (1 + c.miles / 0.5);
+    const size = Math.exp(-2 * Math.abs(Math.log(c.sqf / subject.sqft)));
+    const typeW = c.t === type ? 1 : 0.5;
+    c.w = recency * dist * size * typeW;
+    c.v = c.psf;
+  }
+  return { comps, mixed };
+}
+
+// The three values. input: { subject: {type, sqft, exclude?}, sold: [...], asking: [...]?, area?, asOf?, condition?: 1..5, crossCheck?: number }
+export function avmValue(input) {
+  const asOf = input.asOf ? new Date(input.asOf) : new Date();
+  const subject = input.subject || {};
+  if (!subject.type || !(subject.sqft > 0)) return { ok: false, reason: "details" };
+  const growthRate = input.growthRate !== undefined ? input.growthRate : avmGrowthRate(input.area);
+  const { comps, mixed } = avmComparables(input.sold, subject, asOf, growthRate);
+  if (comps.length < 4) return { ok: false, reason: "few_comparables", count: comps.length };
+
+  const q = (p) => avmWeightedQuantile(comps, p);
+  const q25 = q(0.25), q50 = q(0.5), q75 = q(0.75);
+  const cond = Math.min(5, Math.max(1, Math.round(Number(input.condition) || 3)));
+
+  // Asking prices: how far today's asking price per sq ft sits above recent sold prices.
+  let marketAdj = 1, askingPsf = null;
+  const ask = (input.asking || []).filter((a) => avmType(a.type) === subject.type && Number(a.price_per_sqf) > 0).map((a) => Number(a.price_per_sqf)).sort((a, b) => a - b);
+  const recentSold = comps.filter((c) => c.months <= 12).map((c) => c.psf).sort((a, b) => a - b);
+  if (ask.length >= 5 && recentSold.length >= 5) {
+    askingPsf = ask[Math.floor(ask.length / 2)];
+    const soldMed = recentSold[Math.floor(recentSold.length / 2)];
+    marketAdj = Math.min(1 + AVM_MARKET_CAP, Math.max(1 - AVM_MARKET_CAP, askingPsf / soldMed / AVM_ASKING_PREMIUM));
+  }
+
+  const sq = subject.sqft;
+  const asIs = q(AVM_COND_PCT[cond]) * sq;
+  const gdv = q(AVM_GDV_PCT) * sq;
+  const flip = Math.max(q(AVM_FLIP_PCT) * sq * marketAdj, gdv);
+
+  // Lender-style evidence: cosmetic-band sales in the last 12 months.
+  const gdvEvidence = comps.filter((c) => c.months <= 12 && c.psf >= q25 && c.psf <= q75).length;
+
+  const wSum = comps.reduce((t, c) => t + c.w, 0), w2 = comps.reduce((t, c) => t + c.w * c.w, 0);
+  const nEff = (wSum * wSum) / w2;
+  const spread = (q75 - q25) / q50;
+  let confidence = nEff >= 8 && spread < 0.3 ? "high" : nEff >= 4 && spread < 0.45 ? "medium" : "low";
+  let crossCheckDiff = null;
+  if (input.crossCheck > 0) {
+    crossCheckDiff = asIs / input.crossCheck - 1;
+    if (Math.abs(crossCheckDiff) > 0.15) confidence = confidence === "high" ? "medium" : "low";
+  }
+  if (mixed && confidence === "high") confidence = "medium";
+  const margin = { high: 0.075, medium: 0.125, low: 0.2 }[confidence];
+
+  return {
+    ok: true,
+    asIsValue: avmRound(asIs),
+    low: avmRound(asIs * (1 - margin)),
+    high: avmRound(asIs * (1 + margin)),
+    refinanceValue: avmRound(gdv),
+    resaleValue: avmRound(flip),
+    confidence,
+    condition: cond,
+    evidence: {
+      comparables: comps.length,
+      effective: Math.round(nEff * 10) / 10,
+      gdvSales12m: gdvEvidence,
+      gdvLimited: gdvEvidence < 3,
+      mixedTypes: mixed,
+      bandsPsf: { needsWork: Math.round(q(0.125)), cosmetic: Math.round(q(0.5)), highEnd: Math.round(q(AVM_FLIP_PCT)) },
+      growthRate: Math.round(growthRate * 1000) / 1000,
+      askingPsf,
+      marketAdj: Math.round(marketAdj * 1000) / 1000,
+      crossCheckDiff: crossCheckDiff === null ? null : Math.round(crossCheckDiff * 1000) / 1000,
+    },
+  };
+}
+
+// Back-test on one area: value each of the most recent sales using only the sales before it,
+// at average condition, and compare with what it actually sold for.
+export function avmBacktest(sold, area, opts = {}) {
+  const growthRate = avmGrowthRate(area);
+  const tests = (sold || [])
+    .filter((r) => avmType(r.type) && Number(r.sqf) >= 150 && Number(r.price) > 10000 && !isNaN(new Date(r.date)))
+    .sort((a, b) => String(b.date).localeCompare(String(a.date)))
+    .slice(0, opts.tests || 20);
+  const rows = [];
+  for (const t of tests) {
+    const v = avmValue({ subject: { type: avmType(t.type), sqft: Number(t.sqf), exclude: t.address }, sold, asOf: t.date, growthRate, condition: 3 });
+    if (!v.ok) { rows.push({ date: t.date, type: avmType(t.type), price: Number(t.price), skipped: v.reason }); continue; }
+    rows.push({
+      date: t.date, type: avmType(t.type), sqft: Number(t.sqf), price: Number(t.price),
+      asIs: v.asIsValue, error: Math.round((v.asIsValue / Number(t.price) - 1) * 1000) / 1000,
+      inRange: Number(t.price) >= v.low && Number(t.price) <= v.high,
+      inBands: Number(t.price) >= v.evidence.bandsPsf.needsWork * Number(t.sqf) * 0.9 && Number(t.price) <= v.resaleValue * 1.1,
+      confidence: v.confidence, comparables: v.evidence.comparables,
+    });
+  }
+  return { growthRate, rows, summary: avmSummary(rows) };
+}
+
+export function avmSummary(rows) {
+  const done = rows.filter((r) => typeof r.error === "number");
+  if (!done.length) return { valued: 0, skipped: rows.length };
+  const abs = done.map((r) => Math.abs(r.error)).sort((a, b) => a - b);
+  const pct = (f) => Math.round((done.filter(f).length / done.length) * 1000) / 10;
+  return {
+    valued: done.length,
+    skipped: rows.length - done.length,
+    medianAbsError: Math.round(abs[Math.floor(abs.length / 2)] * 1000) / 10,
+    meanError: Math.round((done.reduce((t, r) => t + r.error, 0) / done.length) * 1000) / 10,
+    within10: pct((r) => Math.abs(r.error) <= 0.1),
+    within20: pct((r) => Math.abs(r.error) <= 0.2),
+    inRange: pct((r) => r.inRange),
+    inBands: pct((r) => r.inBands),
+  };
+}
+
+// Sold comparables (with floor areas) and asking prices near a postcode, each cached 30 days (1 credit each when not cached).
+async function avmSold(env, pc) {
+  const key = "avmsold:" + pc.replace(" ", "");
+  const hit = await env.USAGE.get(key);
+  if (hit) { try { return JSON.parse(hit); } catch (e) {} }
+  const d = await pdGet(env, "sold-prices-per-sqf", { postcode: pc, points: env.AVM_POINTS || "100" });
+  const rows = ((d.data && d.data.raw_data) || []).map((r) => ({ date: r.date, address: r.address, price: r.price, sqf: r.sqf, type: r.type, distance: r.distance, bedrooms: r.bedrooms }));
+  await env.USAGE.put(key, JSON.stringify(rows), { expirationTtl: PD_CACHE_TTL });
+  return rows;
+}
+async function avmAsking(env, pc) {
+  const key = "avmask:" + pc.replace(" ", "");
+  const hit = await env.USAGE.get(key);
+  if (hit) { try { return JSON.parse(hit); } catch (e) {} }
+  let rows = [];
+  try {
+    const d = await pdGet(env, "prices-per-sqf", { postcode: pc });
+    rows = ((d.data && d.data.raw_data) || []).map((r) => ({ type: r.type, price_per_sqf: r.price_per_sqf, sqf: r.sqf }));
+  } catch (e) { console.error("asking prices failed", pc, e && e.message); return []; }
+  await env.USAGE.put(key, JSON.stringify(rows), { expirationTtl: PD_CACHE_TTL });
+  return rows;
+}
+async function avmForProperty(env, pc, p, crossCheck) {
+  const [sold, asking, area] = [await avmSold(env, pc), await avmAsking(env, pc), await pdGrowth(env, pdDistrict(pc), true)];
+  return avmValue({
+    subject: { type: p.property_type, sqft: p.internal_area },
+    sold, asking, area,
+    condition: AVM_FINISH_COND[p.finish_quality] || 3,
+    crossCheck,
+  });
+}
+
+// GET /avm-test?postcode=LS6 3HN  back-tests one area (1 to 2 credits, cached 30 days, no addresses returned).
+// GET /avm-test/summary          combines every area tested so far.
+// Only answers while AVM_TEST_OPEN=1, and runs at most AVM_TEST_DAILY (default 30) new areas a day.
+async function handleAvmTest(env, url, cors) {
+  try {
+    if (url.pathname === "/avm-test/summary") {
+      const rows = [], areas = [];
+      let cursor;
+      do {
+        const page = await env.USAGE.list({ prefix: "avmtest:res:", cursor, limit: 1000 });
+        const vals = await Promise.all(page.keys.map((k) => env.USAGE.get(k.name)));
+        for (const v of vals) { try { const r = JSON.parse(v); areas.push({ postcode: r.postcode, ...r.summary }); rows.push(...r.rows); } catch (e) {} }
+        cursor = page.list_complete ? null : page.cursor;
+      } while (cursor);
+      const byType = {};
+      for (const r of rows) (byType[r.type] = byType[r.type] || []).push(r);
+      return json({ areas, overall: avmSummary(rows), byType: Object.fromEntries(Object.entries(byType).map(([k, v]) => [k, avmSummary(v)])) }, 200, cors);
+    }
+    const pc = pdPostcode(url.searchParams.get("postcode"));
+    if (!pc) return json({ error: "Please give a full postcode." }, 400, cors);
+    const key = "avmtest:res:" + pc.replace(" ", "");
+    const hit = await env.USAGE.get(key);
+    if (hit) return json(JSON.parse(hit), 200, cors);
+    const dayKey = "avmtest:day:" + new Date().toISOString().slice(0, 10);
+    const used = parseInt((await env.USAGE.get(dayKey)) || "0", 10);
+    if (used >= parseInt(env.AVM_TEST_DAILY || "30", 10)) return json({ error: "Daily test limit reached." }, 429, cors);
+    await env.USAGE.put(dayKey, String(used + 1), { expirationTtl: 60 * 60 * 36 });
+    const sold = await avmSold(env, pc);
+    const area = await pdGrowth(env, pdDistrict(pc), true);
+    const bt = avmBacktest(sold, area, { tests: parseInt(env.AVM_TEST_SALES || "20", 10) });
+    const out = { postcode: pc, at: new Date().toISOString(), comparablesFetched: sold.length, growthRate: bt.growthRate, summary: bt.summary, rows: bt.rows };
+    await env.USAGE.put(key, JSON.stringify(out), { expirationTtl: PD_CACHE_TTL });
+    return json(out, 200, cors);
+  } catch (e) {
+    if (e instanceof PdError) return json({ error: e.message }, e.status, cors);
+    console.error("avm test failed", e && e.stack ? e.stack : e);
+    return json({ error: "The test could not finish." }, 502, cors);
   }
 }
