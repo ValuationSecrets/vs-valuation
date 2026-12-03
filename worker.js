@@ -1690,7 +1690,7 @@ async function handlePd(request, env, url, cors) {
 //   high-end        top quarter
 // Values (all x the subject's floor area):
 //   Refinance value (GDV)  lower half of the cosmetic band (37.5th percentile), sold evidence only
-//   Resale value (flip)    middle of the high-end band (87.5th percentile), nudged (capped) by asking prices
+//   Resale value (flip)    realistic sale price of the refreshed home in 6 to 12 months: GDV less a local demand discount (0 to 10%)
 //   Market value as-is     the percentile for its condition (from photos, or the finish the member picks)
 // The pure functions below take plain data, so they can be tested and back-tested offline.
 
@@ -1805,6 +1805,32 @@ export function avmComparables(sold, subject, asOf, growthRate) {
 // The three values. input: { subject: {type, sqft, exclude?}, sold: [...], asking: [...]?, area?, asOf?, condition?: 1..5, crossCheck?: number }
 const AVM_CALIBRATION = 0.96;
 
+// Market risk for the resale value, from PropertyData /demand (local stock, sales rate, days on market).
+// Seller's market 0%, balanced 2.5% off, buyer's market 5% off, a further 2.5% off over 12 months of
+// stock and 5% over 18 months. Never above the GDV, never more than 10% below it. Unknown: 2.5% off.
+export function avmDemandFactor(d) {
+  const rating = String((d && d.rating) || "").toLowerCase();
+  const moi = d ? parseFloat(d.monthsOfInventory) : NaN;
+  const known = !!rating || isFinite(moi);
+  let off = rating.includes("seller") ? 0 : rating.includes("buyer") ? 0.05 : 0.025;
+  if (isFinite(moi)) off += moi > 18 ? 0.05 : moi > 12 ? 0.025 : 0;
+  off = Math.min(0.1, off);
+  return { known, rating: (d && d.rating) || null, monthsOfInventory: isFinite(moi) ? moi : null, daysOnMarket: d && Number(d.daysOnMarket) > 0 ? Math.round(Number(d.daysOnMarket)) : null, factor: Math.round((1 - off) * 1000) / 1000 };
+}
+
+// Local demand near a postcode, cached 30 days per postcode sector (1 credit when not cached).
+async function avmDemand(env, pc) {
+  const key = "avmdem:" + pc.replace(" ", "").slice(0, -2);
+  const hit = await env.USAGE.get(key);
+  if (hit) { try { return JSON.parse(hit); } catch (e) {} }
+  try {
+    const d = await pdGet(env, "demand", { postcode: pc });
+    const out = { rating: d.demand_rating || null, monthsOfInventory: parseFloat(d.months_of_inventory) || null, daysOnMarket: Number(d.days_on_market) || null };
+    await env.USAGE.put(key, JSON.stringify(out), { expirationTtl: PD_CACHE_TTL });
+    return out;
+  } catch (e) { console.error("demand failed", pc, e && e.message); return null; }
+}
+
 export function avmValue(input) {
   const asOf = input.asOf ? new Date(input.asOf) : new Date();
   const subject = input.subject || {};
@@ -1834,8 +1860,11 @@ export function avmValue(input) {
   const gdv = q(AVM_GDV_PCT) * sq;
   // Guide ranges: GDV from the lower half of the cosmetically refreshed (middle) band; resale from the top band.
   const gdvLow = q(0.25) * sq, gdvHigh = q(0.5) * sq;
-  const flipLow = Math.max(q(0.75) * sq * marketAdj, gdvHigh), flipHigh = Math.max(q(0.95) * sq * marketAdj, flipLow);
-  const flip = Math.max(q(AVM_FLIP_PCT) * sq * marketAdj, gdv);
+  // Resale (Vincent, 3 Dec 2026): the realistic price the refreshed home would sell for in 6 to 12 months,
+  // after market risk. It starts from the GDV and comes off it in slower markets, so it is at or below GDV.
+  const dem = avmDemandFactor(input.demand);
+  const flip = gdv * dem.factor;
+  const flipLow = gdvLow * dem.factor, flipHigh = gdvHigh * dem.factor;
 
   // Lender-style evidence: cosmetic-band sales in the last 12 months.
   const gdvEvidence = comps.filter((c) => c.months <= 12 && c.v >= q25 && c.v <= q75).length;
@@ -1861,7 +1890,8 @@ export function avmValue(input) {
   const cap = (c) => lv[Math.min(lv.indexOf(c), lv.indexOf(confidence))];
   let refinanceConfidence = cap(byWidth(gdvLow, gdvHigh, gdv));
   if (gdvEvidence < 3) refinanceConfidence = lv[Math.max(0, lv.indexOf(refinanceConfidence) - 1)];
-  const resaleConfidence = cap(byWidth(flipLow, flipHigh, flip));
+  // Same evidence as the GDV, one level lower when we have no local demand figures.
+  const resaleConfidence = dem.known ? refinanceConfidence : lv[Math.max(0, lv.indexOf(refinanceConfidence) - 1)];
   const topComps = [...comps].sort((a, b) => b.w - a.w).slice(0, 8)
     .map((c) => ({ address: c.address || null, date: c.date, price: c.price, sqft: c.sqf, type: c.t, miles: c.miles }));
 
@@ -1889,6 +1919,7 @@ export function avmValue(input) {
       growthRate: Math.round(growthRate * 1000) / 1000,
       askingPsf,
       marketAdj: Math.round(marketAdj * 1000) / 1000,
+      demand: dem,
       crossCheckDiff: crossCheckDiff === null ? null : Math.round(crossCheckDiff * 1000) / 1000,
     },
   };
@@ -2341,13 +2372,13 @@ async function avmAsking(env, pc) {
   return rows;
 }
 async function avmForProperty(env, pc, p, crossCheck, address, askingPrice) {
-  const [pdSold, asking, area] = [await avmSold(env, pc), await avmAsking(env, pc), await pdGrowth(env, pdDistrict(pc), true)];
+  const [pdSold, asking, area, demand] = [await avmSold(env, pc), await avmAsking(env, pc), await pdGrowth(env, pdDistrict(pc), true), await avmDemand(env, pc)];
   const v2On = env.AVM_V2 === "1";
   // With AVM_V2=1 our own Land Registry + EPC sales for the area are added when already built (avmlr:).
   const sold = v2On ? avmMergeSold(pdSold, JSON.parse(await env.USAGE.get("avmlr:" + pc.replace(" ", "")) || "[]")) : pdSold;
   const base = {
     subject: { type: p.property_type, sqft: p.internal_area },
-    sold, asking, area, crossCheck,
+    sold, asking, area, crossCheck, demand,
     calibration: parseFloat(env.AVM_CALIBRATION) || undefined,
   };
   const a0 = await avmForPropertyLevel(env, pc, p, base, address, v2On, sold, area);
