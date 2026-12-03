@@ -71,3 +71,22 @@ test("v2 blends the last sale and fixes a bad floor area", () => {
   assert.ok(small.value > 280000, "small " + small.value);
   assert.equal(avmValueV2({ ...base, subject: { type: "semi-detached_house", sqft: 0 } }).ok, false);
 });
+
+test("Land Registry sales join to EPC floor areas and merge without duplicates", async () => {
+  const { lrParseBindings, avmJoinLrEpc, avmMergeSold } = await import("../worker.js");
+  const b = (o) => Object.fromEntries(Object.entries(o).map(([k, v]) => [k, { value: v }]));
+  const sales = lrParseBindings([
+    b({ pc: "LS6 3BX", paon: "58", street: "NEWPORT VIEW", amount: "341000", date: "2026-10-14", ptype: "http://landregistry.data.gov.uk/def/common/semi-detached", cat: "http://landregistry.data.gov.uk/def/ppi/standardPricePaidTransaction" }),
+    b({ pc: "LS6 3BX", paon: "60", street: "NEWPORT VIEW", amount: "300000", date: "2025-01-10", ptype: "http://landregistry.data.gov.uk/def/common/terraced", cat: "http://landregistry.data.gov.uk/def/ppi/additionalPricePaidTransaction" }),
+    b({ pc: "LS6 3BX", paon: "62", street: "NEWPORT VIEW", amount: "320000", date: "2025-02-10", ptype: "http://landregistry.data.gov.uk/def/common/terraced" }),
+  ]);
+  assert.equal(sales.length, 3);
+  assert.equal(sales[0].type, "Semi-detached");
+  assert.equal(sales[1].cat, "B");
+  const rows = avmJoinLrEpc(sales, [{ postcode: "LS6 3BX", address: "58 Newport View", sqft: 1163 }, { postcode: "LS6 3BX", address: "60 Newport View", sqft: 900 }]);
+  assert.equal(rows.length, 1); // 60 was not a standard sale, 62 has no certificate
+  assert.equal(rows[0].sqf, 1163);
+  assert.equal(rows[0].address, "58, Newport View, LS6 3BX");
+  const merged = avmMergeSold([{ address: "58, Newport View, LS6 3BX", date: "2026-10-14", price: 341000, sqf: 1160 }], rows);
+  assert.equal(merged.length, 1);
+});
