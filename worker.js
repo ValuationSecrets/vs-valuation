@@ -1618,6 +1618,11 @@ const AVM_MARKET_CAP = 0.03; // the asking-price nudge on the flip value is capp
 const AVM_MAX_MONTHS = 36;
 const AVM_SIZE_BETA = 0.75; // price grows with floor area to this power, so bigger homes have a lower price per sq ft; tuned by back-test
 
+// Land Registry category B (repossessions, transfers, portfolio and other non-market sales) is left out.
+export function avmStandard(r) {
+  return !/^\s*(b\b|additional|non)/i.test(String(r.class ?? ""));
+}
+
 export function avmType(t) {
   const s = String(t || "").toLowerCase();
   if (/flat|maisonette|apartment|studio/.test(s)) return "flat";
@@ -1686,7 +1691,7 @@ export function avmComparables(sold, subject, asOf, growthRate) {
     const price = Number(r.price), sqf = Number(r.sqf);
     const d = new Date(r.date);
     if (!(price > 10000) || !(sqf >= 150 && sqf <= 20000) || isNaN(d)) continue;
-    if (d >= asOf) continue;
+    if (d >= asOf || !avmStandard(r)) continue;
     if (subject.exclude && r.address && String(r.address).toLowerCase() === String(subject.exclude).toLowerCase()) continue;
     const months = avmMonthsBetween(d, asOf);
     if (months > AVM_MAX_MONTHS) continue;
@@ -1701,8 +1706,8 @@ export function avmComparables(sold, subject, asOf, growthRate) {
   if (comps.length < 8) comps = pick(true, 0.45, 2.2);
   if (comps.length < 6 && !isFlat) { comps = pick(false, 0.45, 2.2); mixed = true; }
   for (const c of comps) {
-    const recency = Math.exp(-c.months / 18);
-    const dist = c.miles === null ? 0.6 : 1 / (1 + c.miles / 0.5);
+    const recency = Math.exp(-c.months / (subject.recency ?? 18));
+    const dist = c.miles === null ? 0.6 : 1 / (1 + c.miles / (subject.dist ?? 0.5));
     const size = Math.exp(-2 * Math.abs(Math.log(c.sqf / subject.sqft)));
     const typeW = c.t === type ? 1 : 0.5;
     c.w = recency * dist * size * typeW;
@@ -1718,7 +1723,7 @@ export function avmValue(input) {
   const subject = input.subject || {};
   if (!subject.type || !(subject.sqft > 0)) return { ok: false, reason: "details" };
   const growthRate = input.growthRate !== undefined ? input.growthRate : avmGrowthRate(input.area);
-  const { comps, mixed } = avmComparables(input.sold, { ...subject, beta: input.beta }, asOf, growthRate);
+  const { comps, mixed } = avmComparables(input.sold, { ...subject, beta: input.beta, dist: input.dist, recency: input.recency }, asOf, growthRate);
   if (comps.length < 4) return { ok: false, reason: "few_comparables", count: comps.length };
 
   const q = (p) => avmWeightedQuantile(comps, p);
@@ -1784,12 +1789,12 @@ export function avmValue(input) {
 export function avmBacktest(sold, area, opts = {}) {
   const growthRate = avmGrowthRate(area);
   const tests = (sold || [])
-    .filter((r) => avmType(r.type) && Number(r.sqf) >= 150 && Number(r.price) > 10000 && !isNaN(new Date(r.date)))
+    .filter((r) => avmStandard(r) && avmType(r.type) && Number(r.sqf) >= 150 && Number(r.price) > 10000 && !isNaN(new Date(r.date)))
     .sort((a, b) => String(b.date).localeCompare(String(a.date)))
     .slice(0, opts.tests || 20);
   const rows = [];
   for (const t of tests) {
-    const v = avmValue({ subject: { type: avmType(t.type), sqft: Number(t.sqf), exclude: t.address }, sold, asOf: t.date, growthRate, condition: 3, beta: opts.beta });
+    const v = avmValue({ subject: { type: avmType(t.type), sqft: Number(t.sqf), exclude: t.address }, sold, asOf: t.date, growthRate, condition: 3, beta: opts.beta, dist: opts.dist, recency: opts.recency });
     if (!v.ok) { rows.push({ date: t.date, type: avmType(t.type), price: Number(t.price), skipped: v.reason }); continue; }
     rows.push({
       date: t.date, type: avmType(t.type), sqft: Number(t.sqf), price: Number(t.price),
@@ -1821,11 +1826,11 @@ export function avmSummary(rows) {
 
 // Sold comparables (with floor areas) and asking prices near a postcode, each cached 30 days (1 credit each when not cached).
 async function avmSold(env, pc) {
-  const key = "avmsold:" + pc.replace(" ", "");
+  const key = "avmsold2:" + pc.replace(" ", "");
   const hit = await env.USAGE.get(key);
   if (hit) { try { return JSON.parse(hit); } catch (e) {} }
   const d = await pdGet(env, "sold-prices-per-sqf", { postcode: pc, points: env.AVM_POINTS || "100" });
-  const rows = ((d.data && d.data.raw_data) || []).map((r) => ({ date: r.date, address: r.address, price: r.price, sqf: r.sqf, type: r.type, distance: r.distance, bedrooms: r.bedrooms }));
+  const rows = ((d.data && d.data.raw_data) || []).map((r) => ({ date: r.date, address: r.address, price: r.price, sqf: r.sqf, type: r.type, distance: r.distance, bedrooms: r.bedrooms, class: r.class, tenure: r.tenure }));
   await env.USAGE.put(key, JSON.stringify(rows), { expirationTtl: PD_CACHE_TTL });
   return rows;
 }
@@ -1857,19 +1862,19 @@ async function avmForProperty(env, pc, p, crossCheck) {
 async function handleAvmTest(env, url, cors) {
   try {
     const num = (k) => { const x = parseFloat(url.searchParams.get(k)); return isFinite(x) ? x : undefined; };
-    const tuning = { beta: num("beta") };
-    if (url.pathname === "/avm-test/summary" && tuning.beta !== undefined) {
+    const tuning = { beta: num("beta"), dist: num("dist"), recency: num("recency") };
+    if (url.pathname === "/avm-test/summary" && Object.values(tuning).some((x) => x !== undefined)) {
       // Re-run every tested area with other settings, from cached data only (no credits).
       const rows = [], areas = [];
       let cursor;
       do {
-        const page = await env.USAGE.list({ prefix: "avmtest:res:", cursor, limit: 1000 });
+        const page = await env.USAGE.list({ prefix: "avmtest:res2:", cursor, limit: 1000 });
         for (const k of page.keys) {
-          const pc = pdPostcode(k.name.slice("avmtest:res:".length));
-          const soldRaw = await env.USAGE.get("avmsold:" + pc.replace(" ", ""));
+          const pc = pdPostcode(k.name.slice("avmtest:res2:".length));
+          const soldRaw = await env.USAGE.get("avmsold2:" + pc.replace(" ", ""));
           if (!soldRaw) continue;
           const area = await pdGrowth(env, pdDistrict(pc), false);
-          const bt = avmBacktest(JSON.parse(soldRaw), area, { tests: parseInt(env.AVM_TEST_SALES || "20", 10), beta: tuning.beta });
+          const bt = avmBacktest(JSON.parse(soldRaw), area, { tests: parseInt(env.AVM_TEST_SALES || "20", 10), ...tuning });
           areas.push({ postcode: pc, ...bt.summary }); rows.push(...bt.rows);
         }
         cursor = page.list_complete ? null : page.cursor;
@@ -1882,7 +1887,7 @@ async function handleAvmTest(env, url, cors) {
       const rows = [], areas = [];
       let cursor;
       do {
-        const page = await env.USAGE.list({ prefix: "avmtest:res:", cursor, limit: 1000 });
+        const page = await env.USAGE.list({ prefix: "avmtest:res2:", cursor, limit: 1000 });
         const vals = await Promise.all(page.keys.map((k) => env.USAGE.get(k.name)));
         for (const v of vals) { try { const r = JSON.parse(v); areas.push({ postcode: r.postcode, ...r.summary }); rows.push(...r.rows); } catch (e) {} }
         cursor = page.list_complete ? null : page.cursor;
@@ -1893,7 +1898,7 @@ async function handleAvmTest(env, url, cors) {
     }
     const pc = pdPostcode(url.searchParams.get("postcode"));
     if (!pc) return json({ error: "Please give a full postcode." }, 400, cors);
-    const key = "avmtest:res:" + pc.replace(" ", "");
+    const key = "avmtest:res2:" + pc.replace(" ", "");
     const hit = await env.USAGE.get(key);
     if (hit) return json(JSON.parse(hit), 200, cors);
     const dayKey = "avmtest:day:" + new Date().toISOString().slice(0, 10);
