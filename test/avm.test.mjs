@@ -44,9 +44,9 @@ test("weighted quantile", () => {
 test("three values are in order and near the true bands", () => {
   const v = avmValue({ subject: { type: "terraced_house", sqft: 1000 }, sold: market(), area, asOf: "2026-12-02", condition: 3, calibration: 1 });
   assert.equal(v.ok, true);
-  assert.ok(v.resaleValue <= v.refinanceValue, "resale (after market risk) at or below GDV");
+  assert.ok(v.refinanceValue < v.resaleValue, "GDV below flip");
   assert.ok(Math.abs(v.asIsValue - 250000) / 250000 < 0.06, `as-is ${v.asIsValue}`);
-  assert.ok(v.resaleValue >= v.refinanceValue * 0.9, `resale ${v.resaleValue}`);
+  assert.ok(v.resaleValue > 270000 && v.resaleValue < 305000, `flip ${v.resaleValue}`);
   assert.ok(v.refinanceValue > 225000 && v.refinanceValue < 255000, `gdv ${v.refinanceValue}`);
 });
 
@@ -62,20 +62,14 @@ test("ignores later sales and never mixes flats with houses", () => {
   assert.ok(!flats.ok || flats.evidence.comparables <= 10);
 });
 
-test("resale comes off the GDV by local demand, never above it", () => {
+test("asking prices nudge the flip value within the cap", () => {
   const sold = market();
-  const at = (demand) => avmValue({ subject: { type: "terraced_house", sqft: 1000 }, sold, area, asOf: "2026-12-02", demand });
-  const hot = at({ rating: "Seller's market", monthsOfInventory: 3 });
-  const mid = at({ rating: "Balanced market", monthsOfInventory: 10 });
-  const slow = at({ rating: "Buyer's market", monthsOfInventory: 20 });
-  const none = at(null);
-  assert.equal(hot.resaleValue, hot.refinanceValue);
-  assert.ok(mid.resaleValue < hot.resaleValue && slow.resaleValue < mid.resaleValue);
-  assert.ok(slow.resaleValue >= slow.refinanceValue * 0.9 - 1000);
-  assert.equal(slow.evidence.demand.factor, 0.9);
-  assert.equal(none.evidence.demand.known, false);
-  const lv = ["low", "medium", "high"];
-  assert.ok(lv.indexOf(none.resaleConfidence) <= lv.indexOf(none.refinanceConfidence));
+  const hot = Array.from({ length: 10 }, () => ({ type: "Terraced", price_per_sqf: 400 }));
+  const base = avmValue({ subject: { type: "terraced_house", sqft: 1000 }, sold, area, asOf: "2026-12-02" });
+  const up = avmValue({ subject: { type: "terraced_house", sqft: 1000 }, sold, asking: hot, area, asOf: "2026-12-02" });
+  assert.ok(up.resaleValue > base.resaleValue);
+  assert.ok(up.resaleValue <= base.resaleValue * 1.031 + 1000);
+  assert.equal(up.refinanceValue, base.refinanceValue, "GDV ignores asking prices");
 });
 
 test("back-test on the made-up market", () => {
@@ -107,6 +101,8 @@ test("repeat sales: a refurbished flip lands near the resale figure", () => {
   const rows = avmRepeatSales(sold, area);
   const r = rows.find((x) => x.kind === "refurb");
   assert.ok(r, "found the refurb pair");
+  assert.ok(Math.abs(r.flipErr) < 0.1, `flip ${r.flipErr}`);
+  assert.ok(r.gdvErr < 0, "GDV below the high-end resale price");
   assert.equal(avmRepeatSummary(rows).refurb.n, 1);
   assert.ok(!("address" in r));
 });

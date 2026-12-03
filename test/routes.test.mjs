@@ -11,7 +11,6 @@ globalThis.fetch = async (u) => {
   const body = path === "/sold-prices-per-sqf" ? { status: "success", data: { raw_data: sold } }
     : path === "/prices-per-sqf" ? { status: "success", data: { raw_data: Array.from({ length: 8 }, () => ({ type: "Terraced", price_per_sqf: 260 })) } }
     : path === "/growth" ? { status: "success", data: [["Dec 2020", 180000], ["Dec 2026", 230000]] }
-    : path === "/demand" ? { status: "success", demand_rating: "Balanced market", months_of_inventory: "10.0", days_on_market: 304 }
     : path === "/valuation-sale" ? { status: "success", result: { estimate: 240000, margin: 18000, confidence: "high" } }
     : { status: "error" };
   return new Response(JSON.stringify(body), { status: 200 });
@@ -34,10 +33,9 @@ test("/pd/value adds the three AVM values when switched on", async () => {
   assert.equal(res.status, 200, JSON.stringify(d));
   assert.equal(d.saleValue, 240000, "as-is stays PropertyData until AVM_ASIS=1");
   assert.ok(d.avm && d.avm.ok, JSON.stringify(d.avm));
-  assert.ok(d.resaleValue > 0 && d.resaleValue <= d.refinanceValue);
-  assert.equal(d.avm.evidence.demand.factor, 0.975, "balanced market: 2.5% off the GDV");
+  assert.ok(d.refinanceValue < d.resaleValue);
   const pdCalls = calls.filter((c) => c.includes("propertydata")).map((c) => new URL(c).pathname);
-  assert.deepEqual([...new Set(pdCalls)].sort(), ["/demand", "/growth", "/prices-per-sqf", "/sold-prices-per-sqf", "/valuation-sale"]);
+  assert.deepEqual([...new Set(pdCalls)].sort(), ["/growth", "/prices-per-sqf", "/sold-prices-per-sqf", "/valuation-sale"]);
   const logged = [...env.USAGE._m.keys()].filter((k) => k.startsWith("vlog:"));
   assert.equal(logged.length, 1, "each new valuation is logged for the Admin Dashboard");
   const v = JSON.parse(env.USAGE._m.get(logged[0]));
@@ -54,7 +52,7 @@ test("/pd/value with AVM_V2=1 still returns the three values (v2 sets the level)
   assert.equal(res.status, 200, JSON.stringify(d));
   assert.ok(d.avm && d.avm.ok, JSON.stringify(d.avm));
   assert.ok(d.avm.evidence.v2 && d.avm.evidence.v2.factor > 0, JSON.stringify(d.avm.evidence));
-  assert.ok(d.resaleValue > 0 && d.resaleValue <= d.refinanceValue);
+  assert.ok(d.refinanceValue < d.resaleValue);
 });
 
 test("/pd/value with AVM_ASKING=1 blends in the asking price", async () => {
