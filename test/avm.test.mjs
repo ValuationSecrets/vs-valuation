@@ -78,3 +78,11 @@ test("back-test on the made-up market", () => {
   // Condition is hidden from the model here, so errors reflect the +/-15% condition spread.
   assert.ok(bt.summary.medianAbsError < 15, JSON.stringify(bt.summary));
 });
+
+test("non-standard (category B) sales are ignored", async () => {
+  const { avmStandard } = await import("../worker.js");
+  assert.equal(avmStandard({ class: "B" }), false);
+  assert.equal(avmStandard({ class: "Additional" }), false);
+  assert.equal(avmStandard({ class: "A" }), true);
+  assert.equal(avmStandard({}), true);
+});
