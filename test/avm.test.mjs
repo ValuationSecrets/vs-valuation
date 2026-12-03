@@ -42,7 +42,7 @@ test("weighted quantile", () => {
 });
 
 test("three values are in order and near the true bands", () => {
-  const v = avmValue({ subject: { type: "terraced_house", sqft: 1000 }, sold: market(), area, asOf: "2026-12-02", condition: 3 });
+  const v = avmValue({ subject: { type: "terraced_house", sqft: 1000 }, sold: market(), area, asOf: "2026-12-02", condition: 3, calibration: 1 });
   assert.equal(v.ok, true);
   assert.ok(v.refinanceValue < v.resaleValue, "GDV below flip");
   assert.ok(Math.abs(v.asIsValue - 250000) / 250000 < 0.06, `as-is ${v.asIsValue}`);
@@ -85,4 +85,11 @@ test("non-standard (category B) sales are ignored", async () => {
   assert.equal(avmStandard({ class: "Additional" }), false);
   assert.equal(avmStandard({ class: "A" }), true);
   assert.equal(avmStandard({}), true);
+});
+
+test("calibration scales all three values", () => {
+  const a = avmValue({ subject: { type: "terraced_house", sqft: 1000 }, sold: market(), area, asOf: "2026-12-02", calibration: 1 });
+  const b = avmValue({ subject: { type: "terraced_house", sqft: 1000 }, sold: market(), area, asOf: "2026-12-02" });
+  assert.ok(Math.abs(b.asIsValue / a.asIsValue - 0.96) < 0.01, `${a.asIsValue} ${b.asIsValue}`);
+  assert.ok(b.resaleValue < a.resaleValue && b.refinanceValue < a.refinanceValue);
 });

@@ -1718,6 +1718,8 @@ export function avmComparables(sold, subject, asOf, growthRate) {
 }
 
 // The three values. input: { subject: {type, sqft, exclude?}, sold: [...], asking: [...]?, area?, asOf?, condition?: 1..5, crossCheck?: number }
+const AVM_CALIBRATION = 0.96;
+
 export function avmValue(input) {
   const asOf = input.asOf ? new Date(input.asOf) : new Date();
   const subject = input.subject || {};
@@ -1740,7 +1742,9 @@ export function avmValue(input) {
     marketAdj = Math.min(1 + AVM_MARKET_CAP, Math.max(1 - AVM_MARKET_CAP, askingPsf / soldMed / AVM_ASKING_PREMIUM));
   }
 
-  const sq = subject.sqft;
+  // Calibration from the 3 Dec 2026 back-test (376 sales, 19 areas): raw values ran about 4% high.
+  const cal = input.calibration > 0 ? input.calibration : AVM_CALIBRATION;
+  const sq = subject.sqft * cal;
   const asIs = q(AVM_COND_PCT[cond]) * sq;
   const gdv = q(AVM_GDV_PCT) * sq;
   const flip = Math.max(q(AVM_FLIP_PCT) * sq * marketAdj, gdv);
@@ -1758,7 +1762,8 @@ export function avmValue(input) {
     if (Math.abs(crossCheckDiff) > 0.15) confidence = confidence === "high" ? "medium" : "low";
   }
   if (mixed && confidence === "high") confidence = "medium";
-  const margin = { high: 0.075, medium: 0.125, low: 0.2 }[confidence];
+  // Wider ranges after the back-test: only about a third of prices fell inside the old ones.
+  const margin = { high: 0.12, medium: 0.17, low: 0.25 }[confidence];
 
   return {
     ok: true,
@@ -1794,7 +1799,7 @@ export function avmBacktest(sold, area, opts = {}) {
     .slice(0, opts.tests || 20);
   const rows = [];
   for (const t of tests) {
-    const v = avmValue({ subject: { type: avmType(t.type), sqft: Number(t.sqf), exclude: t.address }, sold, asOf: t.date, growthRate, condition: 3, beta: opts.beta, dist: opts.dist, recency: opts.recency });
+    const v = avmValue({ subject: { type: avmType(t.type), sqft: Number(t.sqf), exclude: t.address }, sold, asOf: t.date, growthRate, condition: 3, calibration: opts.calibration, beta: opts.beta, dist: opts.dist, recency: opts.recency });
     if (!v.ok) { rows.push({ date: t.date, type: avmType(t.type), price: Number(t.price), skipped: v.reason }); continue; }
     rows.push({
       date: t.date, type: avmType(t.type), sqft: Number(t.sqf), price: Number(t.price),
@@ -1818,6 +1823,7 @@ export function avmSummary(rows) {
     medianAbsError: Math.round(abs[Math.floor(abs.length / 2)] * 1000) / 10,
     meanError: Math.round((done.reduce((t, r) => t + r.error, 0) / done.length) * 1000) / 10,
     within10: pct((r) => Math.abs(r.error) <= 0.1),
+    within15: pct((r) => Math.abs(r.error) <= 0.15),
     within20: pct((r) => Math.abs(r.error) <= 0.2),
     inRange: pct((r) => r.inRange),
     inBands: pct((r) => r.inBands),
@@ -1853,6 +1859,7 @@ async function avmForProperty(env, pc, p, crossCheck) {
     sold, asking, area,
     condition: AVM_FINISH_COND[p.finish_quality] || 3,
     crossCheck,
+    calibration: parseFloat(env.AVM_CALIBRATION) || undefined,
   });
 }
 
@@ -1862,7 +1869,7 @@ async function avmForProperty(env, pc, p, crossCheck) {
 async function handleAvmTest(env, url, cors) {
   try {
     const num = (k) => { const x = parseFloat(url.searchParams.get(k)); return isFinite(x) ? x : undefined; };
-    const tuning = { beta: num("beta"), dist: num("dist"), recency: num("recency") };
+    const tuning = { beta: num("beta"), dist: num("dist"), recency: num("recency"), calibration: num("cal") };
     if (url.pathname === "/avm-test/summary" && Object.values(tuning).some((x) => x !== undefined)) {
       // Re-run every tested area with other settings, from cached data only (no credits).
       const rows = [], areas = [];
