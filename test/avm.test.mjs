@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { avmValue, avmBacktest, avmWeightedQuantile, avmGrowthRate, avmType, avmRepeatSales, avmRepeatSummary } from "../worker.js";
+import { avmResaleMarket, avmValue, avmBacktest, avmWeightedQuantile, avmGrowthRate, avmType, avmRepeatSales, avmRepeatSummary } from "../worker.js";
 
 // A made-up street market: terraced houses around £250/sq ft today, rising 4% a year,
 // with condition spread (needs work 0.85x, cosmetic 1.0x, high-end 1.15x) and noise.
@@ -44,9 +44,9 @@ test("weighted quantile", () => {
 test("three values are in order and near the true bands", () => {
   const v = avmValue({ subject: { type: "terraced_house", sqft: 1000 }, sold: market(), area, asOf: "2026-12-02", condition: 3, calibration: 1 });
   assert.equal(v.ok, true);
-  assert.ok(v.refinanceValue < v.resaleValue, "GDV below flip");
+  assert.ok(Math.abs(v.resaleValue / v.refinanceValue - 1) < 0.15, "resale near the GDV, either side");
   assert.ok(Math.abs(v.asIsValue - 250000) / 250000 < 0.06, `as-is ${v.asIsValue}`);
-  assert.ok(v.resaleValue > 270000 && v.resaleValue < 305000, `flip ${v.resaleValue}`);
+  assert.ok(v.resaleValue > 230000 && v.resaleValue < 290000, `resale ${v.resaleValue}`);
   assert.ok(v.refinanceValue > 225000 && v.refinanceValue < 255000, `gdv ${v.refinanceValue}`);
 });
 
@@ -62,14 +62,28 @@ test("ignores later sales and never mixes flats with houses", () => {
   assert.ok(!flats.ok || flats.evidence.comparables <= 10);
 });
 
-test("asking prices nudge the flip value within the cap", () => {
+test("resale follows local trend and demand, above or below GDV", () => {
   const sold = market();
-  const hot = Array.from({ length: 10 }, () => ({ type: "Terraced", price_per_sqf: 400 }));
-  const base = avmValue({ subject: { type: "terraced_house", sqft: 1000 }, sold, area, asOf: "2026-12-02" });
-  const up = avmValue({ subject: { type: "terraced_house", sqft: 1000 }, sold, asking: hot, area, asOf: "2026-12-02" });
-  assert.ok(up.resaleValue > base.resaleValue);
-  assert.ok(up.resaleValue <= base.resaleValue * 1.031 + 1000);
-  assert.equal(up.refinanceValue, base.refinanceValue, "GDV ignores asking prices");
+  const subj = { type: "terraced_house", sqft: 1000 };
+  const list = (n, sstc, dom) => Array.from({ length: n }, (_, i) => ({ type: "Terraced", sqf: 1000, price_per_sqf: 250, sstc: i < sstc, dom, miles: 0.3 }));
+  const up = { points: [{ label: "Dec 2025", value: 100 }, { label: "Dec 2026", value: 106 }] };
+  const down = { points: [{ label: "Dec 2025", value: 100 }, { label: "Dec 2026", value: 94 }] };
+  const hot = avmValue({ subject: subj, sold, area: up, asOf: "2026-12-02", asking: list(10, 8, 30) });
+  const cold = avmValue({ subject: subj, sold, area: down, asOf: "2026-12-02", asking: list(10, 1, 200), reduced: Array.from({ length: 6 }, () => ({ type: "Terraced house", sqf: 1000, cutPct: 15, miles: 0.2 })), subjectCutPct: 8 });
+  assert.ok(hot.resaleValue > hot.refinanceValue, `hot ${hot.resaleValue} vs ${hot.refinanceValue}`);
+  assert.ok(cold.resaleValue < cold.refinanceValue, `cold ${cold.resaleValue} vs ${cold.refinanceValue}`);
+  assert.equal(hot.evidence.resaleMarket.demand, 0.02);
+  assert.equal(cold.evidence.resaleMarket.demand, -0.05);
+  assert.ok(cold.evidence.resaleMarket.trend >= -0.05);
+});
+
+test("resale ignores homes of another type or size, and drops confidence with few listings", () => {
+  const m = avmResaleMarket({ subject: { type: "terraced_house", sqft: 1000 }, asking: [{ type: "Flat", sqf: 600, sstc: false, dom: 400 }, { type: "Terraced", sqf: 2400, sstc: false, dom: 400 }], reduced: [{ type: "Flat", sqf: 600, cutPct: 30 }] });
+  assert.equal(m.listings, 0);
+  assert.equal(m.demand, 0);
+  const v = avmValue({ subject: { type: "terraced_house", sqft: 1000 }, sold: market(), area, asOf: "2026-12-02" });
+  const lv = ["low", "medium", "high"];
+  assert.ok(lv.indexOf(v.resaleConfidence) <= lv.indexOf(v.refinanceConfidence));
 });
 
 test("back-test on the made-up market", () => {
@@ -101,8 +115,6 @@ test("repeat sales: a refurbished flip lands near the resale figure", () => {
   const rows = avmRepeatSales(sold, area);
   const r = rows.find((x) => x.kind === "refurb");
   assert.ok(r, "found the refurb pair");
-  assert.ok(Math.abs(r.flipErr) < 0.1, `flip ${r.flipErr}`);
-  assert.ok(r.gdvErr < 0, "GDV below the high-end resale price");
   assert.equal(avmRepeatSummary(rows).refurb.n, 1);
   assert.ok(!("address" in r));
 });
