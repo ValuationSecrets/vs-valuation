@@ -1873,7 +1873,7 @@ export function avmStreetKey(address) {
     .filter((s) => !/^[A-Z]{1,2}[0-9][0-9A-Z]?(\s*[0-9][A-Z]{2})?$/i.test(s)) // postcode
     .filter((s) => !/^(flat|apartment|unit)\b/i.test(s) && !/^[0-9][0-9a-z\-]*$/i.test(s));
   const st = segs.filter((s) => AVM_STREET_WORDS.test(s));
-  const pick = st.length ? st[st.length - 1] : segs[0] || "";
+  const pick = st.length ? st[0] : segs[0] || "";
   return pick.toLowerCase().replace(/^[0-9a-z\-]*[0-9][0-9a-z\-]*\s+/, "").replace(/[^a-z ]/g, "").trim();
 }
 
@@ -1896,11 +1896,14 @@ export function avmCheckFloorArea(subject, sold) {
   const same = (sold || []).filter((r) => avmType(r.type) === subject.type && Number(r.sqf) >= 300 && Number(r.sqf) <= 6000);
   const beds = Number(subject.bedrooms) || 0;
   const sameBeds = beds ? same.filter((r) => Number(r.bedrooms) === beds) : [];
-  const typical = avmMedian((sameBeds.length >= 5 ? sameBeds : same).map((r) => Number(r.sqf)));
+  const pool = (sameBeds.length >= 5 ? sameBeds : same).map((r) => Number(r.sqf)).sort((a, b) => a - b);
+  const typical = avmMedian(pool);
   if (!typical) return { sqft, adjusted: false };
   const tooSmallForBeds = beds >= 3 && sqft < 150 * beds;
   const tooSmallForArea = sqft < 0.6 * typical;
-  if (tooSmallForBeds || tooSmallForArea) return { sqft: Math.round(typical), adjusted: true, recorded: sqft, reason: tooSmallForBeds ? "small_for_bedrooms" : "small_for_area" };
+  // Raise only to the smaller end of similar homes (lower quartile), so a genuinely small house isn't overvalued.
+  const lowerQuartile = pool[Math.floor((pool.length - 1) * 0.25)];
+  if (tooSmallForBeds || tooSmallForArea) return { sqft: Math.round(Math.max(sqft, lowerQuartile)), adjusted: true, recorded: sqft, reason: tooSmallForBeds ? "small_for_bedrooms" : "small_for_area" };
   return { sqft, adjusted: false };
 }
 
@@ -2031,6 +2034,13 @@ export function avmBacktest(sold, area, opts = {}) {
     .slice(0, opts.tests || 20);
   const rows = [];
   for (const t of tests) {
+    if (opts.v2) {
+      // v2 on the same sale (no own last sale here: that needs Land Registry, see /avm-test/h2h).
+      const w = avmValueV2({ subject: { type: avmType(t.type), sqft: Number(t.sqf), bedrooms: Number(t.bedrooms) || null, address: t.address, exclude: t.address }, sold, asOf: t.date, growthRate, subjectMiles: avmMiles(t.distance), calibration: opts.calibration, distScale: opts.distScale, streetBonus: opts.streetBonus, postcodeBonus: opts.postcodeBonus });
+      if (!w.ok) { rows.push({ date: t.date, type: avmType(t.type), price: Number(t.price), skipped: w.reason }); continue; }
+      rows.push({ date: t.date, type: avmType(t.type), sqft: Number(t.sqf), price: Number(t.price), asIs: w.value, error: Math.round((w.value / Number(t.price) - 1) * 1000) / 1000, floorAdjusted: w.parts.floorArea.adjusted });
+      continue;
+    }
     const v = avmValue({ subject: { type: avmType(t.type), sqft: Number(t.sqf), exclude: t.address }, sold, asOf: t.date, growthRate, condition: 3, calibration: opts.calibration, beta: opts.beta, dist: opts.dist, recency: opts.recency });
     if (!v.ok) { rows.push({ date: t.date, type: avmType(t.type), price: Number(t.price), skipped: v.reason }); continue; }
     rows.push({
@@ -2162,7 +2172,7 @@ async function avmForProperty(env, pc, p, crossCheck) {
 async function handleAvmTest(env, url, cors) {
   try {
     const num = (k) => { const x = parseFloat(url.searchParams.get(k)); return isFinite(x) ? x : undefined; };
-    const tuning = { beta: num("beta"), dist: num("dist"), recency: num("recency"), calibration: num("cal") };
+    const tuning = { beta: num("beta"), dist: num("dist"), recency: num("recency"), calibration: num("cal"), v2: url.searchParams.get("v2") === "1" || undefined, distScale: num("ds"), streetBonus: num("street"), postcodeBonus: num("pcb") };
     if (url.pathname === "/avm-test/summary" && Object.values(tuning).some((x) => x !== undefined)) {
       // Re-run every tested area with other settings, from cached data only (no credits).
       const rows = [], areas = [];

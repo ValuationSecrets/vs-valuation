@@ -22,6 +22,7 @@ test("street and postcode keys", () => {
   assert.equal(avmStreetKey("58 Newport View, LS6 3BX"), "newport view");
   assert.equal(avmStreetKey("Flat 1, 28 Central Road, M20 1AA"), "central road");
   assert.equal(avmStreetKey("Larch Cottage, Shire Oak Road, LS6 2DD"), "shire oak road");
+  assert.equal(avmStreetKey("125, Belmont Road, St Andrews, BS6 5AR"), "belmont road");
   assert.equal(avmPostcodeOf("58 Newport View, LS6 3BX"), "LS6 3BX");
   assert.equal(avmPostcodeOf("no postcode"), null);
 });
