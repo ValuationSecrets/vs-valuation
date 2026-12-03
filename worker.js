@@ -63,9 +63,15 @@ export default {
     if (request.method === "GET" && url.pathname === "/health") {
       return json({ ok: true }, 200, cors);
     }
+    if (request.method === "GET" && (url.pathname === "/admin" || url.pathname === "/admin/")) {
+      return adminPage();
+    }
     if (url.pathname.startsWith("/admin/")) {
       const machineRoute = (request.method === "POST" && (url.pathname === "/admin/sign" || url.pathname === "/admin/block")) || url.pathname === "/admin/member";
-      if (!originOk && !machineRoute) return json({ error: "Not allowed." }, 403, cors);
+      // The Admin Dashboard page is served by this Worker, so its calls come from the Worker's own origin
+      // (browsers leave Origin out of same-origin GETs). Every admin route still needs ADMIN_KEY.
+      const ownPage = origin === url.origin || (!origin && request.headers.get("Sec-Fetch-Site") === "same-origin");
+      if (!originOk && !machineRoute && !ownPage) return json({ error: "Not allowed." }, 403, cors);
       return handleAdmin(request, env, url, cors);
     }
     if (request.method === "POST" && url.pathname === "/hooks/ghl") {
@@ -975,6 +981,8 @@ async function handleAdmin(request, env, url, cors) {
     const r = await handleAdminXray(request, env, url, cors);
     if (r) return r;
   }
+  const d = await handleAdminDash(request, env, url, cors);
+  if (d) return d;
   return json({ error: "Not found" }, 404, cors);
 }
 
@@ -1601,6 +1609,7 @@ async function handlePd(request, env, url, cors) {
       if (!repeat) {
         const item = { key: cacheKey, at: new Date().toISOString(), postcode: pc, address, saleValue: out.saleValue, refinanceValue: out.refinanceValue, low, high };
         await env.USAGE.put("pdrecent:" + id, JSON.stringify([item, ...recent.filter((r) => r.key !== cacheKey)].slice(0, 50)));
+        await logValuation(env, id, item, out);
       }
       return json(out, 200, cors);
     }
@@ -2194,7 +2203,15 @@ function effectivePlan(m) {
 }
 async function planLimit(env, id, kind) {
   const p = effectivePlan(await getMember(env, id));
-  return p ? PLAN_LIMITS[p][kind] : null;
+  if (!p) return null;
+  return PLAN_LIMITS[p][kind] + (await bonusFor(env, id))[kind];
+}
+// Extra allowance for one member this month, given from the Admin Dashboard: bonus:<YYYY-MM>:<id> = { pd, ai, xray }.
+async function bonusFor(env, id) {
+  let b = {};
+  try { b = JSON.parse((await env.USAGE.get(`bonus:${new Date().toISOString().slice(0, 7)}:${id}`)) || "{}") || {}; } catch (e) {}
+  const n = (v) => Math.max(0, Math.min(100, parseInt(v, 10) || 0));
+  return { pd: n(b.pd), ai: n(b.ai), xray: n(b.xray) };
 }
 
 async function saveMember(env, rec) {
@@ -2288,6 +2305,7 @@ async function handleGhlHook(request, env, cors) {
   const status = String(b.status || (old ? old.status : "active")).toLowerCase().trim().replace(/[\s-]+/g, "_").slice(0, 30);
   const m = await saveMember(env, {
     id, plan, status,
+    billing: b.plan ? (/\b(annual|annually|yearly|year)\b/i.test(String(b.plan)) ? "annual" : "monthly") : undefined,
     email: cleanEmail(b.email) || undefined,
     name: String(b.first_name || b.name || "").slice(0, 60) || undefined,
   });
@@ -2396,7 +2414,7 @@ async function handleAuth(request, env, url, cors, ctx) {
     const out = {
       ok: true,
       member: m ? memberView(m) : { id: who.id, name: "", plan: "", planName: "", status: "active", active: true },
-      allowances: p ? { pd: PLAN_LIMITS[p].pd, ai: PLAN_LIMITS[p].ai, xray: PLAN_LIMITS[p].xray } : null,
+      allowances: p ? await (async () => { const x = await bonusFor(env, who.id); return { pd: PLAN_LIMITS[p].pd + x.pd, ai: PLAN_LIMITS[p].ai + x.ai, xray: PLAN_LIMITS[p].xray + x.xray }; })() : null,
       used: { pd: parseInt(pdUsed || "0", 10), ai: parseInt(aiUsed || "0", 10) },
       resets: pdResetDate(),
     };
@@ -2421,6 +2439,206 @@ async function handleAdminMember(request, env, url, cors) {
   const old = await getMember(env, id);
   const plan = planFrom(b.plan) || (old && old.plan);
   if (!plan) return json({ error: "Plan must be starter, pro, investor or partner." }, 400, cors);
-  const m = await saveMember(env, { id, plan, status: String(b.status || (old && old.status) || "active").toLowerCase(), email: cleanEmail(b.email) || undefined, name: b.name ? String(b.name).slice(0, 60) : undefined });
+  const m = await saveMember(env, {
+    id, plan, status: String(b.status || (old && old.status) || "active").toLowerCase().trim().replace(/[\s-]+/g, "_").slice(0, 30),
+    email: cleanEmail(b.email) || undefined, name: b.name ? String(b.name).slice(0, 60) : undefined,
+    test: typeof b.test === "boolean" ? b.test : undefined,
+    billing: b.billing === "annual" || b.billing === "monthly" ? b.billing : undefined,
+    note: typeof b.note === "string" ? b.note.slice(0, 500) : undefined,
+  });
   return json({ ok: true, member: { ...m, pw: m.pw ? { set: m.pw.set } : undefined } }, 200, cors);
 }
+
+// ---------------------------------------------------------------------------
+// Admin Dashboard: a private page served by this Worker at GET /admin, behind ADMIN_KEY.
+//   GET  /admin                 the page (asks for the admin passcode, keeps it for the browser tab only)
+//   GET  /admin/overview        member counts, estimated monthly revenue, this month's activity
+//   GET  /admin/members         every member with this month's use and extra allowance
+//   POST /admin/member          (above) change plan, status, billing, test flag or note; add a member by hand
+//   POST /admin/member/link     { id } emails the member a "Create your account" or "Set a new password" link
+//   POST /admin/member/bonus    { id, pd, ai, xray } extra allowance for this calendar month
+//   GET  /admin/valuations      Instant Valuations run (?month=YYYY-MM, ?member=id)
+//   GET  /admin/plans           plans, prices and allowances
+// Billing itself stays in Stripe (through GHL): the dashboard shows what GHL last told the Worker.
+// KV: vlog:<reverse time>:<rand> = one Instant Valuation (kept 400 days), bonus:<YYYY-MM>:<id>.
+
+// Prices in £ a month including VAT (build spec). Annual = 10 x monthly.
+export const PLAN_PRICES = { starter: 27, pro: 47, investor: 97, partner: 197 };
+
+async function logValuation(env, member, item, out) {
+  try {
+    const now = Date.now();
+    const key = `vlog:${String(9999999999999 - now).padStart(13, "0")}:${Math.random().toString(36).slice(2, 8)}`;
+    const d = out.details || {};
+    const rec = {
+      t: new Date(now).toISOString(), member, key: item.key,
+      postcode: item.postcode, address: item.address,
+      type: d.property_type || "", beds: d.bedrooms, sqft: d.internal_area, finish: d.finish_quality || "",
+      saleValue: out.saleValue, low: out.low, high: out.high, confidence: out.confidence || "",
+      refinanceValue: out.refinanceValue, resaleValue: out.resaleValue || null,
+    };
+    await env.USAGE.put(key, JSON.stringify(rec), { expirationTtl: HISTORY_TTL });
+  } catch (e) { console.error("valuation log failed", e && e.message); }
+}
+
+async function listAll(env, prefix, max) {
+  const out = [];
+  let cursor;
+  do {
+    const page = await env.USAGE.list({ prefix, cursor, limit: 1000 });
+    const vals = await Promise.all(page.keys.map((k) => env.USAGE.get(k.name)));
+    vals.forEach((v, i) => {
+      if (!v) return;
+      try { out.push({ ...JSON.parse(v), _key: page.keys[i].name }); } catch (e) {}
+    });
+    cursor = page.list_complete ? null : page.cursor;
+  } while (cursor && out.length < max);
+  return out;
+}
+
+export function monthlyValue(m) {
+  if (!m || !m.active || m.test || String(m.status || "").startsWith("trial")) return 0;
+  const p = PLAN_PRICES[m.plan] || 0;
+  return m.billing === "annual" ? (p * 10) / 12 : p;
+}
+
+async function adminMembers(env) {
+  const month = new Date().toISOString().slice(0, 7);
+  const all = await listAll(env, "member:", 5000);
+  return Promise.all(all.map(async (m) => {
+    const [pd, ai, bonus] = await Promise.all([
+      env.USAGE.get(`pdv:${month}:${m.id}`), env.USAGE.get(`month:${month}:${m.id}`), bonusFor(env, m.id),
+    ]);
+    const p = effectivePlan(m);
+    return {
+      ...memberView(m),
+      joined: m.joined || "", updated: m.updated || "", billing: m.billing || "monthly", test: !!m.test, note: m.note || "",
+      passwordSet: m.pw ? m.pw.set || "yes" : "", setupSent: m.setupSent || "",
+      used: { pd: parseInt(pd || "0", 10), ai: parseInt(ai || "0", 10) },
+      bonus, allowances: p ? { pd: PLAN_LIMITS[p].pd + bonus.pd, ai: PLAN_LIMITS[p].ai + bonus.ai, xray: PLAN_LIMITS[p].xray + bonus.xray } : null,
+      monthly: Math.round(monthlyValue(m) * 100) / 100,
+    };
+  }));
+}
+
+async function adminValuations(env) {
+  const logged = await listAll(env, "vlog:", 5000);
+  // Valuations run before this log existed come from each member's own recent list (last 50).
+  const seen = new Set(logged.map((r) => r.member + "|" + r.key + "|" + String(r.t).slice(0, 7)));
+  const older = [];
+  let cursor;
+  do {
+    const page = await env.USAGE.list({ prefix: "pdrecent:", cursor, limit: 1000 });
+    const lists = await Promise.all(page.keys.map((k) => env.USAGE.get(k.name)));
+    page.keys.forEach((k, i) => {
+      let list = [];
+      try { list = JSON.parse(lists[i] || "[]"); } catch (e) {}
+      const member = k.name.slice("pdrecent:".length);
+      for (const r of Array.isArray(list) ? list : []) {
+        if (!r || !r.at || seen.has(member + "|" + r.key + "|" + String(r.at).slice(0, 7))) continue;
+        older.push({ t: r.at, member, postcode: r.postcode, address: r.address || "", saleValue: r.saleValue, refinanceValue: r.refinanceValue, low: r.low, high: r.high, older: true });
+      }
+    });
+    cursor = page.list_complete ? null : page.cursor;
+  } while (cursor);
+  return logged.map(({ _key, key, ...r }) => r).concat(older).sort((a, b) => String(b.t).localeCompare(String(a.t)));
+}
+
+async function handleAdminDash(request, env, url, cors) {
+  const month = new Date().toISOString().slice(0, 7);
+  if (request.method === "GET" && url.pathname === "/admin/members") {
+    const members = await adminMembers(env);
+    members.sort((a, b) => String(b.joined).localeCompare(String(a.joined)));
+    return json({ ok: true, members, month }, 200, cors);
+  }
+  if (request.method === "GET" && url.pathname === "/admin/valuations") {
+    let items = await adminValuations(env);
+    const mo = url.searchParams.get("month"), mem = url.searchParams.get("member");
+    if (mo) items = items.filter((r) => String(r.t).startsWith(mo));
+    if (mem) items = items.filter((r) => r.member === mem);
+    return json({ ok: true, items }, 200, cors);
+  }
+  if (request.method === "GET" && url.pathname === "/admin/plans") {
+    const plans = Object.keys(PLAN_LIMITS).map((k) => ({ id: k, ...PLAN_LIMITS[k], monthly: PLAN_PRICES[k] || 0, annual: (PLAN_PRICES[k] || 0) * 10 }));
+    return json({ ok: true, plans }, 200, cors);
+  }
+  if (request.method === "GET" && url.pathname === "/admin/overview") {
+    const [members, vals, checks, xrays] = await Promise.all([
+      adminMembers(env), adminValuations(env), listAll(env, "log:", 5000), listAll(env, "xray:", 2000),
+    ]);
+    const real = members.filter((m) => !m.test);
+    const byPlan = {};
+    for (const k of Object.keys(PLAN_PRICES)) byPlan[k] = { active: 0, trialing: 0, off: 0 };
+    for (const m of real) {
+      const b = byPlan[m.plan];
+      if (!b) continue;
+      if (!m.active) b.off++;
+      else if (String(m.status).startsWith("trial")) b.trialing++;
+      else b.active++;
+    }
+    const testIds = new Set(members.filter((m) => m.test).map((m) => m.id));
+    const thisMonth = (t) => String(t || "").startsWith(month);
+    const out = {
+      ok: true, month,
+      members: {
+        total: real.length,
+        paying: real.filter((m) => m.active && !String(m.status).startsWith("trial")).length,
+        trialing: real.filter((m) => m.active && String(m.status).startsWith("trial")).length,
+        off: real.filter((m) => !m.active).length,
+        test: members.length - real.length,
+        newThisMonth: real.filter((m) => thisMonth(m.joined)).length,
+        offThisMonth: real.filter((m) => !m.active && thisMonth(m.updated)).length,
+        byPlan,
+      },
+      revenue: { monthly: Math.round(real.reduce((s, m) => s + m.monthly, 0) * 100) / 100 },
+      thisMonth: {
+        valuations: vals.filter((v) => thisMonth(v.t) && !testIds.has(v.member)).length,
+        aiChecks: checks.filter((c) => thisMonth(c.t) && !c.test).length,
+        aiCostGbp: Math.round(checks.filter((c) => thisMonth(c.t)).reduce((s, c) => s + ((c.cost && c.cost.gbp) || 0), 0) * 100) / 100,
+        xrays: xrays.filter((x) => thisMonth(x.t)).length,
+      },
+      recentValuations: vals.slice(0, 8).map((v) => { const m = members.find((x) => x.id === v.member); return { ...v, memberName: m ? m.name || m.email : "" }; }),
+    };
+    return json(out, 200, cors);
+  }
+  if (request.method === "POST" && (url.pathname === "/admin/member/link" || url.pathname === "/admin/member/bonus")) {
+    let b;
+    try { b = await request.json(); } catch (e) { return json({ error: "Invalid request." }, 400, cors); }
+    const m = await getMember(env, String((b && b.id) || ""));
+    if (!m) return json({ error: "No such member." }, 404, cors);
+    if (url.pathname === "/admin/member/link") {
+      if (!m.email) return json({ error: "This member has no email address." }, 400, cors);
+      if (!m.active) return json({ error: "This membership is not active, so no sign-in email was sent." }, 400, cors);
+      if (!env.GHL_API_TOKEN) return json({ error: "Emails are not set up yet." }, 503, cors);
+      const kind = m.pw ? "reset" : "setup";
+      try { await sendLoginLink(env, m, await makeLink(env, m, kind), kind); }
+      catch (e) { return json({ error: "GHL did not accept the email request (" + (e && e.message) + ")." }, 502, cors); }
+      return json({ ok: true, sent: kind === "setup" ? "Create your account" : "Set a new password" }, 200, cors);
+    }
+    const n = (v) => Math.max(0, Math.min(100, parseInt(v, 10) || 0));
+    const bonus = { pd: n(b.pd), ai: n(b.ai), xray: n(b.xray) };
+    const key = `bonus:${month}:${m.id}`;
+    if (!bonus.pd && !bonus.ai && !bonus.xray) await env.USAGE.delete(key);
+    else await env.USAGE.put(key, JSON.stringify(bonus), { expirationTtl: 60 * 60 * 24 * 40 });
+    return json({ ok: true, id: m.id, month, bonus }, 200, cors);
+  }
+  return null;
+}
+
+function adminPage() {
+  return new Response(ADMIN_HTML, {
+    status: 200,
+    headers: {
+      "Content-Type": "text/html; charset=utf-8",
+      "Cache-Control": "no-store",
+      "X-Robots-Tag": "noindex, nofollow",
+      "X-Frame-Options": "DENY",
+      "Referrer-Policy": "no-referrer",
+      "Content-Security-Policy": "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+    },
+  });
+}
+
+// ADMIN_HTML start (made by scripts/embed-admin.mjs from admin/admin.html, do not edit here)
+const ADMIN_HTML = "<!doctype html>\n<html lang=\"en-GB\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<meta name=\"robots\" content=\"noindex, nofollow\">\n<title>Valuation Secrets Admin</title>\n<style>\n:root { --olive: #9FA725; --teal: #074F6E; --deep: #063F58; --bg: #f4f6f7; --card: #fff; --line: #dfe5e8; --ink: #1d2b33; --muted: #5d6f78; --red: #b3261e; --amber: #a86b00; --green: #3c7d16; }\n* { box-sizing: border-box; }\nbody { margin: 0; font-family: -apple-system, BlinkMacSystemFont, \"Segoe UI\", Roboto, Helvetica, Arial, sans-serif; background: var(--bg); color: var(--ink); font-size: 15px; }\nheader { background: var(--deep); color: #fff; padding: 14px 20px; display: flex; align-items: center; gap: 16px; flex-wrap: wrap; }\nheader h1 { font-size: 18px; margin: 0; font-weight: 600; }\nheader h1 span { color: var(--olive); }\nnav { display: flex; gap: 4px; flex-wrap: wrap; }\nnav button { background: transparent; color: #cfe0e7; border: 0; padding: 8px 14px; border-radius: 6px; font: inherit; cursor: pointer; }\nnav button.on { background: var(--teal); color: #fff; }\nheader .right { margin-left: auto; display: flex; gap: 10px; align-items: center; font-size: 13px; color: #cfe0e7; }\nmain { max-width: 1200px; margin: 0 auto; padding: 20px 16px 60px; }\n.card { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 18px; margin-bottom: 16px; }\n.card h2 { font-size: 16px; margin: 0 0 12px; color: var(--deep); }\n.tiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: 12px; margin-bottom: 16px; }\n.tile { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; }\n.tile .n { font-size: 26px; font-weight: 700; color: var(--deep); }\n.tile .l { font-size: 13px; color: var(--muted); margin-top: 2px; }\ntable { width: 100%; border-collapse: collapse; font-size: 14px; }\nth, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--line); vertical-align: top; }\nth { font-size: 12px; text-transform: uppercase; letter-spacing: .03em; color: var(--muted); font-weight: 600; }\ntd.num, th.num { text-align: right; white-space: nowrap; }\ntr.click { cursor: pointer; }\ntr.click:hover td { background: #f0f6f8; }\n.wrap { overflow-x: auto; }\n.pill { display: inline-block; padding: 2px 8px; border-radius: 99px; font-size: 12px; font-weight: 600; background: #e8eef0; color: var(--deep); white-space: nowrap; }\n.pill.on { background: #e9f3dc; color: var(--green); }\n.pill.trial { background: #fff2d6; color: var(--amber); }\n.pill.off { background: #fbe4e2; color: var(--red); }\n.pill.test { background: #ece7f6; color: #5b3e96; }\n.muted { color: var(--muted); font-size: 13px; }\n.bar { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; margin-bottom: 12px; }\ninput, select, textarea { font: inherit; padding: 8px 10px; border: 1px solid #c4cfd4; border-radius: 6px; background: #fff; color: var(--ink); }\ntextarea { width: 100%; min-height: 60px; }\ninput[type=number] { width: 80px; }\nlabel { display: block; font-size: 13px; color: var(--muted); margin-bottom: 4px; }\n.grid2 { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 12px; }\n.btn { background: var(--teal); color: #fff; border: 0; border-radius: 6px; padding: 9px 16px; font: inherit; font-weight: 600; cursor: pointer; }\n.btn:hover { background: var(--deep); }\n.btn.alt { background: #fff; color: var(--teal); border: 1px solid var(--teal); }\n.btn.olive { background: var(--olive); }\n.btn:disabled { opacity: .5; cursor: default; }\n.msg { margin-top: 10px; font-size: 14px; }\n.msg.err { color: var(--red); }\n.msg.ok { color: var(--green); }\n#login { max-width: 380px; margin: 80px auto; }\n.hide { display: none !important; }\n.detail { border-left: 4px solid var(--olive); }\n.kv { display: grid; grid-template-columns: 160px 1fr; gap: 6px 12px; font-size: 14px; margin-bottom: 14px; }\n.kv div:nth-child(odd) { color: var(--muted); }\n.actions { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 12px; }\n@media (max-width: 640px) { .kv { grid-template-columns: 1fr; } .kv div:nth-child(odd) { margin-top: 6px; } header .right { margin-left: 0; } }\n</style>\n</head>\n<body>\n<header>\n  <h1>Valuation <span>Secrets</span> Admin</h1>\n  <nav id=\"tabs\" class=\"hide\">\n    <button data-tab=\"overview\" class=\"on\">Overview</button>\n    <button data-tab=\"members\">Members</button>\n    <button data-tab=\"valuations\">Valuations</button>\n    <button data-tab=\"plans\">Plans</button>\n  </nav>\n  <div class=\"right hide\" id=\"who\"><span id=\"stamp\"></span><button class=\"btn alt\" id=\"refresh\" style=\"padding:5px 10px\">Refresh</button><button class=\"btn alt\" id=\"logout\" style=\"padding:5px 10px\">Sign out</button></div>\n</header>\n\n<main>\n  <div id=\"login\" class=\"card\">\n    <h2>Admin sign-in</h2>\n    <p class=\"muted\">Enter the admin passcode. It is kept in this browser tab only and forgotten when you close it.</p>\n    <form id=\"loginForm\">\n      <input type=\"password\" id=\"pass\" autocomplete=\"current-password\" style=\"width:100%\" placeholder=\"Admin passcode\" required>\n      <div class=\"actions\"><button class=\"btn\" type=\"submit\">Sign in</button></div>\n      <div class=\"msg err\" id=\"loginMsg\"></div>\n    </form>\n  </div>\n\n  <section id=\"overview\" class=\"hide\"></section>\n  <section id=\"members\" class=\"hide\"></section>\n  <section id=\"valuations\" class=\"hide\"></section>\n  <section id=\"plans\" class=\"hide\"></section>\n</main>\n\n<script>\n(function () {\n  var KEY = \"vsAdminKey\";\n  var key = \"\";\n  try { key = sessionStorage.getItem(KEY) || \"\"; } catch (e) {}\n  var cache = {};\n  var STATUSES = [\"active\", \"trialing\", \"past_due\", \"paused\", \"cancelled\"];\n  var PLAN_NAMES = { trial: \"Free trial\", starter: \"Starter\", pro: \"Pro\", investor: \"Investor\", partner: \"Partner\" };\n  var TOOL_NAMES = { commercial: \"Commercial valuation\", hmo: \"HMO Valuation\", reno: \"Renovation estimate\" };\n\n  function $(id) { return document.getElementById(id); }\n  function el(tag, attrs, kids) {\n    var e = document.createElement(tag);\n    if (attrs) Object.keys(attrs).forEach(function (k) {\n      if (k === \"text\") e.textContent = attrs[k];\n      else if (k === \"cls\") e.className = attrs[k];\n      else if (k.slice(0, 2) === \"on\") e.addEventListener(k.slice(2), attrs[k]);\n      else e.setAttribute(k, attrs[k]);\n    });\n    (kids || []).forEach(function (c) { if (c != null) e.appendChild(typeof c === \"string\" ? document.createTextNode(c) : c); });\n    return e;\n  }\n  function gbp(n, dp) { if (n == null || n === \"\") return \"\"; return \"£\" + Number(n).toLocaleString(\"en-GB\", { minimumFractionDigits: dp || 0, maximumFractionDigits: dp || 0 }); }\n  function day(t) { if (!t) return \"\"; var d = new Date(t); return isNaN(d) ? String(t) : d.toLocaleDateString(\"en-GB\", { day: \"numeric\", month: \"short\", year: \"numeric\" }); }\n  function when(t) { if (!t) return \"\"; var d = new Date(t); return isNaN(d) ? String(t) : d.toLocaleString(\"en-GB\", { day: \"numeric\", month: \"short\", hour: \"2-digit\", minute: \"2-digit\", timeZone: \"Europe/London\" }); }\n  function statusPill(m) {\n    if (!m.active) return el(\"span\", { cls: \"pill off\", text: (m.status || \"off\").replace(/_/g, \" \") });\n    if (/^trial/.test(m.status)) return el(\"span\", { cls: \"pill trial\", text: \"trial\" });\n    return el(\"span\", { cls: \"pill on\", text: \"active\" });\n  }\n  function table(head, rows, opts) {\n    opts = opts || {};\n    var thead = el(\"tr\", null, head.map(function (h) { return el(\"th\", { cls: /^(Value|Used|Price|Monthly|Annual|Cost|Count|Range)/.test(h) ? \"num\" : \"\", text: h }); }));\n    var body = rows.length ? rows : [el(\"tr\", null, [el(\"td\", { colspan: String(head.length), cls: \"muted\", text: opts.empty || \"Nothing yet.\" })])];\n    return el(\"div\", { cls: \"wrap\" }, [el(\"table\", null, [el(\"thead\", null, [thead]), el(\"tbody\", null, body)])]);\n  }\n  function td(v, cls) { return el(\"td\", { cls: cls || \"\" }, [typeof v === \"string\" || typeof v === \"number\" ? String(v) : v]); }\n\n  function api(path, body) {\n    var init = { headers: { Authorization: \"Bearer \" + key } };\n    if (body) { init.method = \"POST\"; init.headers[\"Content-Type\"] = \"application/json\"; init.body = JSON.stringify(body); }\n    return fetch(path, init).then(function (r) {\n      return r.json().catch(function () { return {}; }).then(function (d) {\n        if (r.status === 401) { signOut(\"That passcode did not work.\"); throw new Error(d.error || \"Wrong passcode.\"); }\n        if (!r.ok) throw new Error(d.error || (\"Error \" + r.status));\n        return d;\n      });\n    });\n  }\n\n  function signOut(msg) {\n    key = \"\"; cache = {};\n    try { sessionStorage.removeItem(KEY); } catch (e) {}\n    $(\"login\").classList.remove(\"hide\"); $(\"tabs\").classList.add(\"hide\"); $(\"who\").classList.add(\"hide\");\n    [\"overview\", \"members\", \"valuations\", \"plans\"].forEach(function (t) { $(t).classList.add(\"hide\"); });\n    $(\"loginMsg\").textContent = msg || \"\";\n  }\n\n  var current = \"overview\";\n  function show(tab) {\n    current = tab;\n    Array.prototype.forEach.call(document.querySelectorAll(\"#tabs button\"), function (b) { b.classList.toggle(\"on\", b.getAttribute(\"data-tab\") === tab); });\n    [\"overview\", \"members\", \"valuations\", \"plans\"].forEach(function (t) { $(t).classList.toggle(\"hide\", t !== tab); });\n    try { history.replaceState(null, \"\", \"#\" + tab); } catch (e) {}\n    load(tab);\n  }\n  function loading(sec) { sec.textContent = \"\"; sec.appendChild(el(\"div\", { cls: \"card muted\", text: \"Loading...\" })); }\n  function failed(sec, e) { sec.textContent = \"\"; sec.appendChild(el(\"div\", { cls: \"card msg err\", text: e.message })); }\n  function stamp() { $(\"stamp\").textContent = \"Updated \" + new Date().toLocaleTimeString(\"en-GB\", { hour: \"2-digit\", minute: \"2-digit\" }); }\n\n  function load(tab, force) {\n    var sec = $(tab);\n    if (cache[tab] && !force) return;\n    cache[tab] = true;\n    loading(sec);\n    var p = tab === \"overview\" ? loadOverview(sec) : tab === \"members\" ? loadMembers(sec) : tab === \"valuations\" ? loadValuations(sec) : loadPlans(sec);\n    p.then(stamp).catch(function (e) { cache[tab] = false; failed(sec, e); });\n  }\n\n  // ---------- Overview ----------\n  function loadOverview(sec) {\n    return api(\"/admin/overview\").then(function (d) {\n      sec.textContent = \"\";\n      var m = d.members, t = d.thisMonth;\n      var monthName = new Date(d.month + \"-01T00:00:00Z\").toLocaleDateString(\"en-GB\", { month: \"long\", year: \"numeric\", timeZone: \"UTC\" });\n      function tile(n, l) { return el(\"div\", { cls: \"tile\" }, [el(\"div\", { cls: \"n\", text: String(n) }), el(\"div\", { cls: \"l\", text: l })]); }\n      sec.appendChild(el(\"div\", { cls: \"tiles\" }, [\n        tile(m.paying, \"Paying members\"), tile(m.trialing, \"On free trial\"), tile(gbp(d.revenue.monthly), \"Estimated monthly revenue\"),\n        tile(m.newThisMonth, \"New in \" + monthName), tile(m.offThisMonth, \"Cancelled or lapsed in \" + monthName),\n      ]));\n      sec.appendChild(el(\"div\", { cls: \"tiles\" }, [\n        tile(t.valuations, \"Instant Valuations in \" + monthName), tile(t.aiChecks, \"AI checks in \" + monthName),\n        tile(gbp(t.aiCostGbp, 2), \"AI check cost in \" + monthName), tile(t.xrays, \"Equity X-Ray requests in \" + monthName),\n      ]));\n      var rows = Object.keys(m.byPlan).map(function (k) {\n        var b = m.byPlan[k];\n        return el(\"tr\", null, [td(PLAN_NAMES[k] || k), td(String(b.active), \"num\"), td(String(b.trialing), \"num\"), td(String(b.off), \"num\")]);\n      });\n      sec.appendChild(el(\"div\", { cls: \"card\" }, [el(\"h2\", { text: \"Members by plan\" }), table([\"Plan\", \"Count active\", \"Count on trial\", \"Count cancelled\"], rows),\n        el(\"p\", { cls: \"muted\", text: \"Test accounts (\" + m.test + \") are left out of these numbers and the revenue. Revenue is an estimate from each member's plan and billing period; Stripe in GHL Payments has the real figures.\" })]));\n      var vrows = d.recentValuations.map(function (v) {\n        return el(\"tr\", null, [td(when(v.t)), td([v.address, v.postcode].filter(Boolean).join(\", \")), td(gbp(v.saleValue), \"num\"), td(v.memberName || v.member)]);\n      });\n      sec.appendChild(el(\"div\", { cls: \"card\" }, [el(\"h2\", { text: \"Latest Instant Valuations\" }), table([\"When\", \"Property\", \"Value\", \"Member\"], vrows, { empty: \"No valuations yet.\" })]));\n    });\n  }\n\n  // ---------- Members ----------\n  var members = [];\n  function loadMembers(sec) {\n    return api(\"/admin/members\").then(function (d) {\n      members = d.members;\n      sec.textContent = \"\";\n      var q = el(\"input\", { type: \"search\", placeholder: \"Search name, email or id\", style: \"min-width:260px\" });\n      var planSel = el(\"select\", null, [el(\"option\", { value: \"\", text: \"All plans\" })].concat([\"starter\", \"pro\", \"investor\", \"partner\"].map(function (p) { return el(\"option\", { value: p, text: PLAN_NAMES[p] }); })));\n      var stSel = el(\"select\", null, [[\"\", \"Any status\"], [\"on\", \"Active\"], [\"trial\", \"On trial\"], [\"off\", \"Cancelled or off\"], [\"test\", \"Test accounts\"]].map(function (o) { return el(\"option\", { value: o[0], text: o[1] }); }));\n      var addBtn = el(\"button\", { cls: \"btn olive\", text: \"Add a member\", onclick: function () { openMember(null); } });\n      var list = el(\"div\");\n      var detail = el(\"div\", { id: \"memberDetail\" });\n      function draw() {\n        var s = q.value.trim().toLowerCase(), pl = planSel.value, st = stSel.value;\n        var rows = members.filter(function (m) {\n          if (s && (m.name + \" \" + m.email + \" \" + m.id).toLowerCase().indexOf(s) < 0) return false;\n          if (pl && m.plan !== pl) return false;\n          if (st === \"on\" && !(m.active && !/^trial/.test(m.status))) return false;\n          if (st === \"trial\" && !(m.active && /^trial/.test(m.status))) return false;\n          if (st === \"off\" && m.active) return false;\n          if (st === \"test\" && !m.test) return false;\n          return true;\n        }).map(function (m) {\n          var a = m.allowances || { pd: 0, ai: 0 };\n          return el(\"tr\", { cls: \"click\", onclick: function () { openMember(m); } }, [\n            td(el(\"div\", null, [el(\"div\", { text: m.name || \"(no name)\" }), el(\"div\", { cls: \"muted\", text: m.email })])),\n            td(PLAN_NAMES[m.plan] || m.plan), td(el(\"span\", null, [statusPill(m), m.test ? \" \" : null, m.test ? el(\"span\", { cls: \"pill test\", text: \"test\" }) : null])),\n            td(m.used.pd + \" of \" + a.pd, \"num\"), td(m.used.ai + \" of \" + a.ai, \"num\"), td(day(m.joined)),\n          ]);\n        });\n        list.textContent = \"\";\n        list.appendChild(table([\"Member\", \"Plan\", \"Status\", \"Used valuations\", \"Used AI checks\", \"Joined\"], rows, { empty: members.length ? \"No members match.\" : \"No members yet.\" }));\n      }\n      [q, planSel, stSel].forEach(function (x) { x.addEventListener(\"input\", draw); });\n      sec.appendChild(detail);\n      sec.appendChild(el(\"div\", { cls: \"card\" }, [el(\"h2\", { text: \"Members (\" + members.length + \")\" }), el(\"div\", { cls: \"bar\" }, [q, planSel, stSel, addBtn]), list,\n        el(\"p\", { cls: \"muted\", text: \"Use this month counts reset on the 1st. Click a member to see more or make changes.\" })]));\n      draw();\n    });\n  }\n\n  function field(lbl, input) { return el(\"div\", null, [el(\"label\", { text: lbl }), input]); }\n  function sel(opts, val) { return el(\"select\", null, opts.map(function (o) { var e = el(\"option\", { value: o[0], text: o[1] }); if (o[0] === val) e.selected = true; return e; })); }\n\n  function reopen(id, text) {\n    cache.overview = false; cache.valuations = false; cache.members = true;\n    return loadMembers($(\"members\")).then(function () {\n      stamp();\n      var m = members.filter(function (x) { return x.id === id; })[0];\n      if (m) openMember(m, text);\n    });\n  }\n\n  function openMember(m, note) {\n    var box = $(\"memberDetail\");\n    box.textContent = \"\";\n    var isNew = !m;\n    m = m || { id: \"\", name: \"\", email: \"\", plan: \"starter\", status: \"active\", billing: \"monthly\", test: false, note: \"\", bonus: { pd: 0, ai: 0, xray: 0 }, used: { pd: 0, ai: 0 } };\n    var msg = el(\"div\", { cls: \"msg\" });\n    function say(text, ok) { msg.className = \"msg \" + (ok ? \"ok\" : \"err\"); msg.textContent = text; }\n    if (note) say(note, true);\n    var idIn = el(\"input\", { value: m.id, placeholder: \"GHL contact id\", style: \"width:100%\" });\n    var nameIn = el(\"input\", { value: m.name, style: \"width:100%\" });\n    var emailIn = el(\"input\", { type: \"email\", value: m.email, style: \"width:100%\" });\n    var planIn = sel([[\"starter\", \"Starter\"], [\"pro\", \"Pro\"], [\"investor\", \"Investor\"], [\"partner\", \"Partner\"]], m.plan);\n    var statusIn = sel(STATUSES.map(function (s) { return [s, s.replace(/_/g, \" \")]; }).concat(STATUSES.indexOf(m.status) < 0 && m.status ? [[m.status, m.status.replace(/_/g, \" \")]] : []), m.status);\n    var billIn = sel([[\"monthly\", \"Monthly\"], [\"annual\", \"Annual\"]], m.billing || \"monthly\");\n    var testIn = el(\"input\", { type: \"checkbox\" }); testIn.checked = !!m.test;\n    var noteIn = el(\"textarea\", { placeholder: \"Private note (only shown here)\" }); noteIn.value = m.note || \"\";\n    var save = el(\"button\", { cls: \"btn\", text: isNew ? \"Add member\" : \"Save changes\" });\n    save.addEventListener(\"click\", function () {\n      save.disabled = true;\n      var body = { id: idIn.value.trim(), name: nameIn.value.trim(), email: emailIn.value.trim(), plan: planIn.value, status: statusIn.value, billing: billIn.value, test: testIn.checked, note: noteIn.value };\n      api(\"/admin/member\", body).then(function () {\n        return reopen(body.id, isNew ? \"Member added.\" : \"Saved. Access follows the status straight away.\");\n      }).catch(function (e) { say(e.message); save.disabled = false; });\n    });\n\n    var kids = [el(\"h2\", { text: isNew ? \"Add a member\" : (m.name || m.email || m.id) })];\n    if (isNew) kids.push(el(\"p\", { cls: \"muted\", text: \"Normally members are added by GHL after checkout. Add one by hand only for a comp or a fix. The id must be their GHL contact id, so sign-in emails reach them.\" }));\n    else kids.push(el(\"div\", { cls: \"kv\" }, [\n      el(\"div\", { text: \"Member id\" }), el(\"div\", { text: m.id }),\n      el(\"div\", { text: \"Joined\" }), el(\"div\", { text: when(m.joined) }),\n      el(\"div\", { text: \"Last change\" }), el(\"div\", { text: when(m.updated) }),\n      el(\"div\", { text: \"Password\" }), el(\"div\", { text: m.passwordSet ? \"Set \" + day(m.passwordSet) : (m.setupSent ? \"Not set yet (account email sent \" + day(m.setupSent) + \")\" : \"Not set yet\") }),\n      el(\"div\", { text: \"This month\" }), el(\"div\", { text: m.used.pd + \" Instant Valuations, \" + m.used.ai + \" AI checks\" }),\n      el(\"div\", { text: \"Allowance\" }), el(\"div\", { text: m.allowances ? m.allowances.pd + \" valuations, \" + m.allowances.ai + \" AI checks, \" + m.allowances.xray + \" X-Rays a month\" : \"None (not active)\" }),\n      el(\"div\", { text: \"Monthly value\" }), el(\"div\", { text: gbp(m.monthly, 2) }),\n    ]));\n    kids.push(el(\"div\", { cls: \"grid2\" }, [\n      isNew ? field(\"GHL contact id\", idIn) : null, field(\"Name\", nameIn), field(\"Email\", emailIn), field(\"Plan\", planIn), field(\"Status\", statusIn), field(\"Billing\", billIn),\n      el(\"div\", null, [el(\"label\", { text: \"Test account\" }), el(\"label\", { style: \"color:inherit\" }, [testIn, \" Leave out of numbers and revenue\"])]),\n    ]));\n    kids.push(el(\"div\", { style: \"margin-top:12px\" }, [field(\"Note\", noteIn)]));\n    kids.push(el(\"p\", { cls: \"muted\", text: \"Changing the plan or status here changes access on the site straight away. It does not change billing: cancel, refund or change a subscription in GHL Payments, which then updates this record.\" }));\n    var acts = [save];\n    if (!isNew) {\n      var linkBtn = el(\"button\", { cls: \"btn alt\", text: m.passwordSet ? \"Email a password reset link\" : \"Resend the Create your account email\" });\n      linkBtn.addEventListener(\"click\", function () {\n        linkBtn.disabled = true;\n        api(\"/admin/member/link\", { id: m.id }).then(function (d) { say(\"Sent the \\\"\" + d.sent + \"\\\" email.\", true); }).catch(function (e) { say(e.message); }).then(function () { linkBtn.disabled = false; });\n      });\n      acts.push(linkBtn);\n    }\n    acts.push(el(\"button\", { cls: \"btn alt\", text: \"Close\", onclick: function () { box.textContent = \"\"; } }));\n    kids.push(el(\"div\", { cls: \"actions\" }, acts));\n    if (!isNew) {\n      var b = m.bonus || { pd: 0, ai: 0, xray: 0 };\n      var pd = el(\"input\", { type: \"number\", min: \"0\", max: \"100\", value: String(b.pd) });\n      var ai = el(\"input\", { type: \"number\", min: \"0\", max: \"100\", value: String(b.ai) });\n      var xr = el(\"input\", { type: \"number\", min: \"0\", max: \"100\", value: String(b.xray) });\n      var give = el(\"button\", { cls: \"btn alt\", text: \"Save extra allowance\" });\n      give.addEventListener(\"click\", function () {\n        give.disabled = true;\n        api(\"/admin/member/bonus\", { id: m.id, pd: pd.value, ai: ai.value, xray: xr.value }).then(function () {\n          return reopen(m.id, \"Extra allowance saved for this month.\");\n        }).catch(function (e) { say(e.message); give.disabled = false; });\n      });\n      kids.push(el(\"h2\", { text: \"Extra allowance this month\", style: \"margin-top:20px\" }));\n      kids.push(el(\"p\", { cls: \"muted\", text: \"On top of the plan, until the end of this month. Use it for goodwill or a top-up paid outside the site.\" }));\n      kids.push(el(\"div\", { cls: \"bar\" }, [field(\"Instant Valuations\", pd), field(\"AI checks\", ai), field(\"Equity X-Rays\", xr), el(\"div\", { style: \"align-self:flex-end\" }, [give])]));\n    }\n    kids.push(msg);\n    box.appendChild(el(\"div\", { cls: \"card detail\" }, kids));\n    box.scrollIntoView({ behavior: \"smooth\", block: \"start\" });\n  }\n\n  // ---------- Valuations ----------\n  function loadValuations(sec) {\n    return Promise.all([api(\"/admin/valuations\"), api(\"/admin/history\"), api(\"/admin/xray\"), members.length ? Promise.resolve({ members: members }) : api(\"/admin/members\")]).then(function (r) {\n      var vals = r[0].items, checks = r[1].items, xrays = r[2].items;\n      members = r[3].members;\n      var names = {};\n      members.forEach(function (m) { names[m.id] = m.name || m.email || m.id; });\n      var all = vals.map(function (v) {\n        return { t: v.t, kind: \"Instant Valuation\", member: v.member, place: [v.address, v.postcode].filter(Boolean).join(\", \"),\n          detail: [v.type ? v.type.replace(/_/g, \" \") : \"\", v.beds != null ? v.beds + \" bed\" : \"\", v.sqft ? Number(v.sqft).toLocaleString(\"en-GB\") + \" sq ft\" : \"\"].filter(Boolean).join(\", \"),\n          result: gbp(v.saleValue) + (v.low && v.high ? \" (\" + gbp(v.low) + \" to \" + gbp(v.high) + \")\" : \"\") + (v.refinanceValue ? \", refinance \" + gbp(v.refinanceValue) : \"\") + (v.resaleValue ? \", resale \" + gbp(v.resaleValue) : \"\"),\n          test: false };\n      }).concat(checks.map(function (c) {\n        return { t: c.t, kind: TOOL_NAMES[c.tool] || c.tool, member: c.member || \"\", place: c.place, detail: c.detail, result: c.result, cost: c.cost && c.cost.gbp, test: !!c.test };\n      })).concat(xrays.map(function (x) {\n        return { t: x.t, kind: \"Equity X-Ray request\", member: x.member || \"\", place: [(x.property || {}).address, (x.property || {}).postcode].filter(Boolean).join(\", \") || x.ref, detail: x.ref || \"\", result: \"Request received\", test: !!x.test };\n      })).sort(function (a, b) { return String(b.t).localeCompare(String(a.t)); });\n\n      sec.textContent = \"\";\n      var months = {};\n      all.forEach(function (x) { months[String(x.t).slice(0, 7)] = 1; });\n      var monthSel = el(\"select\", null, [el(\"option\", { value: \"\", text: \"All months\" })].concat(Object.keys(months).sort().reverse().map(function (k) {\n        return el(\"option\", { value: k, text: new Date(k + \"-01T00:00:00Z\").toLocaleDateString(\"en-GB\", { month: \"long\", year: \"numeric\", timeZone: \"UTC\" }) });\n      })));\n      var kindSel = el(\"select\", null, [[\"\", \"Everything\"], [\"Instant Valuation\", \"Instant Valuations\"], [\"ai\", \"AI checks\"], [\"Equity X-Ray request\", \"Equity X-Ray requests\"]].map(function (o) { return el(\"option\", { value: o[0], text: o[1] }); }));\n      var memSel = el(\"select\", null, [el(\"option\", { value: \"\", text: \"All members\" })].concat(Object.keys(names).sort(function (a, b) { return names[a].localeCompare(names[b]); }).map(function (id) { return el(\"option\", { value: id, text: names[id] }); })));\n      var testIn = el(\"input\", { type: \"checkbox\" });\n      var count = el(\"span\", { cls: \"muted\" });\n      var list = el(\"div\");\n      function draw() {\n        var rows = all.filter(function (x) {\n          if (monthSel.value && String(x.t).slice(0, 7) !== monthSel.value) return false;\n          if (kindSel.value === \"ai\" ? x.kind === \"Instant Valuation\" || x.kind === \"Equity X-Ray request\" : kindSel.value && x.kind !== kindSel.value) return false;\n          if (memSel.value && x.member !== memSel.value) return false;\n          if (!testIn.checked && x.test) return false;\n          return true;\n        });\n        count.textContent = rows.length + \" shown\";\n        list.textContent = \"\";\n        list.appendChild(table([\"When\", \"Type\", \"Member\", \"Property\", \"Details\", \"Result\", \"Cost\"], rows.slice(0, 500).map(function (x) {\n          return el(\"tr\", null, [td(when(x.t)), td(el(\"span\", null, [x.kind, x.test ? \" \" : null, x.test ? el(\"span\", { cls: \"pill test\", text: \"test\" }) : null])), td(names[x.member] || x.member || \"\"), td(x.place || \"\"), td(x.detail || \"\"), td(x.result || \"\"), td(x.cost != null ? gbp(x.cost, 2) : \"\", \"num\")]);\n        }), { empty: \"Nothing matches.\" }));\n      }\n      [monthSel, kindSel, memSel, testIn].forEach(function (x) { x.addEventListener(\"input\", draw); });\n      sec.appendChild(el(\"div\", { cls: \"card\" }, [el(\"h2\", { text: \"Valuations and checks run\" }),\n        el(\"div\", { cls: \"bar\" }, [monthSel, kindSel, memSel, el(\"label\", { style: \"margin:0;color:inherit\" }, [testIn, \" Show tests\"]), count]), list,\n        el(\"p\", { cls: \"muted\", text: \"Instant Valuations are listed in full from today. Earlier ones come from each member's last 50. Cost is the AI cost of each check. X-Ray files and the full request are on the X-Ray requests page.\" })]));\n      draw();\n    });\n  }\n\n  // ---------- Plans ----------\n  function loadPlans(sec) {\n    return Promise.all([api(\"/admin/plans\"), members.length ? Promise.resolve({ members: members }) : api(\"/admin/members\")]).then(function (r) {\n      members = r[1].members;\n      sec.textContent = \"\";\n      var rows = r[0].plans.map(function (p) {\n        var n = members.filter(function (m) { return m.plan === p.id && m.active && !m.test && !/^trial/.test(m.status); }).length;\n        return el(\"tr\", null, [td(p.name), td(p.monthly ? gbp(p.monthly) : \"Free\", \"num\"), td(p.annual ? gbp(p.annual) : \"\", \"num\"), td(String(p.pd), \"num\"), td(String(p.ai), \"num\"), td(String(p.xray), \"num\"), td(p.id === \"trial\" ? \"\" : String(n), \"num\")]);\n      });\n      sec.appendChild(el(\"div\", { cls: \"card\" }, [el(\"h2\", { text: \"Plans and allowances\" }),\n        table([\"Plan\", \"Monthly\", \"Annual\", \"Valuations a month\", \"AI checks a month\", \"X-Rays a month\", \"Count paying\"], rows),\n        el(\"p\", { cls: \"muted\", text: \"Prices include VAT. The free trial is 7 days on Starter. Allowances reset on the 1st of each month. Prices are charged by Stripe through GHL, so a price change is made there (and here, so the revenue estimate matches). To give one member more this month, use Extra allowance on their page in Members.\" })]));\n    });\n  }\n\n  // ---------- Start ----------\n  function start() {\n    $(\"login\").classList.add(\"hide\"); $(\"tabs\").classList.remove(\"hide\"); $(\"who\").classList.remove(\"hide\");\n    var h = (location.hash || \"\").slice(1);\n    show([\"overview\", \"members\", \"valuations\", \"plans\"].indexOf(h) >= 0 ? h : \"overview\");\n  }\n  $(\"loginForm\").addEventListener(\"submit\", function (e) {\n    e.preventDefault();\n    key = $(\"pass\").value.trim();\n    $(\"loginMsg\").textContent = \"\";\n    api(\"/admin/plans\").then(function () {\n      try { sessionStorage.setItem(KEY, key); } catch (e2) {}\n      $(\"pass\").value = \"\";\n      start();\n    }).catch(function (err) { if (key) $(\"loginMsg\").textContent = err.message; });\n  });\n  Array.prototype.forEach.call(document.querySelectorAll(\"#tabs button\"), function (b) { b.addEventListener(\"click\", function () { show(b.getAttribute(\"data-tab\")); }); });\n  $(\"refresh\").addEventListener(\"click\", function () { cache = {}; load(current, true); });\n  $(\"logout\").addEventListener(\"click\", function () { signOut(\"\"); });\n  if (key) start();\n})();\n</script>\n</body>\n</html>\n";
+// ADMIN_HTML end

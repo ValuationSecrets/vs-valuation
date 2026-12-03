@@ -1,0 +1,414 @@
+<!doctype html>
+<html lang="en-GB">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<title>Valuation Secrets Admin</title>
+<style>
+:root { --olive: #9FA725; --teal: #074F6E; --deep: #063F58; --bg: #f4f6f7; --card: #fff; --line: #dfe5e8; --ink: #1d2b33; --muted: #5d6f78; --red: #b3261e; --amber: #a86b00; --green: #3c7d16; }
+* { box-sizing: border-box; }
+body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; background: var(--bg); color: var(--ink); font-size: 15px; }
+header { background: var(--deep); color: #fff; padding: 14px 20px; display: flex; align-items: center; gap: 16px; flex-wrap: wrap; }
+header h1 { font-size: 18px; margin: 0; font-weight: 600; }
+header h1 span { color: var(--olive); }
+nav { display: flex; gap: 4px; flex-wrap: wrap; }
+nav button { background: transparent; color: #cfe0e7; border: 0; padding: 8px 14px; border-radius: 6px; font: inherit; cursor: pointer; }
+nav button.on { background: var(--teal); color: #fff; }
+header .right { margin-left: auto; display: flex; gap: 10px; align-items: center; font-size: 13px; color: #cfe0e7; }
+main { max-width: 1200px; margin: 0 auto; padding: 20px 16px 60px; }
+.card { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 18px; margin-bottom: 16px; }
+.card h2 { font-size: 16px; margin: 0 0 12px; color: var(--deep); }
+.tiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: 12px; margin-bottom: 16px; }
+.tile { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; }
+.tile .n { font-size: 26px; font-weight: 700; color: var(--deep); }
+.tile .l { font-size: 13px; color: var(--muted); margin-top: 2px; }
+table { width: 100%; border-collapse: collapse; font-size: 14px; }
+th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--line); vertical-align: top; }
+th { font-size: 12px; text-transform: uppercase; letter-spacing: .03em; color: var(--muted); font-weight: 600; }
+td.num, th.num { text-align: right; white-space: nowrap; }
+tr.click { cursor: pointer; }
+tr.click:hover td { background: #f0f6f8; }
+.wrap { overflow-x: auto; }
+.pill { display: inline-block; padding: 2px 8px; border-radius: 99px; font-size: 12px; font-weight: 600; background: #e8eef0; color: var(--deep); white-space: nowrap; }
+.pill.on { background: #e9f3dc; color: var(--green); }
+.pill.trial { background: #fff2d6; color: var(--amber); }
+.pill.off { background: #fbe4e2; color: var(--red); }
+.pill.test { background: #ece7f6; color: #5b3e96; }
+.muted { color: var(--muted); font-size: 13px; }
+.bar { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; margin-bottom: 12px; }
+input, select, textarea { font: inherit; padding: 8px 10px; border: 1px solid #c4cfd4; border-radius: 6px; background: #fff; color: var(--ink); }
+textarea { width: 100%; min-height: 60px; }
+input[type=number] { width: 80px; }
+label { display: block; font-size: 13px; color: var(--muted); margin-bottom: 4px; }
+.grid2 { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 12px; }
+.btn { background: var(--teal); color: #fff; border: 0; border-radius: 6px; padding: 9px 16px; font: inherit; font-weight: 600; cursor: pointer; }
+.btn:hover { background: var(--deep); }
+.btn.alt { background: #fff; color: var(--teal); border: 1px solid var(--teal); }
+.btn.olive { background: var(--olive); }
+.btn:disabled { opacity: .5; cursor: default; }
+.msg { margin-top: 10px; font-size: 14px; }
+.msg.err { color: var(--red); }
+.msg.ok { color: var(--green); }
+#login { max-width: 380px; margin: 80px auto; }
+.hide { display: none !important; }
+.detail { border-left: 4px solid var(--olive); }
+.kv { display: grid; grid-template-columns: 160px 1fr; gap: 6px 12px; font-size: 14px; margin-bottom: 14px; }
+.kv div:nth-child(odd) { color: var(--muted); }
+.actions { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 12px; }
+@media (max-width: 640px) { .kv { grid-template-columns: 1fr; } .kv div:nth-child(odd) { margin-top: 6px; } header .right { margin-left: 0; } }
+</style>
+</head>
+<body>
+<header>
+  <h1>Valuation <span>Secrets</span> Admin</h1>
+  <nav id="tabs" class="hide">
+    <button data-tab="overview" class="on">Overview</button>
+    <button data-tab="members">Members</button>
+    <button data-tab="valuations">Valuations</button>
+    <button data-tab="plans">Plans</button>
+  </nav>
+  <div class="right hide" id="who"><span id="stamp"></span><button class="btn alt" id="refresh" style="padding:5px 10px">Refresh</button><button class="btn alt" id="logout" style="padding:5px 10px">Sign out</button></div>
+</header>
+
+<main>
+  <div id="login" class="card">
+    <h2>Admin sign-in</h2>
+    <p class="muted">Enter the admin passcode. It is kept in this browser tab only and forgotten when you close it.</p>
+    <form id="loginForm">
+      <input type="password" id="pass" autocomplete="current-password" style="width:100%" placeholder="Admin passcode" required>
+      <div class="actions"><button class="btn" type="submit">Sign in</button></div>
+      <div class="msg err" id="loginMsg"></div>
+    </form>
+  </div>
+
+  <section id="overview" class="hide"></section>
+  <section id="members" class="hide"></section>
+  <section id="valuations" class="hide"></section>
+  <section id="plans" class="hide"></section>
+</main>
+
+<script>
+(function () {
+  var KEY = "vsAdminKey";
+  var key = "";
+  try { key = sessionStorage.getItem(KEY) || ""; } catch (e) {}
+  var cache = {};
+  var STATUSES = ["active", "trialing", "past_due", "paused", "cancelled"];
+  var PLAN_NAMES = { trial: "Free trial", starter: "Starter", pro: "Pro", investor: "Investor", partner: "Partner" };
+  var TOOL_NAMES = { commercial: "Commercial valuation", hmo: "HMO Valuation", reno: "Renovation estimate" };
+
+  function $(id) { return document.getElementById(id); }
+  function el(tag, attrs, kids) {
+    var e = document.createElement(tag);
+    if (attrs) Object.keys(attrs).forEach(function (k) {
+      if (k === "text") e.textContent = attrs[k];
+      else if (k === "cls") e.className = attrs[k];
+      else if (k.slice(0, 2) === "on") e.addEventListener(k.slice(2), attrs[k]);
+      else e.setAttribute(k, attrs[k]);
+    });
+    (kids || []).forEach(function (c) { if (c != null) e.appendChild(typeof c === "string" ? document.createTextNode(c) : c); });
+    return e;
+  }
+  function gbp(n, dp) { if (n == null || n === "") return ""; return "£" + Number(n).toLocaleString("en-GB", { minimumFractionDigits: dp || 0, maximumFractionDigits: dp || 0 }); }
+  function day(t) { if (!t) return ""; var d = new Date(t); return isNaN(d) ? String(t) : d.toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric" }); }
+  function when(t) { if (!t) return ""; var d = new Date(t); return isNaN(d) ? String(t) : d.toLocaleString("en-GB", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit", timeZone: "Europe/London" }); }
+  function statusPill(m) {
+    if (!m.active) return el("span", { cls: "pill off", text: (m.status || "off").replace(/_/g, " ") });
+    if (/^trial/.test(m.status)) return el("span", { cls: "pill trial", text: "trial" });
+    return el("span", { cls: "pill on", text: "active" });
+  }
+  function table(head, rows, opts) {
+    opts = opts || {};
+    var thead = el("tr", null, head.map(function (h) { return el("th", { cls: /^(Value|Used|Price|Monthly|Annual|Cost|Count|Range)/.test(h) ? "num" : "", text: h }); }));
+    var body = rows.length ? rows : [el("tr", null, [el("td", { colspan: String(head.length), cls: "muted", text: opts.empty || "Nothing yet." })])];
+    return el("div", { cls: "wrap" }, [el("table", null, [el("thead", null, [thead]), el("tbody", null, body)])]);
+  }
+  function td(v, cls) { return el("td", { cls: cls || "" }, [typeof v === "string" || typeof v === "number" ? String(v) : v]); }
+
+  function api(path, body) {
+    var init = { headers: { Authorization: "Bearer " + key } };
+    if (body) { init.method = "POST"; init.headers["Content-Type"] = "application/json"; init.body = JSON.stringify(body); }
+    return fetch(path, init).then(function (r) {
+      return r.json().catch(function () { return {}; }).then(function (d) {
+        if (r.status === 401) { signOut("That passcode did not work."); throw new Error(d.error || "Wrong passcode."); }
+        if (!r.ok) throw new Error(d.error || ("Error " + r.status));
+        return d;
+      });
+    });
+  }
+
+  function signOut(msg) {
+    key = ""; cache = {};
+    try { sessionStorage.removeItem(KEY); } catch (e) {}
+    $("login").classList.remove("hide"); $("tabs").classList.add("hide"); $("who").classList.add("hide");
+    ["overview", "members", "valuations", "plans"].forEach(function (t) { $(t).classList.add("hide"); });
+    $("loginMsg").textContent = msg || "";
+  }
+
+  var current = "overview";
+  function show(tab) {
+    current = tab;
+    Array.prototype.forEach.call(document.querySelectorAll("#tabs button"), function (b) { b.classList.toggle("on", b.getAttribute("data-tab") === tab); });
+    ["overview", "members", "valuations", "plans"].forEach(function (t) { $(t).classList.toggle("hide", t !== tab); });
+    try { history.replaceState(null, "", "#" + tab); } catch (e) {}
+    load(tab);
+  }
+  function loading(sec) { sec.textContent = ""; sec.appendChild(el("div", { cls: "card muted", text: "Loading..." })); }
+  function failed(sec, e) { sec.textContent = ""; sec.appendChild(el("div", { cls: "card msg err", text: e.message })); }
+  function stamp() { $("stamp").textContent = "Updated " + new Date().toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" }); }
+
+  function load(tab, force) {
+    var sec = $(tab);
+    if (cache[tab] && !force) return;
+    cache[tab] = true;
+    loading(sec);
+    var p = tab === "overview" ? loadOverview(sec) : tab === "members" ? loadMembers(sec) : tab === "valuations" ? loadValuations(sec) : loadPlans(sec);
+    p.then(stamp).catch(function (e) { cache[tab] = false; failed(sec, e); });
+  }
+
+  // ---------- Overview ----------
+  function loadOverview(sec) {
+    return api("/admin/overview").then(function (d) {
+      sec.textContent = "";
+      var m = d.members, t = d.thisMonth;
+      var monthName = new Date(d.month + "-01T00:00:00Z").toLocaleDateString("en-GB", { month: "long", year: "numeric", timeZone: "UTC" });
+      function tile(n, l) { return el("div", { cls: "tile" }, [el("div", { cls: "n", text: String(n) }), el("div", { cls: "l", text: l })]); }
+      sec.appendChild(el("div", { cls: "tiles" }, [
+        tile(m.paying, "Paying members"), tile(m.trialing, "On free trial"), tile(gbp(d.revenue.monthly), "Estimated monthly revenue"),
+        tile(m.newThisMonth, "New in " + monthName), tile(m.offThisMonth, "Cancelled or lapsed in " + monthName),
+      ]));
+      sec.appendChild(el("div", { cls: "tiles" }, [
+        tile(t.valuations, "Instant Valuations in " + monthName), tile(t.aiChecks, "AI checks in " + monthName),
+        tile(gbp(t.aiCostGbp, 2), "AI check cost in " + monthName), tile(t.xrays, "Equity X-Ray requests in " + monthName),
+      ]));
+      var rows = Object.keys(m.byPlan).map(function (k) {
+        var b = m.byPlan[k];
+        return el("tr", null, [td(PLAN_NAMES[k] || k), td(String(b.active), "num"), td(String(b.trialing), "num"), td(String(b.off), "num")]);
+      });
+      sec.appendChild(el("div", { cls: "card" }, [el("h2", { text: "Members by plan" }), table(["Plan", "Count active", "Count on trial", "Count cancelled"], rows),
+        el("p", { cls: "muted", text: "Test accounts (" + m.test + ") are left out of these numbers and the revenue. Revenue is an estimate from each member's plan and billing period; Stripe in GHL Payments has the real figures." })]));
+      var vrows = d.recentValuations.map(function (v) {
+        return el("tr", null, [td(when(v.t)), td([v.address, v.postcode].filter(Boolean).join(", ")), td(gbp(v.saleValue), "num"), td(v.memberName || v.member)]);
+      });
+      sec.appendChild(el("div", { cls: "card" }, [el("h2", { text: "Latest Instant Valuations" }), table(["When", "Property", "Value", "Member"], vrows, { empty: "No valuations yet." })]));
+    });
+  }
+
+  // ---------- Members ----------
+  var members = [];
+  function loadMembers(sec) {
+    return api("/admin/members").then(function (d) {
+      members = d.members;
+      sec.textContent = "";
+      var q = el("input", { type: "search", placeholder: "Search name, email or id", style: "min-width:260px" });
+      var planSel = el("select", null, [el("option", { value: "", text: "All plans" })].concat(["starter", "pro", "investor", "partner"].map(function (p) { return el("option", { value: p, text: PLAN_NAMES[p] }); })));
+      var stSel = el("select", null, [["", "Any status"], ["on", "Active"], ["trial", "On trial"], ["off", "Cancelled or off"], ["test", "Test accounts"]].map(function (o) { return el("option", { value: o[0], text: o[1] }); }));
+      var addBtn = el("button", { cls: "btn olive", text: "Add a member", onclick: function () { openMember(null); } });
+      var list = el("div");
+      var detail = el("div", { id: "memberDetail" });
+      function draw() {
+        var s = q.value.trim().toLowerCase(), pl = planSel.value, st = stSel.value;
+        var rows = members.filter(function (m) {
+          if (s && (m.name + " " + m.email + " " + m.id).toLowerCase().indexOf(s) < 0) return false;
+          if (pl && m.plan !== pl) return false;
+          if (st === "on" && !(m.active && !/^trial/.test(m.status))) return false;
+          if (st === "trial" && !(m.active && /^trial/.test(m.status))) return false;
+          if (st === "off" && m.active) return false;
+          if (st === "test" && !m.test) return false;
+          return true;
+        }).map(function (m) {
+          var a = m.allowances || { pd: 0, ai: 0 };
+          return el("tr", { cls: "click", onclick: function () { openMember(m); } }, [
+            td(el("div", null, [el("div", { text: m.name || "(no name)" }), el("div", { cls: "muted", text: m.email })])),
+            td(PLAN_NAMES[m.plan] || m.plan), td(el("span", null, [statusPill(m), m.test ? " " : null, m.test ? el("span", { cls: "pill test", text: "test" }) : null])),
+            td(m.used.pd + " of " + a.pd, "num"), td(m.used.ai + " of " + a.ai, "num"), td(day(m.joined)),
+          ]);
+        });
+        list.textContent = "";
+        list.appendChild(table(["Member", "Plan", "Status", "Used valuations", "Used AI checks", "Joined"], rows, { empty: members.length ? "No members match." : "No members yet." }));
+      }
+      [q, planSel, stSel].forEach(function (x) { x.addEventListener("input", draw); });
+      sec.appendChild(detail);
+      sec.appendChild(el("div", { cls: "card" }, [el("h2", { text: "Members (" + members.length + ")" }), el("div", { cls: "bar" }, [q, planSel, stSel, addBtn]), list,
+        el("p", { cls: "muted", text: "Use this month counts reset on the 1st. Click a member to see more or make changes." })]));
+      draw();
+    });
+  }
+
+  function field(lbl, input) { return el("div", null, [el("label", { text: lbl }), input]); }
+  function sel(opts, val) { return el("select", null, opts.map(function (o) { var e = el("option", { value: o[0], text: o[1] }); if (o[0] === val) e.selected = true; return e; })); }
+
+  function reopen(id, text) {
+    cache.overview = false; cache.valuations = false; cache.members = true;
+    return loadMembers($("members")).then(function () {
+      stamp();
+      var m = members.filter(function (x) { return x.id === id; })[0];
+      if (m) openMember(m, text);
+    });
+  }
+
+  function openMember(m, note) {
+    var box = $("memberDetail");
+    box.textContent = "";
+    var isNew = !m;
+    m = m || { id: "", name: "", email: "", plan: "starter", status: "active", billing: "monthly", test: false, note: "", bonus: { pd: 0, ai: 0, xray: 0 }, used: { pd: 0, ai: 0 } };
+    var msg = el("div", { cls: "msg" });
+    function say(text, ok) { msg.className = "msg " + (ok ? "ok" : "err"); msg.textContent = text; }
+    if (note) say(note, true);
+    var idIn = el("input", { value: m.id, placeholder: "GHL contact id", style: "width:100%" });
+    var nameIn = el("input", { value: m.name, style: "width:100%" });
+    var emailIn = el("input", { type: "email", value: m.email, style: "width:100%" });
+    var planIn = sel([["starter", "Starter"], ["pro", "Pro"], ["investor", "Investor"], ["partner", "Partner"]], m.plan);
+    var statusIn = sel(STATUSES.map(function (s) { return [s, s.replace(/_/g, " ")]; }).concat(STATUSES.indexOf(m.status) < 0 && m.status ? [[m.status, m.status.replace(/_/g, " ")]] : []), m.status);
+    var billIn = sel([["monthly", "Monthly"], ["annual", "Annual"]], m.billing || "monthly");
+    var testIn = el("input", { type: "checkbox" }); testIn.checked = !!m.test;
+    var noteIn = el("textarea", { placeholder: "Private note (only shown here)" }); noteIn.value = m.note || "";
+    var save = el("button", { cls: "btn", text: isNew ? "Add member" : "Save changes" });
+    save.addEventListener("click", function () {
+      save.disabled = true;
+      var body = { id: idIn.value.trim(), name: nameIn.value.trim(), email: emailIn.value.trim(), plan: planIn.value, status: statusIn.value, billing: billIn.value, test: testIn.checked, note: noteIn.value };
+      api("/admin/member", body).then(function () {
+        return reopen(body.id, isNew ? "Member added." : "Saved. Access follows the status straight away.");
+      }).catch(function (e) { say(e.message); save.disabled = false; });
+    });
+
+    var kids = [el("h2", { text: isNew ? "Add a member" : (m.name || m.email || m.id) })];
+    if (isNew) kids.push(el("p", { cls: "muted", text: "Normally members are added by GHL after checkout. Add one by hand only for a comp or a fix. The id must be their GHL contact id, so sign-in emails reach them." }));
+    else kids.push(el("div", { cls: "kv" }, [
+      el("div", { text: "Member id" }), el("div", { text: m.id }),
+      el("div", { text: "Joined" }), el("div", { text: when(m.joined) }),
+      el("div", { text: "Last change" }), el("div", { text: when(m.updated) }),
+      el("div", { text: "Password" }), el("div", { text: m.passwordSet ? "Set " + day(m.passwordSet) : (m.setupSent ? "Not set yet (account email sent " + day(m.setupSent) + ")" : "Not set yet") }),
+      el("div", { text: "This month" }), el("div", { text: m.used.pd + " Instant Valuations, " + m.used.ai + " AI checks" }),
+      el("div", { text: "Allowance" }), el("div", { text: m.allowances ? m.allowances.pd + " valuations, " + m.allowances.ai + " AI checks, " + m.allowances.xray + " X-Rays a month" : "None (not active)" }),
+      el("div", { text: "Monthly value" }), el("div", { text: gbp(m.monthly, 2) }),
+    ]));
+    kids.push(el("div", { cls: "grid2" }, [
+      isNew ? field("GHL contact id", idIn) : null, field("Name", nameIn), field("Email", emailIn), field("Plan", planIn), field("Status", statusIn), field("Billing", billIn),
+      el("div", null, [el("label", { text: "Test account" }), el("label", { style: "color:inherit" }, [testIn, " Leave out of numbers and revenue"])]),
+    ]));
+    kids.push(el("div", { style: "margin-top:12px" }, [field("Note", noteIn)]));
+    kids.push(el("p", { cls: "muted", text: "Changing the plan or status here changes access on the site straight away. It does not change billing: cancel, refund or change a subscription in GHL Payments, which then updates this record." }));
+    var acts = [save];
+    if (!isNew) {
+      var linkBtn = el("button", { cls: "btn alt", text: m.passwordSet ? "Email a password reset link" : "Resend the Create your account email" });
+      linkBtn.addEventListener("click", function () {
+        linkBtn.disabled = true;
+        api("/admin/member/link", { id: m.id }).then(function (d) { say("Sent the \"" + d.sent + "\" email.", true); }).catch(function (e) { say(e.message); }).then(function () { linkBtn.disabled = false; });
+      });
+      acts.push(linkBtn);
+    }
+    acts.push(el("button", { cls: "btn alt", text: "Close", onclick: function () { box.textContent = ""; } }));
+    kids.push(el("div", { cls: "actions" }, acts));
+    if (!isNew) {
+      var b = m.bonus || { pd: 0, ai: 0, xray: 0 };
+      var pd = el("input", { type: "number", min: "0", max: "100", value: String(b.pd) });
+      var ai = el("input", { type: "number", min: "0", max: "100", value: String(b.ai) });
+      var xr = el("input", { type: "number", min: "0", max: "100", value: String(b.xray) });
+      var give = el("button", { cls: "btn alt", text: "Save extra allowance" });
+      give.addEventListener("click", function () {
+        give.disabled = true;
+        api("/admin/member/bonus", { id: m.id, pd: pd.value, ai: ai.value, xray: xr.value }).then(function () {
+          return reopen(m.id, "Extra allowance saved for this month.");
+        }).catch(function (e) { say(e.message); give.disabled = false; });
+      });
+      kids.push(el("h2", { text: "Extra allowance this month", style: "margin-top:20px" }));
+      kids.push(el("p", { cls: "muted", text: "On top of the plan, until the end of this month. Use it for goodwill or a top-up paid outside the site." }));
+      kids.push(el("div", { cls: "bar" }, [field("Instant Valuations", pd), field("AI checks", ai), field("Equity X-Rays", xr), el("div", { style: "align-self:flex-end" }, [give])]));
+    }
+    kids.push(msg);
+    box.appendChild(el("div", { cls: "card detail" }, kids));
+    box.scrollIntoView({ behavior: "smooth", block: "start" });
+  }
+
+  // ---------- Valuations ----------
+  function loadValuations(sec) {
+    return Promise.all([api("/admin/valuations"), api("/admin/history"), api("/admin/xray"), members.length ? Promise.resolve({ members: members }) : api("/admin/members")]).then(function (r) {
+      var vals = r[0].items, checks = r[1].items, xrays = r[2].items;
+      members = r[3].members;
+      var names = {};
+      members.forEach(function (m) { names[m.id] = m.name || m.email || m.id; });
+      var all = vals.map(function (v) {
+        return { t: v.t, kind: "Instant Valuation", member: v.member, place: [v.address, v.postcode].filter(Boolean).join(", "),
+          detail: [v.type ? v.type.replace(/_/g, " ") : "", v.beds != null ? v.beds + " bed" : "", v.sqft ? Number(v.sqft).toLocaleString("en-GB") + " sq ft" : ""].filter(Boolean).join(", "),
+          result: gbp(v.saleValue) + (v.low && v.high ? " (" + gbp(v.low) + " to " + gbp(v.high) + ")" : "") + (v.refinanceValue ? ", refinance " + gbp(v.refinanceValue) : "") + (v.resaleValue ? ", resale " + gbp(v.resaleValue) : ""),
+          test: false };
+      }).concat(checks.map(function (c) {
+        return { t: c.t, kind: TOOL_NAMES[c.tool] || c.tool, member: c.member || "", place: c.place, detail: c.detail, result: c.result, cost: c.cost && c.cost.gbp, test: !!c.test };
+      })).concat(xrays.map(function (x) {
+        return { t: x.t, kind: "Equity X-Ray request", member: x.member || "", place: [(x.property || {}).address, (x.property || {}).postcode].filter(Boolean).join(", ") || x.ref, detail: x.ref || "", result: "Request received", test: !!x.test };
+      })).sort(function (a, b) { return String(b.t).localeCompare(String(a.t)); });
+
+      sec.textContent = "";
+      var months = {};
+      all.forEach(function (x) { months[String(x.t).slice(0, 7)] = 1; });
+      var monthSel = el("select", null, [el("option", { value: "", text: "All months" })].concat(Object.keys(months).sort().reverse().map(function (k) {
+        return el("option", { value: k, text: new Date(k + "-01T00:00:00Z").toLocaleDateString("en-GB", { month: "long", year: "numeric", timeZone: "UTC" }) });
+      })));
+      var kindSel = el("select", null, [["", "Everything"], ["Instant Valuation", "Instant Valuations"], ["ai", "AI checks"], ["Equity X-Ray request", "Equity X-Ray requests"]].map(function (o) { return el("option", { value: o[0], text: o[1] }); }));
+      var memSel = el("select", null, [el("option", { value: "", text: "All members" })].concat(Object.keys(names).sort(function (a, b) { return names[a].localeCompare(names[b]); }).map(function (id) { return el("option", { value: id, text: names[id] }); })));
+      var testIn = el("input", { type: "checkbox" });
+      var count = el("span", { cls: "muted" });
+      var list = el("div");
+      function draw() {
+        var rows = all.filter(function (x) {
+          if (monthSel.value && String(x.t).slice(0, 7) !== monthSel.value) return false;
+          if (kindSel.value === "ai" ? x.kind === "Instant Valuation" || x.kind === "Equity X-Ray request" : kindSel.value && x.kind !== kindSel.value) return false;
+          if (memSel.value && x.member !== memSel.value) return false;
+          if (!testIn.checked && x.test) return false;
+          return true;
+        });
+        count.textContent = rows.length + " shown";
+        list.textContent = "";
+        list.appendChild(table(["When", "Type", "Member", "Property", "Details", "Result", "Cost"], rows.slice(0, 500).map(function (x) {
+          return el("tr", null, [td(when(x.t)), td(el("span", null, [x.kind, x.test ? " " : null, x.test ? el("span", { cls: "pill test", text: "test" }) : null])), td(names[x.member] || x.member || ""), td(x.place || ""), td(x.detail || ""), td(x.result || ""), td(x.cost != null ? gbp(x.cost, 2) : "", "num")]);
+        }), { empty: "Nothing matches." }));
+      }
+      [monthSel, kindSel, memSel, testIn].forEach(function (x) { x.addEventListener("input", draw); });
+      sec.appendChild(el("div", { cls: "card" }, [el("h2", { text: "Valuations and checks run" }),
+        el("div", { cls: "bar" }, [monthSel, kindSel, memSel, el("label", { style: "margin:0;color:inherit" }, [testIn, " Show tests"]), count]), list,
+        el("p", { cls: "muted", text: "Instant Valuations are listed in full from today. Earlier ones come from each member's last 50. Cost is the AI cost of each check. X-Ray files and the full request are on the X-Ray requests page." })]));
+      draw();
+    });
+  }
+
+  // ---------- Plans ----------
+  function loadPlans(sec) {
+    return Promise.all([api("/admin/plans"), members.length ? Promise.resolve({ members: members }) : api("/admin/members")]).then(function (r) {
+      members = r[1].members;
+      sec.textContent = "";
+      var rows = r[0].plans.map(function (p) {
+        var n = members.filter(function (m) { return m.plan === p.id && m.active && !m.test && !/^trial/.test(m.status); }).length;
+        return el("tr", null, [td(p.name), td(p.monthly ? gbp(p.monthly) : "Free", "num"), td(p.annual ? gbp(p.annual) : "", "num"), td(String(p.pd), "num"), td(String(p.ai), "num"), td(String(p.xray), "num"), td(p.id === "trial" ? "" : String(n), "num")]);
+      });
+      sec.appendChild(el("div", { cls: "card" }, [el("h2", { text: "Plans and allowances" }),
+        table(["Plan", "Monthly", "Annual", "Valuations a month", "AI checks a month", "X-Rays a month", "Count paying"], rows),
+        el("p", { cls: "muted", text: "Prices include VAT. The free trial is 7 days on Starter. Allowances reset on the 1st of each month. Prices are charged by Stripe through GHL, so a price change is made there (and here, so the revenue estimate matches). To give one member more this month, use Extra allowance on their page in Members." })]));
+    });
+  }
+
+  // ---------- Start ----------
+  function start() {
+    $("login").classList.add("hide"); $("tabs").classList.remove("hide"); $("who").classList.remove("hide");
+    var h = (location.hash || "").slice(1);
+    show(["overview", "members", "valuations", "plans"].indexOf(h) >= 0 ? h : "overview");
+  }
+  $("loginForm").addEventListener("submit", function (e) {
+    e.preventDefault();
+    key = $("pass").value.trim();
+    $("loginMsg").textContent = "";
+    api("/admin/plans").then(function () {
+      try { sessionStorage.setItem(KEY, key); } catch (e2) {}
+      $("pass").value = "";
+      start();
+    }).catch(function (err) { if (key) $("loginMsg").textContent = err.message; });
+  });
+  Array.prototype.forEach.call(document.querySelectorAll("#tabs button"), function (b) { b.addEventListener("click", function () { show(b.getAttribute("data-tab")); }); });
+  $("refresh").addEventListener("click", function () { cache = {}; load(current, true); });
+  $("logout").addEventListener("click", function () { signOut(""); });
+  if (key) start();
+})();
+</script>
+</body>
+</html>

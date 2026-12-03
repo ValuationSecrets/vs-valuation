@@ -36,6 +36,10 @@ test("/pd/value adds the three AVM values when switched on", async () => {
   assert.ok(d.refinanceValue < d.resaleValue);
   const pdCalls = calls.filter((c) => c.includes("propertydata")).map((c) => new URL(c).pathname);
   assert.deepEqual([...new Set(pdCalls)].sort(), ["/growth", "/prices-per-sqf", "/sold-prices-per-sqf", "/valuation-sale"]);
+  const logged = [...env.USAGE._m.keys()].filter((k) => k.startsWith("vlog:"));
+  assert.equal(logged.length, 1, "each new valuation is logged for the Admin Dashboard");
+  const v = JSON.parse(env.USAGE._m.get(logged[0]));
+  assert.equal(v.member, "member1"); assert.equal(v.postcode, "LS6 3HN"); assert.equal(v.saleValue, 240000); assert.equal(v.resaleValue, d.resaleValue);
 });
 
 test("/avm-test is off unless AVM_TEST_OPEN=1, and returns no addresses", async () => {

@@ -17,3 +17,10 @@ GHL takes payments and sends emails; the Worker keeps the member list and signs 
 - New secrets: `GHL_WEBHOOK_SECRET` (also typed into the GHL webhook header `X-VS-Secret`), `GHL_API_TOKEN` (GHL private integration, contacts read/write).
 - New vars: `GHL_LOGIN_FIELD_ID` (contact custom field "VS login link"), optional `GHL_LOGIN_TAG` (reset email workflow, default `vs-login-link`), optional `GHL_SETUP_TAG` (create-account email workflow, default `vs-account-setup`), `SITE_URL`.
 - Per-plan monthly allowances (`PLAN_LIMITS`) replace `PD_MONTHLY_LIMIT` and `MONTHLY_LIMIT` for members with a record; tokens made by `/admin/sign` for ids without one keep the old limits.
+
+## Admin Dashboard
+Private page at `https://<worker>/admin`, behind `ADMIN_KEY` (kept in the browser tab only). Tabs: Overview, Members, Valuations, Plans. Routes are listed at the top of the "Admin Dashboard" section near the end of `worker.js`.
+- The page source is `admin/admin.html`. After editing it, run `node scripts/embed-admin.mjs` to copy it into `worker.js` (a test fails if they differ).
+- Each new Instant Valuation is logged as `vlog:` (kept 400 days). Older ones come from each member's last 50.
+- Extra allowance for one member this month: `bonus:<YYYY-MM>:<id>`, added to the plan allowance.
+- Billing stays in Stripe through GHL; the dashboard changes access, not billing.

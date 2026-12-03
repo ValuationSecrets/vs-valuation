@@ -1,0 +1,114 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import worker, { monthlyValue, PLAN_PRICES } from "../worker.js";
+
+function kv() { const m = new Map(); return { get: async (k) => (m.has(k) ? m.get(k) : null), put: async (k, v) => { m.set(k, v); }, delete: async (k) => m.delete(k), list: async ({ prefix }) => ({ keys: [...m.keys()].filter((k) => k.startsWith(prefix)).sort().map((name) => ({ name })), list_complete: true }), _m: m }; }
+const SITE = "https://valuationsecrets.co.uk";
+const SELF = "https://w";
+const ADMIN = "a".repeat(40);
+const HOOK = "h".repeat(40);
+const envNew = () => ({ USAGE: kv(), MEMBER_SECRET: "s".repeat(40), ALLOWED_ORIGINS: SITE, GHL_WEBHOOK_SECRET: HOOK, GHL_API_TOKEN: "pit-test", GHL_LOGIN_FIELD_ID: "fld", ADMIN_KEY: ADMIN });
+const ghlCalls = [];
+globalThis.fetch = async (u, init = {}) => { ghlCalls.push({ url: String(u), method: init.method, body: init.body ? JSON.parse(init.body) : null }); return new Response("{}", { status: 200 }); };
+const call = (env, path, { method = "GET", body, headers = {}, origin = SELF, key = ADMIN } = {}) => {
+  const h = { "content-type": "application/json", ...headers };
+  if (origin) h.Origin = origin;
+  if (key) h.Authorization = "Bearer " + key;
+  return worker.fetch(new Request("https://w" + path, { method, headers: h, body: body ? JSON.stringify(body) : undefined }), env, {});
+};
+const hook = (env, body) => call(env, "/hooks/ghl", { method: "POST", body, headers: { "X-VS-Secret": HOOK }, origin: "", key: "" });
+
+test("the admin page is served without data and with a strict policy", async () => {
+  const res = await call(envNew(), "/admin", { key: "" });
+  assert.equal(res.status, 200);
+  assert.match(res.headers.get("Content-Type"), /text\/html/);
+  assert.match(res.headers.get("Content-Security-Policy"), /frame-ancestors 'none'/);
+  const html = await res.text();
+  assert.match(html, /Valuation <span>Secrets<\/span> Admin/);
+  assert.doesNotMatch(html, /claude|anthropic|hometrack|auction|\bEIG\b|fonts\.googleapis/i, "no banned words or Google Fonts on the page");
+});
+
+test("the embedded page matches admin/admin.html", async () => {
+  const { readFileSync } = await import("node:fs");
+  const src = readFileSync(new URL("../admin/admin.html", import.meta.url), "utf8");
+  assert.equal(await (await call(envNew(), "/admin", { key: "" })).text(), src, "run node scripts/embed-admin.mjs");
+});
+
+test("admin data needs the passcode, and only the site or the page itself may ask", async () => {
+  const env = envNew();
+  assert.equal((await call(env, "/admin/members", { key: "wrong" })).status, 401);
+  assert.equal((await call(env, "/admin/members", { origin: "https://evil.example" })).status, 403);
+  assert.equal((await call(env, "/admin/members")).status, 200, "same origin as the Worker");
+  assert.equal((await call(env, "/admin/members", { origin: "", headers: { "Sec-Fetch-Site": "same-origin" } })).status, 200, "same-origin GET without Origin");
+  assert.equal((await call(env, "/admin/members", { origin: SITE })).status, 200);
+});
+
+test("members, revenue, extra allowance, test flag and resend email", async () => {
+  const env = envNew();
+  await hook(env, { contact_id: "pro111aaa", email: "p@x.co", first_name: "Pat", plan: "Valuation Secrets Pro (Monthly)", status: "active" });
+  await hook(env, { contact_id: "inv222bbb", email: "i@x.co", first_name: "Ivy", plan: "Investor Annual", status: "active" });
+  await hook(env, { contact_id: "str333ccc", email: "s@x.co", first_name: "Sam", plan: "Starter", status: "trialing" });
+  await hook(env, { contact_id: "old444ddd", email: "o@x.co", first_name: "Olu", plan: "Partner", status: "cancelled" });
+
+  let d = await (await call(env, "/admin/members")).json();
+  assert.equal(d.members.length, 4);
+  const inv = d.members.find((m) => m.id === "inv222bbb");
+  assert.equal(inv.billing, "annual");
+  assert.equal(inv.monthly, Math.round((97 * 10 / 12) * 100) / 100);
+  assert.equal(d.members.find((m) => m.id === "str333ccc").monthly, 0, "trials bring no revenue");
+
+  let o = await (await call(env, "/admin/overview")).json();
+  assert.equal(o.members.paying, 2); assert.equal(o.members.trialing, 1); assert.equal(o.members.off, 1);
+  assert.equal(o.revenue.monthly, Math.round((47 + 970 / 12) * 100) / 100);
+  assert.deepEqual(o.members.byPlan.partner, { active: 0, trialing: 0, off: 1 });
+
+  // Mark Pat as a test account: left out of the numbers.
+  let r = await call(env, "/admin/member", { method: "POST", body: { id: "pro111aaa", test: true, note: "Vincent's test" } });
+  assert.equal(r.status, 200);
+  o = await (await call(env, "/admin/overview")).json();
+  assert.equal(o.members.paying, 1); assert.equal(o.members.test, 1);
+  assert.equal(o.revenue.monthly, Math.round((970 / 12) * 100) / 100);
+
+  // Switch Ivy off from the dashboard: access stops straight away.
+  await call(env, "/admin/member", { method: "POST", body: { id: "inv222bbb", status: "cancelled" } });
+  assert.equal(env.USAGE._m.get("blocked:inv222bbb"), "1");
+  await call(env, "/admin/member", { method: "POST", body: { id: "inv222bbb", status: "active" } });
+  assert.equal(env.USAGE._m.has("blocked:inv222bbb"), false);
+
+  // Extra allowance shows in the member's own allowance this month.
+  r = await call(env, "/admin/member/bonus", { method: "POST", body: { id: "pro111aaa", pd: 3, ai: "2", xray: -5 } });
+  assert.deepEqual((await r.json()).bonus, { pd: 3, ai: 2, xray: 0 });
+  const tok = (await (await call(env, "/admin/sign", { method: "POST", body: { id: "pro111aaa" } })).json()).token;
+  const me = await (await call(env, "/auth/me", { origin: SITE, key: "", headers: { "X-Member-Token": tok } })).json();
+  assert.deepEqual(me.allowances, { pd: 5 + 3, ai: 3 + 2, xray: 0 });
+  r = await call(env, "/admin/member/bonus", { method: "POST", body: { id: "pro111aaa", pd: 0, ai: 0, xray: 0 } });
+  assert.equal([...env.USAGE._m.keys()].some((k) => k.startsWith("bonus:")), false, "clearing removes it");
+
+  // Resend the account email.
+  ghlCalls.length = 0;
+  r = await call(env, "/admin/member/link", { method: "POST", body: { id: "str333ccc" } });
+  assert.equal(r.status, 200);
+  assert.equal((await r.json()).sent, "Create your account");
+  assert.ok(ghlCalls.some((c) => c.url.endsWith("/contacts/str333ccc/tags") && c.method === "POST" && c.body.tags[0] === "vs-account-setup"));
+  assert.equal((await call(env, "/admin/member/link", { method: "POST", body: { id: "old444ddd" } })).status, 400, "not for cancelled members");
+  assert.equal((await call(env, "/admin/member/link", { method: "POST", body: { id: "nobody99" } })).status, 404);
+});
+
+test("valuations list: the new log plus older ones from members' recent lists", async () => {
+  const env = envNew();
+  const now = new Date().toISOString();
+  env.USAGE._m.set("vlog:8000000000000:abc123", JSON.stringify({ t: now, member: "m1aaaaaa", key: "k1", postcode: "LS6 3HN", address: "1 Road", saleValue: 300000 }));
+  env.USAGE._m.set("pdrecent:m1aaaaaa", JSON.stringify([{ key: "k1", at: now, postcode: "LS6 3HN", saleValue: 300000 }, { key: "k0", at: "2026-11-30T10:00:00Z", postcode: "LS1 1AA", saleValue: 200000 }]));
+  const d = await (await call(env, "/admin/valuations")).json();
+  assert.equal(d.items.length, 2, "the logged one is not listed twice");
+  assert.equal(d.items[0].postcode, "LS6 3HN");
+  assert.equal(d.items[1].older, true);
+  assert.equal((await (await call(env, "/admin/valuations?month=2026-11")).json()).items.length, 1);
+});
+
+test("plans and prices", async () => {
+  const d = await (await call(envNew(), "/admin/plans")).json();
+  assert.deepEqual(d.plans.map((p) => [p.id, p.monthly, p.annual]), [["trial", 0, 0], ["starter", 27, 270], ["pro", 47, 470], ["investor", 97, 970], ["partner", 197, 1970]]);
+  assert.equal(monthlyValue({ active: true, plan: "pro", status: "active" }), PLAN_PRICES.pro);
+  assert.equal(monthlyValue({ active: true, plan: "pro", status: "active", test: true }), 0);
+});
