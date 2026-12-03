@@ -9,7 +9,7 @@
 //   GET  /admin/history  Private list of every check (needs ADMIN_KEY)
 //   POST /admin/mark     Mark a saved check as a test or real (needs ADMIN_KEY)
 //   POST /xray/upload, DELETE /xray/upload, POST /xray/submit  Equity X-Ray requests (see the X-Ray section below)
-//   POST /hooks/ghl, POST /auth/start, POST /auth/redeem, GET /auth/me, POST/GET /admin/member
+//   POST /hooks/ghl, POST /auth/start|redeem|password|login, GET /auth/me, POST/GET /admin/member
 //        Member sign-up (from GHL) and sign-in by emailed link (see "Members" at the end)
 //   GET  /admin/xray, GET /admin/xray-file  Private list of X-Ray requests and their files (needs ADMIN_KEY)
 // Runs on Cloudflare Workers. Keeps the Claude API key secret and only
@@ -2052,10 +2052,14 @@ async function handleAvmTest(env, url, cors) {
 //                       { contact_id, email, first_name, plan, status }
 //                       plan: starter | pro | investor | partner, or a product name containing one.
 //                       status: active, trialing, paid... = on; cancelled, past_due, unpaid, refunded... = off.
-//   POST /auth/start    { email } from the site. If that email is an active member, makes a one-time
-//                       code (15 minutes) and asks GHL to email the sign-in link. The answer is the same
-//                       either way, so nobody can test which emails are members.
-//   POST /auth/redeem   { code } from the sign-in link. Answers { token, member }.
+//                       A new active member with no password gets a "Create your account" email
+//                       (tag vs-account-setup, link valid 7 days), once.
+//   POST /auth/start    { email } "Forgot password?". If that email is an active member, makes a one-time
+//                       link (1 hour; 7 days if they never set a password) and asks GHL to email it.
+//                       Same answer either way, so nobody can test which emails are members.
+//   POST /auth/redeem   { code } Checks a link without using it: { setup, member: { name, email } }.
+//   POST /auth/password { code, password } Sets the password (PBKDF2), uses the link up: { token, member }.
+//   POST /auth/login    { email, password } Answers { token, member }. 10 wrong tries per email per hour.
 //   GET  /auth/me       With X-Member-Token. Answers the member's name, plan, allowances and use this
 //                       month, plus a fresh token when the current one has under 10 days left.
 //   POST /admin/member  (ADMIN_KEY) Add or change a member by hand: { id, email, name, plan, status }.
@@ -2065,14 +2069,19 @@ async function handleAvmTest(env, url, cors) {
 //   GHL_WEBHOOK_SECRET  secret, 32+ random characters, also typed into the GHL webhook header.
 //   GHL_API_TOKEN       secret, GHL private integration token (scopes: contacts read/write).
 //   GHL_LOGIN_FIELD_ID  var, id of the contact custom field "VS login link" (or GHL_LOGIN_FIELD_KEY).
-//   GHL_LOGIN_TAG       var, tag that starts the "Send sign-in link" workflow (default vs-login-link).
+//   GHL_LOGIN_TAG       var, tag that starts the "Set a new password" email workflow (default vs-login-link).
+//   GHL_SETUP_TAG       var, tag that starts the "Create your account" email workflow (default vs-account-setup).
 //   SITE_URL            var, default https://valuationsecrets.co.uk
 //
-// KV: member:<id> = record, memberemail:<email> = id, login:<hash of code> = id (15 min).
+// KV: member:<id> = record (pw = { salt, iter, hash }), memberemail:<email> = id,
+//     login:<hash of code> = { id, kind }.
 
 const GHL_API = "https://services.leadconnectorhq.com";
 const GHL_API_VERSION = "2021-07-28";
-const LOGIN_CODE_TTL = 15 * 60;
+const LOGIN_CODE_TTL = 60 * 60; // "Forgot password?" links: 1 hour
+const SETUP_CODE_TTL = 7 * 86400; // "Create your account" links sent after checkout: 7 days
+const PW_ITERATIONS = 100000; // PBKDF2-SHA256 (the most Workers allow)
+const PW_MIN = 8;
 const MEMBER_TOKEN_DAYS = 30;
 const MEMBER_REFRESH_DAYS = 10;
 
@@ -2135,7 +2144,7 @@ async function saveMember(env, rec) {
 
 function memberView(m) {
   const p = effectivePlan(m);
-  return { id: m.id, name: m.name || "", email: m.email || "", plan: m.plan || "", planName: p ? PLAN_LIMITS[p].name : "", status: m.status || "", active: !!m.active };
+  return { id: m.id, name: m.name || "", email: m.email || "", plan: m.plan || "", planName: p ? PLAN_LIMITS[p].name : "", status: m.status || "", active: !!m.active, hasPassword: !!m.pw };
 }
 
 async function underLimit(env, key, max, ttl) {
@@ -2143,6 +2152,35 @@ async function underLimit(env, key, max, ttl) {
   if (n >= max) return false;
   await env.USAGE.put(key, String(n + 1), { expirationTtl: ttl });
   return true;
+}
+
+function hex(buf) { return [...new Uint8Array(buf)].map((x) => x.toString(16).padStart(2, "0")).join(""); }
+function newCode() { return hex(crypto.getRandomValues(new Uint8Array(24))); }
+async function pwHash(password, saltHex, iterations) {
+  const salt = new Uint8Array(saltHex.match(/../g).map((h) => parseInt(h, 16)));
+  const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(password), "PBKDF2", false, ["deriveBits"]);
+  return hex(await crypto.subtle.deriveBits({ name: "PBKDF2", hash: "SHA-256", salt, iterations }, key, 256));
+}
+export function passwordProblem(pw, email) {
+  if (typeof pw !== "string" || pw.length < PW_MIN) return `Please use at least ${PW_MIN} characters.`;
+  if (pw.length > 200) return "That password is too long.";
+  if (email && pw.trim().toLowerCase() === String(email).toLowerCase()) return "Please don't use your email address as your password.";
+  return "";
+}
+// Makes a one-time link code. kind "setup" = new member (7 days), "reset" = forgot password (1 hour).
+async function makeLink(env, m, kind) {
+  const code = newCode();
+  await env.USAGE.put("login:" + (await sha(code)), JSON.stringify({ id: m.id, kind }), { expirationTtl: kind === "setup" ? SETUP_CODE_TTL : LOGIN_CODE_TTL });
+  return `${(env.SITE_URL || "https://valuationsecrets.co.uk").replace(/\/$/, "")}/#login=${code}`;
+}
+async function readLink(env, code) {
+  if (!/^[a-f0-9]{48}$/.test(String(code || ""))) return null;
+  const key = "login:" + (await sha(code));
+  const raw = await env.USAGE.get(key);
+  if (!raw) return null;
+  let v; try { v = JSON.parse(raw); } catch (e) { v = null; }
+  if (!v || typeof v !== "object") v = { id: raw, kind: "reset" }; // links made before passwords existed
+  return { key, id: v.id, kind: v.kind === "setup" ? "setup" : "reset" };
 }
 
 async function ghl(env, method, path, body) {
@@ -2156,9 +2194,10 @@ async function ghl(env, method, path, body) {
 }
 
 // Puts the link on the contact, then re-adds the tag that starts the GHL email workflow.
-async function sendLoginLink(env, m, link) {
+// kind "setup" uses the "Create your account" workflow tag, "reset" the "Set a new password" one.
+async function sendLoginLink(env, m, link, kind) {
   const field = env.GHL_LOGIN_FIELD_ID ? { id: env.GHL_LOGIN_FIELD_ID } : { key: env.GHL_LOGIN_FIELD_KEY || "vs_login_link" };
-  const tag = env.GHL_LOGIN_TAG || "vs-login-link";
+  const tag = kind === "setup" ? (env.GHL_SETUP_TAG || "vs-account-setup") : (env.GHL_LOGIN_TAG || "vs-login-link");
   const cid = encodeURIComponent(m.id);
   await ghl(env, "PUT", `/contacts/${cid}`, { customFields: [{ ...field, field_value: link }] });
   await ghl(env, "DELETE", `/contacts/${cid}/tags`, { tags: [tag] }).catch(() => {});
@@ -2182,7 +2221,16 @@ async function handleGhlHook(request, env, cors) {
     email: cleanEmail(b.email) || undefined,
     name: String(b.first_name || b.name || "").slice(0, 60) || undefined,
   });
-  return json({ ok: true, member: memberView(m) }, 200, cors);
+  // First time we see an active member with no password: email the "Create your account" link (once).
+  let setupSent = false;
+  if (m.active && !m.pw && !m.setupSent && m.email && env.GHL_API_TOKEN) {
+    try {
+      await sendLoginLink(env, m, await makeLink(env, m, "setup"), "setup");
+      await env.USAGE.put("member:" + m.id, JSON.stringify({ ...m, setupSent: new Date().toISOString() }));
+      setupSent = true;
+    } catch (e) { console.error("account email failed", e && e.message); }
+  }
+  return json({ ok: true, member: memberView(m), setupSent }, 200, cors);
 }
 
 async function handleAuth(request, env, url, cors, ctx) {
@@ -2190,39 +2238,80 @@ async function handleAuth(request, env, url, cors, ctx) {
   if (!env.MEMBER_SECRET || env.MEMBER_SECRET.length < 32) return json({ error: "Sign-in is not set up yet." }, 503, cors);
   const ip = request.headers.get("CF-Connecting-IP") || "unknown";
 
+  const body = async () => { try { return (await request.json()) || {}; } catch (e) { return null; } };
+
+  // "Forgot password?" (or "Create your account" again): emails a one-time link. Same answer for
+  // every email, so nobody can test which emails are members.
   if (request.method === "POST" && url.pathname === "/auth/start") {
-    let b;
-    try { b = await request.json(); } catch (e) { return json({ error: "Invalid request." }, 400, cors); }
-    const email = cleanEmail(b && b.email);
+    const b = await body();
+    if (!b) return json({ error: "Invalid request." }, 400, cors);
+    const email = cleanEmail(b.email);
     if (!email) return json({ error: "Please enter a valid email address." }, 400, cors);
-    if (!(await underLimit(env, "authip:" + ip, 10, 3600))) return json({ error: "Too many sign-in requests. Please try again in an hour." }, 429, cors);
-    const done = json({ ok: true, message: "If that email has a membership, a sign-in link is on its way. It works for 15 minutes." }, 200, cors);
+    if (!(await underLimit(env, "authip:" + ip, 10, 3600))) return json({ error: "Too many requests. Please try again in an hour." }, 429, cors);
+    const done = json({ ok: true, message: "If that email has a membership, we've sent you a link to set your password. It works once, for 1 hour." }, 200, cors);
     if (!(await underLimit(env, "authmail:" + email, 3, 3600))) return done;
     const m = await memberByEmail(env, email);
     if (!m || !m.active) return done;
-    if (!env.GHL_API_TOKEN) return json({ error: "Sign-in emails are not set up yet." }, 503, cors);
-    const code = [...crypto.getRandomValues(new Uint8Array(24))].map((x) => x.toString(16).padStart(2, "0")).join("");
-    await env.USAGE.put("login:" + (await sha(code)), m.id, { expirationTtl: LOGIN_CODE_TTL });
-    const link = `${(env.SITE_URL || "https://valuationsecrets.co.uk").replace(/\/$/, "")}/#login=${code}`;
-    const send = sendLoginLink(env, m, link).catch((e) => console.error("sign-in email failed", e && e.message));
+    if (!env.GHL_API_TOKEN) return json({ error: "Emails are not set up yet." }, 503, cors);
+    const kind = m.pw ? "reset" : "setup";
+    const send = makeLink(env, m, kind).then((link) => sendLoginLink(env, m, link, kind)).catch((e) => console.error("account email failed", e && e.message));
     if (ctx && ctx.waitUntil) ctx.waitUntil(send); else await send;
     return done;
   }
 
+  // Checks a link from an email without using it up. Answers who it is for, so the site can show
+  // "Create your account" (no password yet) or "Choose a new password".
   if (request.method === "POST" && url.pathname === "/auth/redeem") {
-    let b;
-    try { b = await request.json(); } catch (e) { return json({ error: "Invalid request." }, 400, cors); }
-    const code = String((b && b.code) || "");
-    if (!(await underLimit(env, "authredeem:" + ip, 20, 3600))) return json({ error: "Too many tries. Please try again in an hour." }, 429, cors);
-    const bad = json({ error: "This sign-in link has expired or was already used. Please ask for a new one." }, 401, cors);
-    if (!/^[a-f0-9]{48}$/.test(code)) return bad;
-    const key = "login:" + (await sha(code));
-    const id = await env.USAGE.get(key);
-    if (!id) return bad;
-    await env.USAGE.delete(key);
-    const m = await getMember(env, id);
+    const b = await body();
+    if (!b) return json({ error: "Invalid request." }, 400, cors);
+    if (!(await underLimit(env, "authredeem:" + ip, 30, 3600))) return json({ error: "Too many tries. Please try again in an hour." }, 429, cors);
+    const link = await readLink(env, b.code);
+    if (!link) return json({ error: "This link has expired or was already used.", expired: true }, 401, cors);
+    const m = await getMember(env, link.id);
     if (!m || !m.active) return json({ error: "This membership is not active." }, 403, cors);
-    return json({ ok: true, token: await makeMemberToken(env, id, MEMBER_TOKEN_DAYS), member: memberView(m) }, 200, cors);
+    return json({ ok: true, setup: !m.pw, member: { name: m.name || "", email: m.email || "" } }, 200, cors);
+  }
+
+  // Sets the password from a link (uses the link up) and signs the member in.
+  if (request.method === "POST" && url.pathname === "/auth/password") {
+    const b = await body();
+    if (!b) return json({ error: "Invalid request." }, 400, cors);
+    if (!(await underLimit(env, "authredeem:" + ip, 30, 3600))) return json({ error: "Too many tries. Please try again in an hour." }, 429, cors);
+    const link = await readLink(env, b.code);
+    if (!link) return json({ error: "This link has expired or was already used.", expired: true }, 401, cors);
+    const m = await getMember(env, link.id);
+    if (!m || !m.active) return json({ error: "This membership is not active." }, 403, cors);
+    const problem = passwordProblem(b.password, m.email);
+    if (problem) return json({ error: problem }, 400, cors);
+    await env.USAGE.delete(link.key);
+    const salt = hex(crypto.getRandomValues(new Uint8Array(16)));
+    const pw = { salt, iter: PW_ITERATIONS, hash: await pwHash(b.password, salt, PW_ITERATIONS), set: new Date().toISOString() };
+    const saved = { ...m, pw };
+    await env.USAGE.put("member:" + m.id, JSON.stringify(saved));
+    await env.USAGE.delete("authfail:" + (m.email || ""));
+    return json({ ok: true, token: await makeMemberToken(env, m.id, MEMBER_TOKEN_DAYS), member: memberView(saved) }, 200, cors);
+  }
+
+  // Email and password sign-in.
+  if (request.method === "POST" && url.pathname === "/auth/login") {
+    const b = await body();
+    if (!b) return json({ error: "Invalid request." }, 400, cors);
+    const email = cleanEmail(b.email);
+    const wrong = json({ error: "That email and password don't match. Try again, or use \"Forgot password?\"." }, 401, cors);
+    if (!email || typeof b.password !== "string" || !b.password) return wrong;
+    if (!(await underLimit(env, "authlogin:" + ip, 30, 3600))) return json({ error: "Too many sign-in attempts. Please try again in an hour." }, 429, cors);
+    const failKey = "authfail:" + email;
+    if (parseInt((await env.USAGE.get(failKey)) || "0", 10) >= 10) return json({ error: "Too many wrong passwords for this email. Please wait an hour or use \"Forgot password?\"." }, 429, cors);
+    const m = await memberByEmail(env, email);
+    const ok = !!(m && m.pw && sameKey(await pwHash(b.password.slice(0, 200), m.pw.salt, m.pw.iter || PW_ITERATIONS), m.pw.hash));
+    if (!ok) {
+      await underLimit(env, failKey, 1000, 3600);
+      if (m && !m.pw) return json({ error: "You haven't created your password yet. Use \"Forgot password?\" and we'll email you a link to set one.", noPassword: true }, 401, cors);
+      return wrong;
+    }
+    if (!m.active) return json({ error: "This membership is not active." }, 403, cors);
+    await env.USAGE.delete(failKey);
+    return json({ ok: true, token: await makeMemberToken(env, m.id, MEMBER_TOKEN_DAYS), member: memberView(m) }, 200, cors);
   }
 
   if (request.method === "GET" && url.pathname === "/auth/me") {
@@ -2253,7 +2342,7 @@ async function handleAuth(request, env, url, cors, ctx) {
 async function handleAdminMember(request, env, url, cors) {
   if (request.method === "GET") {
     const m = url.searchParams.get("id") ? await getMember(env, url.searchParams.get("id")) : await memberByEmail(env, cleanEmail(url.searchParams.get("email")));
-    return m ? json({ ok: true, member: m }, 200, cors) : json({ error: "No such member." }, 404, cors);
+    return m ? json({ ok: true, member: { ...m, pw: m.pw ? { set: m.pw.set } : undefined } }, 200, cors) : json({ error: "No such member." }, 404, cors);
   }
   let b;
   try { b = await request.json(); } catch (e) { return json({ error: "Invalid request." }, 400, cors); }
@@ -2263,5 +2352,5 @@ async function handleAdminMember(request, env, url, cors) {
   const plan = planFrom(b.plan) || (old && old.plan);
   if (!plan) return json({ error: "Plan must be starter, pro, investor or partner." }, 400, cors);
   const m = await saveMember(env, { id, plan, status: String(b.status || (old && old.status) || "active").toLowerCase(), email: cleanEmail(b.email) || undefined, name: b.name ? String(b.name).slice(0, 60) : undefined });
-  return json({ ok: true, member: m }, 200, cors);
+  return json({ ok: true, member: { ...m, pw: m.pw ? { set: m.pw.set } : undefined } }, 200, cors);
 }

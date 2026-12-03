@@ -13,7 +13,7 @@ Cloudflare Worker behind valuationsecrets.co.uk: live checks, Equity X-Ray reque
 - `GET /avm-test/repeat` (same switch) checks GDV and resale against homes that sold twice with a big jump (likely refurbished), from cached data only. `?min=0.15` sets the jump; `?wide=1&pc=POSTCODE` adds three floor-area bands of sold prices for that area (3 credits, cached).
 
 ## Members and sign-in (GHL)
-GHL takes payments and sends emails; the Worker keeps the member list and signs members in with an emailed one-time link. Routes and settings are listed at the top of the "Members" section at the end of `worker.js`.
+GHL takes payments and sends emails; the Worker keeps the member list and signs members in with email and password (PBKDF2 hash in KV). New members get a "Create your account" email after checkout; "Forgot password?" emails a one-hour link. Routes and settings are listed at the top of the "Members" section at the end of `worker.js`.
 - New secrets: `GHL_WEBHOOK_SECRET` (also typed into the GHL webhook header `X-VS-Secret`), `GHL_API_TOKEN` (GHL private integration, contacts read/write).
-- New vars: `GHL_LOGIN_FIELD_ID` (contact custom field "VS login link"), optional `GHL_LOGIN_TAG` (default `vs-login-link`), `SITE_URL`.
+- New vars: `GHL_LOGIN_FIELD_ID` (contact custom field "VS login link"), optional `GHL_LOGIN_TAG` (reset email workflow, default `vs-login-link`), optional `GHL_SETUP_TAG` (create-account email workflow, default `vs-account-setup`), `SITE_URL`.
 - Per-plan monthly allowances (`PLAN_LIMITS`) replace `PD_MONTHLY_LIMIT` and `MONTHLY_LIMIT` for members with a record; tokens made by `/admin/sign` for ids without one keep the old limits.

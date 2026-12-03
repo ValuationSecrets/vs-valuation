@@ -32,30 +32,55 @@ test("GHL hook needs the shared secret", async () => {
   assert.equal(env.USAGE._m.size, 0);
 });
 
-test("sign up, sign in by link, use plan allowances, then cancel", async () => {
+const linkFrom = (calls) => { const put = calls.find((c) => c.method === "PUT"); return put && put.body.customFields[0].field_value; };
+const tagOf = (calls) => { const t = calls.find((c) => c.method === "POST" && c.url.endsWith("/tags")); return t && t.body.tags[0]; };
+
+test("sign up, create account with a password, sign in, use plan allowances, then cancel", async () => {
   const env = envNew();
+  ghlCalls.length = 0;
   let res = await hook(env, { contact_id: "abc123xyz", email: " Jo@Example.com ", first_name: "Jo", plan: "Valuation Secrets Pro", status: "trialing" });
   assert.equal(res.status, 200);
+  assert.equal((await res.json()).setupSent, true);
   const m = JSON.parse(env.USAGE._m.get("member:abc123xyz"));
   assert.equal(m.plan, "pro"); assert.equal(m.email, "jo@example.com"); assert.ok(m.active);
-
-  ghlCalls.length = 0;
-  res = await call(env, "/auth/start", { body: { email: "jo@example.com" } });
-  assert.equal(res.status, 200);
   const put = ghlCalls.find((c) => c.method === "PUT");
   assert.ok(put && put.url.endsWith("/contacts/abc123xyz"));
-  const link = put.body.customFields[0].field_value;
   assert.equal(put.body.customFields[0].id, "fld123");
+  assert.equal(tagOf(ghlCalls), "vs-account-setup", "new members get the Create your account email");
+  const link = linkFrom(ghlCalls);
   assert.match(link, /^https:\/\/valuationsecrets\.co\.uk\/#login=[a-f0-9]{48}$/);
-  assert.ok(ghlCalls.some((c) => c.method === "POST" && c.url.endsWith("/tags")));
   const code = link.split("=")[1];
 
+  ghlCalls.length = 0;
+  await hook(env, { contact_id: "abc123xyz", plan: "pro", status: "trialing" });
+  assert.equal(ghlCalls.length, 0, "the account email is sent only once");
+
   res = await call(env, "/auth/redeem", { body: { code } });
-  const d = await res.json();
+  let d = await res.json();
   assert.equal(res.status, 200, JSON.stringify(d));
-  assert.ok(d.token.startsWith("abc123xyz."));
-  assert.equal(d.member.planName, "Free trial");
-  assert.equal((await call(env, "/auth/redeem", { body: { code } })).status, 401, "a link works once");
+  assert.equal(d.setup, true); assert.equal(d.member.name, "Jo"); assert.equal(d.token, undefined, "checking a link does not sign in");
+  assert.equal((await call(env, "/auth/redeem", { body: { code } })).status, 200, "checking does not use the link up");
+
+  res = await call(env, "/auth/login", { body: { email: "jo@example.com", password: "whatever123" } });
+  assert.equal(res.status, 401); assert.equal((await res.json()).noPassword, true);
+
+  res = await call(env, "/auth/password", { body: { code, password: "short" } });
+  assert.equal(res.status, 400, "too short");
+  res = await call(env, "/auth/password", { body: { code, password: "jo@example.com" } });
+  assert.equal(res.status, 400, "not the email");
+  res = await call(env, "/auth/password", { body: { code, password: "correct horse 1" } });
+  d = await res.json();
+  assert.equal(res.status, 200, JSON.stringify(d));
+  assert.ok(d.token.startsWith("abc123xyz.")); assert.equal(d.member.planName, "Free trial"); assert.equal(d.member.hasPassword, true);
+  const saved = JSON.parse(env.USAGE._m.get("member:abc123xyz"));
+  assert.ok(saved.pw.hash.length === 64 && !JSON.stringify(saved).includes("correct horse"), "only a hash is stored");
+  assert.equal((await call(env, "/auth/password", { body: { code, password: "another pass 2" } })).status, 401, "a link works once");
+
+  res = await call(env, "/auth/login", { body: { email: "JO@example.com", password: "wrong password" } });
+  assert.equal(res.status, 401);
+  res = await call(env, "/auth/login", { body: { email: "jo@example.com", password: "correct horse 1" } });
+  d = await res.json();
+  assert.equal(res.status, 200, JSON.stringify(d));
 
   res = await call(env, "/auth/me", { method: "GET", headers: { "X-Member-Token": d.token } });
   const me = await res.json();
@@ -70,10 +95,44 @@ test("sign up, sign in by link, use plan allowances, then cancel", async () => {
   await hook(env, { contact_id: "abc123xyz", status: "canceled" });
   res = await call(env, "/auth/me", { method: "GET", headers: { "X-Member-Token": d.token } });
   assert.equal(res.status, 403, "cancelled members are switched off straight away");
+  assert.equal((await call(env, "/auth/login", { body: { email: "jo@example.com", password: "correct horse 1" } })).status, 403);
   ghlCalls.length = 0;
   res = await call(env, "/auth/start", { body: { email: "jo@example.com" } });
   assert.equal(res.status, 200, "same answer, so emails can't be tested");
   assert.equal(ghlCalls.length, 0, "no email for an inactive member");
+});
+
+test("forgot password sends a reset link that sets a new password", async () => {
+  const env = envNew();
+  await hook(env, { contact_id: "abc123xyz", email: "jo@example.com", plan: "starter", status: "active" });
+  const setup = linkFrom(ghlCalls.slice(-3)).split("=")[1];
+  await call(env, "/auth/password", { body: { code: setup, password: "first pass 1" } });
+  ghlCalls.length = 0;
+  await call(env, "/auth/start", { body: { email: "jo@example.com" } });
+  assert.equal(tagOf(ghlCalls), "vs-login-link", "members with a password get the reset email");
+  const code = linkFrom(ghlCalls).split("=")[1];
+  assert.equal((await (await call(env, "/auth/redeem", { body: { code } })).json()).setup, false);
+  assert.equal((await call(env, "/auth/password", { body: { code, password: "second pass 2" } })).status, 200);
+  assert.equal((await call(env, "/auth/login", { body: { email: "jo@example.com", password: "first pass 1" } })).status, 401);
+  assert.equal((await call(env, "/auth/login", { body: { email: "jo@example.com", password: "second pass 2" } })).status, 200);
+});
+
+test("old-style links from before passwords still work", async () => {
+  const env = envNew();
+  await hook(env, { contact_id: "abc123xyz", email: "jo@example.com", plan: "starter", status: "active" });
+  const { createHash } = await import("node:crypto");
+  const code = "ab".repeat(24);
+  await env.USAGE.put("login:" + createHash("sha256").update(code).digest("hex").slice(0, 32), "abc123xyz");
+  assert.equal((await (await call(env, "/auth/redeem", { body: { code } })).json()).setup, true);
+});
+
+test("ten wrong passwords lock that email for an hour", async () => {
+  const env = envNew();
+  await hook(env, { contact_id: "abc123xyz", email: "jo@example.com", plan: "starter", status: "active" });
+  const setup = linkFrom(ghlCalls.slice(-3)).split("=")[1];
+  await call(env, "/auth/password", { body: { code: setup, password: "first pass 1" } });
+  for (let i = 0; i < 10; i++) await call(env, "/auth/login", { body: { email: "jo@example.com", password: "nope nope " + i } });
+  assert.equal((await call(env, "/auth/login", { body: { email: "jo@example.com", password: "first pass 1" } })).status, 429);
 });
 
 test("unknown emails get the same answer and no email", async () => {
@@ -87,6 +146,7 @@ test("unknown emails get the same answer and no email", async () => {
 test("sign-in requests are rate limited per email", async () => {
   const env = envNew();
   await hook(env, { contact_id: "abc123xyz", email: "jo@example.com", plan: "starter", status: "active" });
+  ghlCalls.length = 0;
   ghlCalls.length = 0;
   for (let i = 0; i < 5; i++) await call(env, "/auth/start", { body: { email: "jo@example.com" } });
   assert.equal(ghlCalls.filter((c) => c.method === "PUT").length, 3);
@@ -103,5 +163,7 @@ test("admin can add a member by hand", async () => {
   const res = await worker.fetch(new Request("https://w/admin/member", { method: "POST", headers: { Authorization: "Bearer " + env.ADMIN_KEY, "content-type": "application/json" }, body: JSON.stringify({ id: "vincent-test", email: "v@example.com", plan: "partner" }) }), env, {});
   assert.equal(res.status, 200);
   const g = await worker.fetch(new Request("https://w/admin/member?email=v@example.com", { headers: { Authorization: "Bearer " + env.ADMIN_KEY } }), env, {});
-  assert.equal((await g.json()).member.plan, "partner");
+  const gm = (await g.json()).member;
+  assert.equal(gm.plan, "partner");
+  assert.equal(gm.pw, undefined);
 });
