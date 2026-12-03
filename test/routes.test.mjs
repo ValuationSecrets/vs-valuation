@@ -55,6 +55,28 @@ test("/pd/value with AVM_V2=1 still returns the three values (v2 sets the level)
   assert.ok(d.refinanceValue < d.resaleValue);
 });
 
+test("/pd/value with AVM_ASKING=1 blends in the asking price", async () => {
+  const env = { USAGE: kv(), PROPERTYDATA_API_KEY: "x", ALLOWED_ORIGINS: "https://valuationsecrets.co.uk", MEMBER_SECRET: "s".repeat(40), AVM_ENABLED: "1", AVM_ASKING: "1" };
+  const tok = await memberToken(env);
+  const body = { postcode: "LS6 3HN", address: "1 Test Street", propertyType: "terraced_house", constructionDate: "pre_1914", internalAreaSqft: 1000, bedrooms: 3, bathrooms: 1, finishQuality: "average", outdoorSpace: "garden", parking: 0 };
+  const call = async (b) => (await worker.fetch(new Request("https://w/pd/value", { method: "POST", headers: { Origin: "https://valuationsecrets.co.uk", "X-Member-Token": tok, "content-type": "application/json" }, body: JSON.stringify(b) }), env, {})).json();
+  const plain = await call(body);
+  const asked = await call({ ...body, askingPrice: "£" + Math.round(plain.avm.asIsValue * 1.2).toLocaleString("en-GB") });
+  assert.equal(asked.askingPrice, Math.round(plain.avm.asIsValue * 1.2));
+  assert.equal(asked.avm.evidence.asking.used, true, JSON.stringify(asked.avm.evidence.asking));
+  assert.ok(asked.avm.asIsValue > plain.avm.asIsValue);
+  assert.ok(asked.resaleValue > plain.resaleValue);
+});
+
+test("/pd/listing-read needs a member and at least one screenshot", async () => {
+  const env = { USAGE: kv(), PROPERTYDATA_API_KEY: "x", ANTHROPIC_API_KEY: "k", ALLOWED_ORIGINS: "https://valuationsecrets.co.uk", MEMBER_SECRET: "s".repeat(40) };
+  let res = await worker.fetch(new Request("https://w/pd/listing-read", { method: "POST", headers: { Origin: "https://valuationsecrets.co.uk" }, body: "{}" }), env, {});
+  assert.ok(res.status === 401 || res.status === 403);
+  const tok = await memberToken(env);
+  res = await worker.fetch(new Request("https://w/pd/listing-read", { method: "POST", headers: { Origin: "https://valuationsecrets.co.uk", "X-Member-Token": tok }, body: JSON.stringify({ images: [] }) }), env, {});
+  assert.equal(res.status, 400);
+});
+
 test("/avm-test is off unless AVM_TEST_OPEN=1, and returns no addresses", async () => {
   const env = { USAGE: kv(), PROPERTYDATA_API_KEY: "x" };
   let res = await worker.fetch(new Request("https://w/avm-test?postcode=LS6 3HN"), env, {});

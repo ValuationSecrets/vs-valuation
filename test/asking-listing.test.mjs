@@ -1,0 +1,59 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { avmAskingBlend, parseListingRead, listingImages } from "../worker.js";
+
+const a = { ok: true, asIsValue: 200000, low: 190000, high: 210000, refinanceValue: 220000, refinanceRange: [210000, 230000], resaleValue: 240000, resaleRange: [230000, 250000], confidence: "medium", refinanceConfidence: "medium", resaleConfidence: "low", evidence: {} };
+
+test("asking blend moves values part way to asking x 0.97", () => {
+  const r = avmAskingBlend(a, 240000);
+  // target 232,800; medium weight 0.5 -> 216,400 (factor 1.082)
+  assert.equal(r.evidence.asking.used, true);
+  assert.equal(r.evidence.asking.weight, 0.5);
+  assert.ok(Math.abs(r.asIsValue - 216400) <= 1000, String(r.asIsValue));
+  assert.ok(r.resaleValue > a.resaleValue && r.refinanceValue > a.refinanceValue);
+  assert.equal(r.confidence, "medium");
+});
+
+test("asking blend raises confidence when asking agrees within 5%", () => {
+  const r = avmAskingBlend(a, 210000); // 203,700 vs 200,000: 1.9% apart
+  assert.equal(r.confidence, "high");
+  assert.equal(r.resaleConfidence, "medium");
+});
+
+test("asking price far from our figure is flagged, not used", () => {
+  const r = avmAskingBlend(a, 400000);
+  assert.equal(r.asIsValue, 200000);
+  assert.equal(r.evidence.asking.used, false);
+});
+
+test("no asking price or failed AVM leaves the result alone", () => {
+  assert.equal(avmAskingBlend(a, null), a);
+  const bad = { ok: false };
+  assert.equal(avmAskingBlend(bad, 250000), bad);
+});
+
+test("listing read parses and cleans the JSON", () => {
+  const r = parseListingRead('Here: {"asking_price":"£245,000","property_type":"terraced_house","bedrooms":3,"bathrooms":1,"floor_area_sqft":915,"floor_area_source":"floor plan","construction_age":"pre_1914","outdoor_space":"garden","parking":0,"condition":2,"condition_notes":["Dated kitchen","Claude says tired bathroom"],"confidence":"high"}');
+  assert.equal(r.askingPrice, 245000);
+  assert.equal(r.propertyType, "terraced_house");
+  assert.equal(r.internalAreaSqft, 915);
+  assert.equal(r.floorAreaSource, "floor plan");
+  assert.equal(r.finishQuality, "below_average");
+  assert.ok(!/claude/i.test(r.conditionNotes.join(" ")));
+});
+
+test("listing read nulls unknowns and bad values", () => {
+  const r = parseListingRead('{"asking_price":null,"property_type":"bungalow","floor_area_sqft":20,"floor_area_source":"guess","condition":null,"confidence":"maybe"}');
+  assert.equal(r.askingPrice, null);
+  assert.equal(r.propertyType, null);
+  assert.equal(r.internalAreaSqft, null);
+  assert.equal(r.floorAreaSource, null);
+  assert.equal(r.finishQuality, null);
+  assert.equal(r.confidence, "low");
+  assert.throws(() => parseListingRead("no json here"));
+});
+
+test("listing images rejects bad files", () => {
+  assert.equal(listingImages([{ media_type: "image/png", data: "iVBORw0KGgo=" }]).length, 1);
+  assert.throws(() => listingImages([{ media_type: "application/pdf", data: "abc" }]));
+});
