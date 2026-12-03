@@ -79,7 +79,7 @@ export default {
       if (!originOk) return json({ error: "This website is not allowed to send X-Ray requests." }, 403, cors);
       return handleXray(request, env, url, cors);
     }
-    if (request.method === "GET" && (url.pathname === "/avm-test" || url.pathname === "/avm-test/summary")) {
+    if (request.method === "GET" && (url.pathname === "/avm-test" || url.pathname === "/avm-test/summary" || url.pathname === "/avm-test/repeat")) {
       if (env.AVM_TEST_OPEN !== "1" || !env.USAGE) return json({ error: "Not found" }, 404, cors);
       return handleAvmTest(env, url, cors);
     }
@@ -1845,6 +1845,60 @@ export function avmSummary(rows) {
   };
 }
 
+// Repeat-sales check for GDV and resale. Lenders' figures aren't available, so we look for homes
+// that sold twice within 2 to 36 months with a big jump after allowing for the market (most likely
+// refurbished in between). Their second sale is a real "after works" price, so we compare it with
+// the GDV and resale figures the AVM would have given that day, using only the sales before it.
+export function avmRepeatSales(sold, area, opts = {}) {
+  const growthRate = avmGrowthRate(area);
+  const minUplift = opts.minUplift ?? 0.15;
+  const norm = (a) => String(a || "").toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+  const byAddr = {};
+  for (const r of sold || []) {
+    if (!avmStandard(r) || !avmType(r.type) || !(Number(r.sqf) >= 150) || !(Number(r.price) > 10000) || isNaN(new Date(r.date)) || !r.address) continue;
+    (byAddr[norm(r.address)] = byAddr[norm(r.address)] || []).push(r);
+  }
+  const rows = [];
+  for (const list of Object.values(byAddr)) {
+    if (list.length < 2) continue;
+    list.sort((a, b) => String(a.date).localeCompare(String(b.date)));
+    for (let i = 1; i < list.length; i++) {
+      const a = list[i - 1], b = list[i];
+      const months = (new Date(b.date) - new Date(a.date)) / (30.44 * 864e5);
+      if (months < 2 || months > 36) continue;
+      const uplift = Number(b.price) / (Number(a.price) * Math.pow(1 + growthRate, months / 12)) - 1;
+      const kind = uplift >= minUplift ? "refurb" : uplift <= 0.05 && uplift >= -0.1 ? "unchanged" : null;
+      if (!kind) continue;
+      const v = avmValue({ subject: { type: avmType(b.type), sqft: Number(b.sqf), exclude: b.address }, sold, asOf: b.date, growthRate, condition: 3, calibration: opts.calibration });
+      if (!v.ok) continue;
+      const price = Number(b.price);
+      rows.push({
+        kind, type: avmType(b.type), months: Math.round(months), uplift: Math.round(uplift * 1000) / 1000, price,
+        gdvErr: Math.round((v.refinanceValue / price - 1) * 1000) / 1000,
+        flipErr: Math.round((v.resaleValue / price - 1) * 1000) / 1000,
+        asIsErr: Math.round((v.asIsValue / price - 1) * 1000) / 1000,
+        // Before-works price against our needs-work end of the market (12.5th percentile).
+        beforeErr: Math.round(((v.evidence.bandsPsf.needsWork * Number(a.sqf || b.sqf) * (opts.calibration ?? 0.96)) / Number(a.price) - 1) * 1000) / 1000,
+      });
+    }
+  }
+  return rows;
+}
+
+export function avmRepeatSummary(rows) {
+  const med = (xs) => { const s = [...xs].sort((a, b) => a - b); return s.length ? Math.round(s[Math.floor(s.length / 2)] * 1000) / 10 : null; };
+  const pct = (xs, f) => xs.length ? Math.round((xs.filter(f).length / xs.length) * 1000) / 10 : null;
+  const one = (rs) => ({
+    n: rs.length,
+    gdvMedianErr: med(rs.map((r) => r.gdvErr)), gdvWithin10: pct(rs, (r) => Math.abs(r.gdvErr) <= 0.1), gdvWithin15: pct(rs, (r) => Math.abs(r.gdvErr) <= 0.15), gdvAtOrBelowPrice: pct(rs, (r) => r.gdvErr <= 0.02),
+    flipMedianErr: med(rs.map((r) => r.flipErr)), flipWithin10: pct(rs, (r) => Math.abs(r.flipErr) <= 0.1), flipWithin15: pct(rs, (r) => Math.abs(r.flipErr) <= 0.15),
+    asIsMedianErr: med(rs.map((r) => r.asIsErr)), asIsWithin10: pct(rs, (r) => Math.abs(r.asIsErr) <= 0.1),
+    priceBetweenGdvAndFlip: pct(rs, (r) => r.gdvErr <= 0.1 && r.flipErr >= -0.1),
+    beforeMedianErr: med(rs.map((r) => r.beforeErr)),
+  });
+  return { refurb: one(rows.filter((r) => r.kind === "refurb")), unchanged: one(rows.filter((r) => r.kind === "unchanged")) };
+}
+
 // Sold comparables (with floor areas) and asking prices near a postcode, each cached 30 days (1 credit each when not cached).
 async function avmSold(env, pc) {
   const key = "avmsold2:" + pc.replace(" ", "");
@@ -1904,6 +1958,25 @@ async function handleAvmTest(env, url, cors) {
       const byType = {};
       for (const r of rows) (byType[r.type] = byType[r.type] || []).push(r);
       return json({ tuning, areas, overall: avmSummary(rows), byType: Object.fromEntries(Object.entries(byType).map(([k, v]) => [k, avmSummary(v)])) }, 200, cors);
+    }
+    if (url.pathname === "/avm-test/repeat") {
+      // Repeat-sales check across every cached area (no credits).
+      const rows = [];
+      let cursor;
+      do {
+        const page = await env.USAGE.list({ prefix: "avmsold2:", cursor, limit: 1000 });
+        for (const k of page.keys) {
+          const raw = await env.USAGE.get(k.name);
+          if (!raw) continue;
+          const pc = pdPostcode(k.name.slice("avmsold2:".length));
+          const area = pc ? await pdGrowth(env, pdDistrict(pc), false) : null;
+          rows.push(...avmRepeatSales(JSON.parse(raw), area, { minUplift: num("min"), calibration: tuning.calibration }));
+        }
+        cursor = page.list_complete ? null : page.cursor;
+      } while (cursor);
+      const byType = {};
+      for (const r of rows.filter((x) => x.kind === "refurb")) (byType[r.type] = byType[r.type] || []).push(r);
+      return json({ overall: avmRepeatSummary(rows), refurbByType: Object.fromEntries(Object.entries(byType).map(([k, v]) => [k, avmRepeatSummary(v).refurb])), rows: rows.map(({ kind, type, months, uplift, gdvErr, flipErr, asIsErr }) => ({ kind, type, months, uplift, gdvErr, flipErr, asIsErr })) }, 200, cors);
     }
     if (url.pathname === "/avm-test/summary") {
       const rows = [], areas = [];

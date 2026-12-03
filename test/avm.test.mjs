@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { avmValue, avmBacktest, avmWeightedQuantile, avmGrowthRate, avmType } from "../worker.js";
+import { avmValue, avmBacktest, avmWeightedQuantile, avmGrowthRate, avmType, avmRepeatSales, avmRepeatSummary } from "../worker.js";
 
 // A made-up street market: terraced houses around £250/sq ft today, rising 4% a year,
 // with condition spread (needs work 0.85x, cosmetic 1.0x, high-end 1.15x) and noise.
@@ -92,4 +92,17 @@ test("calibration scales all three values", () => {
   const b = avmValue({ subject: { type: "terraced_house", sqft: 1000 }, sold: market(), area, asOf: "2026-12-02" });
   assert.ok(Math.abs(b.asIsValue / a.asIsValue - 0.96) < 0.01, `${a.asIsValue} ${b.asIsValue}`);
   assert.ok(b.resaleValue < a.resaleValue && b.refinanceValue < a.refinanceValue);
+});
+
+test("repeat sales: a refurbished flip lands near the resale figure", () => {
+  const sold = market();
+  sold.push({ date: "2025-06-01", address: "99 Flip Road", price: 175000, sqf: 1000, type: "Terraced", distance: "0.1 mi" });
+  sold.push({ date: "2026-06-01", address: "99, Flip Road", price: 285000, sqf: 1000, type: "Terraced", distance: "0.1 mi" });
+  const rows = avmRepeatSales(sold, area);
+  const r = rows.find((x) => x.kind === "refurb");
+  assert.ok(r, "found the refurb pair");
+  assert.ok(Math.abs(r.flipErr) < 0.1, `flip ${r.flipErr}`);
+  assert.ok(r.gdvErr < 0, "GDV below the high-end resale price");
+  assert.equal(avmRepeatSummary(rows).refurb.n, 1);
+  assert.ok(!("address" in r));
 });
