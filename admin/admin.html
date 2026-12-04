@@ -52,6 +52,7 @@ label { display: block; font-size: 13px; color: var(--muted); margin-bottom: 4px
 .msg { margin-top: 10px; font-size: 14px; }
 .msg.err { color: var(--red); }
 .msg.ok { color: var(--green); }
+.fp { margin: 6px 0 0; font-size: 14px; text-align: right; }
 #login { max-width: 380px; margin: 80px auto; }
 .hide { display: none !important; }
 .detail { border-left: 4px solid var(--olive); }
@@ -106,13 +107,15 @@ label { display: block; font-size: 13px; color: var(--muted); margin-bottom: 4px
       <input type="email" id="lemail" autocomplete="username" style="width:100%" required>
       <label for="lpw">Password</label>
       <input type="password" id="lpw" autocomplete="current-password" style="width:100%" required>
+      <p class="fp"><a href="#" class="toForgot">Forgot password?</a></p>
       <div class="actions"><button class="btn" type="submit">Sign in</button></div>
-      <p class="muted">You stay signed in on this computer for 12 hours. No password yet? Ask another admin to send you a link from Admin users.</p>
+      <p class="muted">You stay signed in on this computer for 30 days, until you sign out. No password yet? Ask another admin to send you a link from Admin users.</p>
       <p><a href="#" id="usePass">Use the admin passcode instead</a></p>
     </form>
     <form id="loginForm" class="hide">
       <p class="muted">Enter the admin passcode. It is kept in this browser tab only and forgotten when you close it.</p>
       <input type="password" id="pass" autocomplete="off" style="width:100%" placeholder="Admin passcode" required>
+      <p class="fp"><a href="#" class="toForgot">Forgot the passcode? Reset your own password instead</a></p>
       <div class="actions"><button class="btn" type="submit">Sign in</button></div>
       <p><a href="#" id="useEmail">Sign in with email instead</a></p>
     </form>
@@ -123,6 +126,14 @@ label { display: block; font-size: 13px; color: var(--muted); margin-bottom: 4px
       <label for="spw2">Type it again</label>
       <input type="password" id="spw2" autocomplete="new-password" minlength="8" style="width:100%" required>
       <div class="actions"><button class="btn" type="submit">Save password and sign in</button></div>
+      <p class="fp"><a href="#" class="toForgot">Link not working? Email me a new one</a></p>
+    </form>
+    <form id="forgotForm" class="hide">
+      <p class="muted">Enter your admin email and we'll send you a link to set a new password. It works once, for 1 hour.</p>
+      <label for="femail">Email</label>
+      <input type="email" id="femail" autocomplete="username" style="width:100%" required>
+      <div class="actions"><button class="btn" type="submit">Email me a link</button></div>
+      <p><a href="#" class="toSignin">Back to sign in</a></p>
     </form>
     <div class="msg err" id="loginMsg"></div>
   </div>
@@ -905,12 +916,22 @@ document.querySelectorAll('#login input[type=password]').forEach(function(inp){
     });
   }
   function form(which) {
-    ["emailForm", "loginForm", "setForm"].forEach(function (f) { $(f).classList.toggle("hide", f !== which); });
-    $("loginMsg").textContent = "";
+    ["emailForm", "loginForm", "setForm", "forgotForm"].forEach(function (f) { $(f).classList.toggle("hide", f !== which); });
+    $("loginMsg").textContent = ""; $("loginMsg").className = "msg err";
     document.querySelectorAll("#login .pwshow").forEach(function (b) { var i = b.previousSibling; if (i.type === "text") b.click(); });
   }
   $("usePass").addEventListener("click", function (e) { e.preventDefault(); form("loginForm"); });
   $("useEmail").addEventListener("click", function (e) { e.preventDefault(); form("emailForm"); });
+  Array.prototype.forEach.call(document.querySelectorAll("#login .toForgot"), function (a) { a.addEventListener("click", function (e) { e.preventDefault(); if (!$("femail").value) $("femail").value = $("lemail").value; form("forgotForm"); $("femail").focus(); }); });
+  Array.prototype.forEach.call(document.querySelectorAll("#login .toSignin"), function (a) { a.addEventListener("click", function (e) { e.preventDefault(); form("emailForm"); }); });
+  $("forgotForm").addEventListener("submit", function (e) {
+    e.preventDefault();
+    var btn = $("forgotForm").querySelector("button"); btn.disabled = true;
+    $("loginMsg").className = "msg err"; $("loginMsg").textContent = "";
+    post("/admin/forgot", { email: $("femail").value }).then(function (r) {
+      $("loginMsg").className = "msg ok"; $("loginMsg").textContent = r.message + " Check your spam folder if it hasn't arrived in a few minutes.";
+    }).catch(function (err) { $("loginMsg").textContent = err.message; }).then(function () { btn.disabled = false; });
+  });
   $("emailForm").addEventListener("submit", function (e) {
     e.preventDefault();
     $("loginMsg").textContent = "";
@@ -938,7 +959,7 @@ document.querySelectorAll('#login input[type=password]').forEach(function(inp){
     $("setIntro").textContent = "Checking your link...";
     post("/admin/setpw", { code: setCode, check: true }).then(function (r) {
       $("setIntro").textContent = (r.setup ? "Choose a password for " : "Choose a new password for ") + r.email + ".";
-    }).catch(function (err) { form("emailForm"); $("loginMsg").textContent = err.message + " Ask another admin for a new link."; });
+    }).catch(function (err) { form("emailForm"); $("loginMsg").textContent = err.message + " Click Forgot password? to get a new link."; });
   }
   Array.prototype.forEach.call(document.querySelectorAll("#tabs button"), function (b) { b.addEventListener("click", function () { show(b.getAttribute("data-tab")); }); });
   $("refresh").addEventListener("click", function () { cache = {}; load(current, true); });
