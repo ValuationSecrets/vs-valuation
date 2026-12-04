@@ -261,3 +261,62 @@ test("top-up orders sent through the normal member hook are counted as top-ups, 
   const m = JSON.parse(env.USAGE._m.get("member:tph111aaa"));
   assert.equal(m.plan, "investor"); assert.ok(m.active);
 });
+
+test("promo codes: admin makes one, a new person joins with it, a member adds it, and it adds valuations every month", async () => {
+  const env = envNew();
+  const admin = { Authorization: "Bearer " + "a".repeat(40), Origin: "" };
+  const adm = (path, body, method = "POST") => call(env, path, { method, body, headers: { ...admin, "Sec-Fetch-Site": "same-origin" } });
+  let r = await adm("/admin/promos", { code: "franchise 20", label: "Franchise partners", pd: 20 });
+  let d = await r.json();
+  assert.equal(r.status, 200, JSON.stringify(d));
+  assert.equal(d.promo.code, "FRANCHISE20"); assert.equal(d.promo.pd, 20); assert.equal(d.promo.active, true);
+  assert.equal((await adm("/admin/promos", { code: "X" , pd: 5 })).status, 400, "codes need 3+ characters");
+
+  // A new person joins with the code: GHL contact made, free account on the code, set-up email sent.
+  const realFetch = globalThis.fetch; const calls = [];
+  globalThis.fetch = async (u, init = {}) => {
+    calls.push({ url: String(u), method: init.method, body: init.body ? JSON.parse(init.body) : null });
+    if (String(u).endsWith("/contacts/upsert")) return new Response(JSON.stringify({ contact: { id: "fran001xyz" } }), { status: 200 });
+    return new Response("{}", { status: 200 });
+  };
+  try {
+    assert.equal((await call(env, "/auth/promo-join", { body: { email: "p@example.com", code: "NOPE" } })).status, 400);
+    r = await call(env, "/auth/promo-join", { body: { email: "P@Example.com", name: "Pat Franchise", code: "franchise20" } });
+    d = await r.json();
+    assert.equal(r.status, 200, JSON.stringify(d));
+  } finally { globalThis.fetch = realFetch; }
+  const up = calls.find((c) => c.url.endsWith("/contacts/upsert"));
+  assert.equal(up.body.email, "p@example.com"); assert.equal(up.body.locationId, "JlUvn0Xnr7l9yDjFBR4J");
+  assert.ok(calls.some((c) => c.url.endsWith("/contacts/fran001xyz/tags") && c.method === "POST"), "set-up email tag added");
+  const m = JSON.parse(env.USAGE._m.get("member:fran001xyz"));
+  assert.equal(m.promo.code, "FRANCHISE20"); assert.ok(m.active); assert.ok(!m.plan);
+
+  // Free member: 2 + 20 valuations a month.
+  const tok = (await (await call(env, "/admin/sign", { headers: admin, body: { id: "fran001xyz" } })).json()).token;
+  let st = await (await call(env, "/pd/status", { method: "GET", headers: { "X-Member-Token": tok } })).json();
+  assert.equal(st.limit, 22); assert.equal(st.promo.code, "FRANCHISE20");
+
+  // A Starter member adds the code: 8 + 20, shown in /auth/me.
+  await hook(env, { contact_id: "star001xyz", email: "s@example.com", plan: "starter", status: "active" });
+  const tok2 = (await (await call(env, "/admin/sign", { headers: admin, body: { id: "star001xyz" } })).json()).token;
+  r = await call(env, "/auth/promo", { headers: { "X-Member-Token": tok2 }, body: { code: "Franchise20" } });
+  assert.equal(r.status, 200, JSON.stringify(await r.clone().json()));
+  let me = await (await call(env, "/auth/me", { method: "GET", headers: { "X-Member-Token": tok2 } })).json();
+  assert.equal(me.allowances.valuations, 28); assert.equal(me.promo.valuations, 20);
+
+  // Admin list shows both members; pausing the code takes the extra away.
+  d = await (await adm("/admin/promos", null, "GET")).json();
+  assert.equal(d.promos[0].members.length, 2); assert.equal(d.promos[0].n, 2);
+  await adm("/admin/promos", { code: "FRANCHISE20", active: false });
+  me = await (await call(env, "/auth/me", { method: "GET", headers: { "X-Member-Token": tok2 } })).json();
+  assert.equal(me.allowances.valuations, 8); assert.equal(me.promo, null);
+  assert.equal((await call(env, "/auth/promo", { headers: { "X-Member-Token": tok }, body: { code: "FRANCHISE20" } })).status, 400, "a paused code cannot be added");
+
+  // Admin can take a code off a member by email, and a max limits new members.
+  await adm("/admin/promos", { code: "FRANCHISE20", active: true, max: 2 });
+  assert.equal((await adm("/admin/promos/apply", { email: "s@example.com", code: "" })).status, 200);
+  assert.ok(!JSON.parse(env.USAGE._m.get("member:star001xyz")).promo);
+  await hook(env, { contact_id: "pro0001xyz", email: "q@example.com", plan: "pro", status: "active" });
+  r = await adm("/admin/promos/apply", { email: "q@example.com", code: "FRANCHISE20" });
+  assert.equal(r.status, 400, "max reached (2 already used it)");
+});

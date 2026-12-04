@@ -1,0 +1,74 @@
+<!-- addon-promo: promo codes (valuationsecrets.co.uk/#promo or #promo=CODE, and "Have a promo code?" in Choose your plan) -->
+<style>
+.vsp-ov{position:fixed;inset:0;z-index:10002;background:rgba(6,63,88,.5);display:flex;align-items:center;justify-content:center;padding:16px}
+.vsp-box{background:#fff;border-radius:16px;max-width:420px;width:100%;padding:24px;font:15px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;color:#063F58;box-shadow:0 20px 50px rgba(0,0,0,.25)}
+.vsp-box h3{margin:0 0 6px;font-size:20px;color:#063F58}
+.vsp-box p{margin:0 0 14px;color:#3c5a66;font-size:14px}
+.vsp-box label{display:block;font-size:13px;font-weight:600;margin:10px 0 4px}
+.vsp-box input{width:100%;box-sizing:border-box;border:1px solid #c9d7dd;border-radius:10px;padding:10px 12px;font:15px -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;color:#063F58}
+.vsp-box .code{text-transform:uppercase;letter-spacing:.04em}
+.vsp-go{margin-top:16px;width:100%;border:0;border-radius:999px;padding:12px;background:#9FA725;color:#fff;font:600 15px -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;cursor:pointer}
+.vsp-go:disabled{opacity:.6;cursor:default}
+.vsp-msg{margin-top:12px;font-size:14px}
+.vsp-msg.err{color:#b3261e}
+.vsp-x{margin-top:10px;background:none;border:0;color:#074F6E;cursor:pointer;font:600 14px -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif}
+.vsp-link{background:none;border:0;padding:0;color:#074F6E;text-decoration:underline;cursor:pointer;font:600 13px -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif}
+</style>
+<script>
+(function(){
+  if(window.__vsPromo) return; window.__vsPromo=1;
+  var W='https://vs-valuation.still-bonus-0cfa.workers.dev';
+  function tok(){try{return localStorage.getItem('vsTok')||''}catch(e){return ''}}
+  function hashCode(){var m=/^#promo(?:=([A-Za-z0-9-]{3,30}))?$/.exec(location.hash||'');return m?(m[1]||'').toUpperCase():null}
+  function open(code){
+    if(document.getElementById('vspOv')) return;
+    var signed=!!tok();
+    var ov=document.createElement('div'); ov.id='vspOv'; ov.className='vsp-ov';
+    ov.innerHTML='<form class="vsp-box" role="dialog" aria-modal="true" aria-labelledby="vspT" novalidate>'+
+      '<h3 id="vspT">Have a promo code?</h3>'+
+      '<p>'+(signed?'Add your code and its extra valuations are added to your account every month.':'Enter your details and code. We\'ll set up your account and email you a link to choose your password.')+'</p>'+
+      (signed?'':'<label for="vspN">Your name</label><input id="vspN" autocomplete="name" maxlength="60"><label for="vspE">Email</label><input id="vspE" type="email" autocomplete="email" required>')+
+      '<label for="vspC">Promo code</label><input id="vspC" class="code" maxlength="30" autocomplete="off" required>'+
+      '<button type="submit" class="vsp-go">'+(signed?'Add code':'Get started')+'</button>'+
+      '<div class="vsp-msg" id="vspM" role="status"></div>'+
+      '<button type="button" class="vsp-x" data-vsp="close">Close</button></form>';
+    document.body.appendChild(ov);
+    var c=document.getElementById('vspC'); c.value=code||'';
+    (signed?c:document.getElementById('vspN')).focus();
+    ov.querySelector('form').addEventListener('submit',function(e){
+      e.preventDefault();
+      var msg=document.getElementById('vspM'), btn=ov.querySelector('.vsp-go');
+      msg.className='vsp-msg'; msg.textContent='';
+      var body={code:c.value.trim()}, path='/auth/promo', h={'Content-Type':'application/json'};
+      if(signed){h['X-Member-Token']=tok()}else{path='/auth/promo-join';body.name=document.getElementById('vspN').value.trim();body.email=document.getElementById('vspE').value.trim()}
+      if(!body.code||(!signed&&!body.email)){msg.className='vsp-msg err';msg.textContent=signed?'Please enter your promo code.':'Please enter your email and promo code.';return}
+      btn.disabled=true;
+      fetch(W+path,{method:'POST',headers:h,body:JSON.stringify(body)}).then(function(r){return r.json().catch(function(){return {}}).then(function(d){return {ok:r.ok,d:d}})}).then(function(x){
+        btn.disabled=false;
+        if(!x.ok){msg.className='vsp-msg err';msg.textContent=x.d.error||'Sorry, something went wrong. Please try again.';return}
+        msg.textContent=x.d.message||'Done.';
+        btn.style.display='none';
+        try{history.replaceState(null,'',location.pathname+location.search)}catch(e){}
+        if(signed) setTimeout(function(){location.reload()},2000);
+      }).catch(function(){btn.disabled=false;msg.className='vsp-msg err';msg.textContent='Sorry, we couldn\'t reach the server. Please try again.'});
+    });
+  }
+  document.addEventListener('click',function(e){
+    var t=e.target.closest&&e.target.closest('[data-vsp]'); if(!t) return;
+    if(t.getAttribute('data-vsp')==='close'){var o=document.getElementById('vspOv');if(o)o.remove();try{if(hashCode()!==null)history.replaceState(null,'',location.pathname+location.search)}catch(x){}}
+    if(t.getAttribute('data-vsp')==='open'){e.preventDefault();var m=document.getElementById('plans');if(m)m.hidden=true;open('')}
+  });
+  // A "Have a promo code?" link at the foot of Choose your plan.
+  function addLink(){
+    var box=document.querySelector('#plans .modal-box'); if(!box||box.querySelector('.vsp-link')) return;
+    var p=document.createElement('p'); p.style.cssText='margin:10px 0 0;font-size:13px';
+    p.innerHTML='<button type="button" class="vsp-link" data-vsp="open">Have a promo code?</button>';
+    box.appendChild(p);
+  }
+  function check(){var c=hashCode(); if(c!==null) setTimeout(function(){open(c)},600)}
+  window.addEventListener('hashchange',check);
+  function start(){addLink();check()}
+  if(document.readyState==='loading') document.addEventListener('DOMContentLoaded',start); else start();
+  setTimeout(addLink,2000);
+})();
+</script>
