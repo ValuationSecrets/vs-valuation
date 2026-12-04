@@ -2449,7 +2449,7 @@ async function avmAsking(env, pc) {
   if (hit) { try { return JSON.parse(hit); } catch (e) {} }
   let rows = [];
   try {
-    const d = await pdGet(env, "prices-per-sqf", { postcode: pc });
+    const d = await pdGet(env, "prices-per-sqf", { postcode: pc, points: "60" });
     const raw = (d.data && d.data.raw_data) || [];
     rows = raw.map((r) => ({ type: r.type, price_per_sqf: r.price_per_sqf, sqf: r.sqf, dom: Number(r.days_on_market) || null, sstc: Number(r.sstc) === 1, miles: parseFloat(r.distance) || null }));
     try { await avmForwardKeep(env, pc, raw); } catch (e) {}
@@ -2753,7 +2753,11 @@ async function avmForProperty(env, pc, p, crossCheck, address, askingPrice) {
   };
   const a0 = await avmForPropertyLevel(env, pc, p, base, address, v2On, sold, area);
   // AVM_ASKING=1: blend in the home's own asking price (what the market is saying about this exact home).
-  const a1 = env.AVM_ASKING === "1" && askingPrice ? avmAskingBlend(a0, askingPrice, { ratio: parseFloat(env.AVM_ASK_RATIO) || undefined }) : a0;
+  // With no asking price for the home (off market), AVM_AREA_ASK=1 leans part of the way towards what
+  // like-for-like homes nearby are listed at today (sold prices lag the market by months).
+  const a1 = env.AVM_ASKING === "1" && askingPrice ? avmAskingBlend(a0, askingPrice, { ratio: parseFloat(env.AVM_ASK_RATIO) || undefined })
+    : env.AVM_AREA_ASK === "1" ? avmAreaAskingBlend(a0, avmAreaAsking(asking, { type: p.property_type, sqft: p.internal_area }, { ratio: parseFloat(env.AVM_ASK_RATIO) || undefined }), parseFloat(env.AVM_AREA_ASK_WEIGHT) || undefined)
+    : a0;
   if (v2On) { try { await avmDbEnqueue(env, pc); } catch (e) {} }
   const last = a1 && a1.evidence && a1.evidence.v2 ? a1.evidence.v2.lastSale : null;
   return avmDisagreement(a1, { lastSale: last, propertyData: crossCheck });
@@ -2836,6 +2840,24 @@ export function avmAreaAsking(rows, subject, opts = {}) {
   if (like.length < (opts.min || 4)) return null;
   const ppsf = avmMedian(like.map((r) => Number(r.price_per_sqf)));
   return { value: avmRound(ppsf * sqft * (opts.ratio || AVM_ASK_RATIO)), n: like.length, ppsf: Math.round(ppsf) };
+}
+
+export const AVM_AREA_ASK_WEIGHT = 0.35;
+export function avmAreaAskingBlend(a, aa, weight) {
+  if (!a || !a.ok || !aa || !(aa.value > 0) || !(a.asIsValue > 0)) return a;
+  const gap = aa.value / a.asIsValue - 1;
+  const info = { value: aa.value, listings: aa.n, gap: Math.round(gap * 1000) / 1000 };
+  if (Math.abs(gap) > 0.35) return { ...a, evidence: { ...a.evidence, areaAsking: { ...info, used: false } } };
+  const w = weight || AVM_AREA_ASK_WEIGHT;
+  const k = (w * aa.value + (1 - w) * a.asIsValue) / a.asIsValue;
+  const r = (x) => avmRound(x * k);
+  return {
+    ...a,
+    asIsValue: r(a.asIsValue), low: r(a.low), high: r(a.high),
+    refinanceValue: r(a.refinanceValue), refinanceRange: (a.refinanceRange || []).map(r),
+    resaleValue: r(a.resaleValue), resaleRange: (a.resaleRange || []).map(r),
+    evidence: { ...a.evidence, areaAsking: { ...info, used: true, weight: w, factor: Math.round(k * 1000) / 1000 } },
+  };
 }
 
 // Listing screenshots: read the floor plan, photos and listing text into the valuation form's fields.
