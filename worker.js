@@ -1823,7 +1823,7 @@ async function handlePd(request, env, url, cors, ctx, testId) {
         const res = await fetch(API_URL, {
           method: "POST",
           headers: { "x-api-key": env.ANTHROPIC_API_KEY, "anthropic-version": API_VERSION, "content-type": "application/json" },
-          body: JSON.stringify({ model: env.MODEL || "claude-sonnet-5-5", max_tokens: 1500, system: surveyPrompt(LISTING_SYSTEM, env), messages: [{ role: "user", content: [
+          body: JSON.stringify({ model: env.MODEL || "claude-sonnet-5-5", max_tokens: 4000, system: surveyPrompt(LISTING_SYSTEM, env), messages: [{ role: "user", content: [
             ...images.map((im) => ({ type: "image", source: { type: "base64", media_type: im.media_type, data: im.data } })),
             { type: "text", text: `${images.length} screenshot(s) or photo(s) of one property are attached above. Read them and reply with the JSON only.` },
           ] }] }),
@@ -1831,7 +1831,10 @@ async function handlePd(request, env, url, cors, ctx, testId) {
         if (!res.ok) throw new Error("api " + res.status + " " + (await res.text()).slice(0, 200));
         const d = await res.json();
         const text = (d.content || []).filter((c) => c.type === "text").map((c) => c.text).join("\n");
-        const out = parseListingRead(text);
+        // 4 Dec 2026: the room ratings made replies longer than the old 1,500 limit, so the JSON was cut off
+        // ("no json") and the photos were lost. Limit raised; log why if it ever happens again.
+        let out;
+        try { out = parseListingRead(text); } catch (e) { throw new Error("no json (stop " + d.stop_reason + ", " + text.length + " chars)"); }
         assertNoLeak(out);
         // Shared photo survey (4 Dec 2026): if the Renovation Cost Estimate already read these exact photos,
         // use its room ratings and cosmetic cost; the condition comes from the ratings by the same rule.
