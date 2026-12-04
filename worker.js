@@ -99,10 +99,15 @@ export default {
       if (env.AVM_TEST_OPEN !== "1" || !env.USAGE) return json({ error: "Not found" }, 404, cors);
       return handleAvmTest(env, url, cors);
     }
+    if (request.method === "GET" && url.pathname.startsWith("/report/")) {
+      // Valuation report PDF. The link is signed, so only someone given it can open it.
+      if (!env.USAGE || !env.MEMBER_SECRET) return json({ error: "Not found" }, 404, cors);
+      return reportRoute(env, url);
+    }
     if (url.pathname.startsWith("/pd/")) {
       if (!originOk) return json({ error: "This website is not allowed to request valuations." }, 403, cors);
       if (!env.USAGE) return json({ error: "Valuations are not set up yet." }, 503, cors);
-      return handlePd(request, env, url, cors);
+      return handlePd(request, env, url, cors, ctx);
     }
     const isHmo = url.pathname === "/hmo-check";
     const isReno = url.pathname === "/reno-check";
@@ -1546,7 +1551,7 @@ function epcFacts(doc) {
   };
 }
 
-async function handlePd(request, env, url, cors) {
+async function handlePd(request, env, url, cors, ctx) {
   const who = await verifyMember(request, env);
   if (!who.ok) return json({ error: who.error }, who.status, cors);
   const id = who.id;
@@ -1748,6 +1753,8 @@ async function handlePd(request, env, url, cors) {
         await env.USAGE.put("pdrecent:" + id, JSON.stringify([item, ...recent.filter((r) => r.key !== cacheKey)].slice(0, 50)));
         await logValuation(env, id, item, out);
       }
+      // Downloadable PDF report with the comparable sales, also emailed to the member (REPORT_EMAIL).
+      try { out.report = await reportForValuation(env, ctx, url.origin, id, cacheKey, out); } catch (e) { console.error("report failed", e && e.message); }
       return json(out, 200, cors);
     }
     return json({ error: "Not found" }, 404, cors);
@@ -2005,8 +2012,11 @@ export function avmValue(input) {
   if (gdvEvidence < 3) refinanceConfidence = down(refinanceConfidence);
   // Same evidence as the GDV, one level lower when there are too few similar homes for sale to read demand.
   const resaleConfidence = mkt.listings >= 5 ? refinanceConfidence : down(refinanceConfidence);
-  const topComps = [...comps].sort((a, b) => b.w - a.w).slice(0, 8)
-    .map((c) => ({ address: c.address || null, date: c.date, price: c.price, sqft: c.sqf, type: c.t, miles: c.miles }));
+  const topComps = [...comps].sort((a, b) => b.w - a.w).slice(0, 12)
+    // band: where the sale sits among local sales (size-adjusted £ per sq ft): below the lower quarter
+    // = needs work, middle half = refreshed, top quarter = high-end (the same bands as the three values).
+    .map((c) => ({ address: c.address || null, date: c.date, price: c.price, sqft: c.sqf, type: c.t, miles: c.miles,
+      psf: Math.round(c.price / c.sqf), band: c.v < q25 ? "needs_work" : c.v > q75 ? "high_end" : "refreshed" }));
 
   return {
     ok: true,
@@ -4346,4 +4356,385 @@ async function adminUsersRoute(request, env, url, cors, who) {
     return json({ ok: true }, 200, cors);
   }
   return json({ error: "Not found" }, 404, cors);
+}
+
+// ---------------------------------------------------------------------------
+// Valuation report (4 Dec 2026, Vincent): a branded PDF with the three values, confidence, the
+// property details and the comparable sales behind the figures, so members have evidence to
+// support, or challenge, a valuation. Made after every Instant Valuation, downloadable from the
+// result card and emailed to the member.
+//
+//   GET /report/<id>.pdf?k=<signature>   The PDF (inline). &dl=1 downloads it. Kept REPORT_TTL.
+//
+// Settings:
+//   REPORT_EMAIL   var: unset or "api" sends the email through the GHL Conversations API
+//                  (the GHL_API_TOKEN private integration needs the conversations/message.write scope);
+//                  "tag" puts the link on the contact (field GHL_REPORT_FIELD_ID, or key vs_report_link)
+//                  and re-adds tag GHL_REPORT_TAG (default vs-report-ready) for a GHL workflow to send;
+//                  "off" sends nothing.
+//   REPORT_BCC     var, optional: email address(es), comma separated, that get a copy of every report email.
+//   REPORT_FROM    var, optional: the "from" address for the API email (else GHL's default for the location).
+// KV: report:<id> = the figures in the report; repmail:<member>:<valuation key> = sent today (one email per valuation a day).
+
+const REPORT_TTL = 400 * 86400;
+
+const RP_TYPE = { flat: "Flat or maisonette", terraced_house: "Terraced house", "semi-detached_house": "Semi-detached house", detached_house: "Detached house" };
+const RP_AGE = { pre_1914: "Before 1914", "1914_2000": "1914 to 2000", "2000_onwards": "2000 onwards" };
+const RP_FINISH = { very_high: "Very high spec", high: "High spec", average: "Average, in good order", below_average: "Below average, dated", unmodernised: "Needs full modernisation" };
+const RP_OUTDOOR = { none: "None", balcony_terrace: "Balcony or terrace", garden: "Garden", garden_very_large: "Large garden or plot (1 acre or more)" };
+const RP_BAND = { needs_work: "Needs work", refreshed: "Refreshed", high_end: "High-end" };
+const RP_CONF = { high: "High confidence", medium: "Medium confidence", low: "Low confidence" };
+
+async function reportSig(env, rid) {
+  return (await hmacHex(env.MEMBER_SECRET, "report." + rid)).slice(0, 32);
+}
+
+// The figures kept for one report (no member details beyond the id).
+export function reportRecord(out, rid, member, at) {
+  const a = out.avm && out.avm.ok ? out.avm : null;
+  const ev = (a && a.evidence) || {};
+  const comps = ((a && a.comparables) || out.comparables || []).slice(0, 12).map((c) => ({
+    address: c.address ? String(c.address).slice(0, 120) : null, date: c.date || null, price: c.price || null,
+    sqft: c.sqft || null, psf: c.psf || (c.price && c.sqft ? Math.round(c.price / c.sqft) : null),
+    band: c.band || null, miles: c.miles === null || c.miles === undefined ? null : Number(c.miles),
+  }));
+  const asking = ev.asking && ev.asking.price ? { price: ev.asking.price, source: ev.asking.source || null, used: ev.asking.used !== false } : null;
+  return {
+    v: 1, id: rid, at: at || new Date().toISOString(), member,
+    address: out.address || "", postcode: out.postcode, details: out.details || {},
+    saleValue: out.saleValue || null, confidence: out.confidence || null,
+    refinanceValue: out.refinanceConfidence ? out.refinanceValue : null, refinanceConfidence: out.refinanceConfidence || null,
+    resaleValue: out.resaleValue || null, resaleConfidence: out.resaleConfidence || null,
+    comps, asking,
+    bands: ev.bandsPsf || null, sales: ev.comparables || comps.length,
+    growth12m: ev.resaleMarket && ev.resaleMarket.growth12m !== undefined ? ev.resaleMarket.growth12m : null,
+  };
+}
+
+// Saves the report, starts the email, and answers the links for the result card.
+async function reportForValuation(env, ctx, origin, member, valKey, out) {
+  if (!env.MEMBER_SECRET) return null;
+  const rid = [...crypto.getRandomValues(new Uint8Array(10))].map((b) => b.toString(16).padStart(2, "0")).join("");
+  const rec = reportRecord(out, rid, member);
+  await env.USAGE.put("report:" + rid, JSON.stringify(rec), { expirationTtl: REPORT_TTL });
+  const url = `${origin}/report/${rid}.pdf?k=${await reportSig(env, rid)}`;
+  const mode = String(env.REPORT_EMAIL || "api").toLowerCase();
+  let emailing = false;
+  if (mode !== "off" && env.GHL_API_TOKEN) {
+    const m = await getMember(env, member);
+    const onceKey = `repmail:${member}:${valKey}`;
+    if (m && m.email && !(await env.USAGE.get(onceKey))) {
+      emailing = true;
+      await env.USAGE.put(onceKey, "1", { expirationTtl: 86400 });
+      const send = reportEmail(env, m, rec, url, mode).catch(async (e) => {
+        console.error("report email failed", e && e.message);
+        await env.USAGE.delete(onceKey).catch(() => {});
+      });
+      if (ctx && ctx.waitUntil) ctx.waitUntil(send); else await send;
+    }
+  }
+  return { id: rid, url, downloadUrl: url + "&dl=1", emailing };
+}
+
+function reportFileName(r) {
+  return "Valuation-report-" + String(r.postcode || "property").replace(/[^A-Za-z0-9]+/g, "") + ".pdf";
+}
+
+async function reportRoute(env, url) {
+  const m = /^\/report\/([a-f0-9]{20})\.pdf$/.exec(url.pathname);
+  if (!m) return json({ error: "Not found" }, 404, {});
+  if (!sameKey(url.searchParams.get("k") || "", await reportSig(env, m[1]))) return json({ error: "This report link is not valid." }, 403, {});
+  let r = null;
+  try { r = JSON.parse((await env.USAGE.get("report:" + m[1])) || "null"); } catch (e) {}
+  if (!r) return new Response("This report has expired. Please run the valuation again to make a new one.", { status: 404, headers: { "Content-Type": "text/plain; charset=utf-8" } });
+  const pdf = reportPdf(r);
+  return new Response(pdf, {
+    status: 200,
+    headers: {
+      "Content-Type": "application/pdf",
+      "Content-Disposition": `${url.searchParams.get("dl") === "1" ? "attachment" : "inline"}; filename="${reportFileName(r)}"`,
+      "Cache-Control": "private, max-age=3600",
+      "X-Robots-Tag": "noindex",
+    },
+  });
+}
+
+function rpMoney(x) { return x > 0 ? "£" + Math.round(x).toLocaleString("en-GB") : "-"; }
+function rpDate(iso, long) {
+  const d = new Date(iso);
+  if (isNaN(d)) return "-";
+  return d.toLocaleDateString("en-GB", long ? { day: "numeric", month: "long", year: "numeric", timeZone: "Europe/London" } : { month: "short", year: "numeric", timeZone: "UTC" });
+}
+function rpEsc(s) { return String(s == null ? "" : s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c])); }
+function rpTitle(r) { return r.address ? `${r.address}, ${r.postcode}` : r.postcode; }
+
+// The member's email: the three values and a link to the PDF (also attached).
+export function reportEmailHtml(r, url) {
+  const row = (label, v, c) => `<tr><td style="padding:10px 14px;border-bottom:1px solid #e3e8ea;color:#063F58;font-size:14px">${label}</td><td style="padding:10px 14px;border-bottom:1px solid #e3e8ea;text-align:right;font-size:18px;font-weight:700;color:#063F58">${rpMoney(v)}</td><td style="padding:10px 14px;border-bottom:1px solid #e3e8ea;color:#5b6b72;font-size:13px">${RP_CONF[c] || ""}</td></tr>`;
+  return `<div style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;max-width:600px;margin:0 auto;color:#1f2d33">
+<div style="background:#063F58;padding:20px 24px;border-bottom:4px solid #9FA725"><div style="color:#ffffff;font-size:13px;letter-spacing:1px;font-weight:700">VALUATION SECRETS</div><div style="color:#ffffff;font-size:22px;font-weight:700;margin-top:4px">Your Instant Valuation report</div></div>
+<div style="padding:22px 24px">
+<p style="font-size:15px;margin:0 0 6px">Here is your report for <b>${rpEsc(rpTitle(r))}</b>.</p>
+<p style="font-size:14px;color:#5b6b72;margin:0 0 16px">It shows the three values, how confident we are in each, and the comparable sales behind them, so you have evidence you can use to support, or even challenge, a valuation.</p>
+<table style="width:100%;border-collapse:collapse;border:1px solid #e3e8ea">${row("Value today", r.saleValue, r.confidence)}${r.refinanceValue ? row("Refinance value (GDV)", r.refinanceValue, r.refinanceConfidence) : ""}${r.resaleValue ? row("Resale value", r.resaleValue, r.resaleConfidence) : ""}</table>
+<p style="margin:22px 0"><a href="${rpEsc(url)}" style="background:#074F6E;color:#ffffff;text-decoration:none;font-weight:700;font-size:15px;padding:12px 20px;border-radius:6px;display:inline-block">Download your report (PDF)</a></p>
+<p style="font-size:13px;color:#5b6b72;margin:0 0 6px">The link works for 12 months. You can also find your valuations in your Valuation Secrets dashboard.</p>
+<p style="font-size:12px;color:#8a979c;margin:18px 0 0">Automated estimate, not a RICS valuation. Valuation Secrets is a trading name of Wealth Dragons UK Ltd.</p>
+</div></div>`;
+}
+
+async function reportEmail(env, m, r, url, mode) {
+  const cid = encodeURIComponent(m.id);
+  if (mode === "tag") {
+    const field = env.GHL_REPORT_FIELD_ID ? { id: env.GHL_REPORT_FIELD_ID } : { key: env.GHL_REPORT_FIELD_KEY || "vs_report_link" };
+    const tag = env.GHL_REPORT_TAG || "vs-report-ready";
+    await ghl(env, "PUT", `/contacts/${cid}`, { customFields: [{ ...field, field_value: url }] });
+    await ghl(env, "DELETE", `/contacts/${cid}/tags`, { tags: [tag] }).catch(() => {});
+    await ghl(env, "POST", `/contacts/${cid}/tags`, { tags: [tag] });
+    return;
+  }
+  const bcc = String(env.REPORT_BCC || "").split(",").map((s) => cleanEmail(s)).filter(Boolean);
+  const body = {
+    type: "Email", contactId: m.id,
+    subject: `Your Instant Valuation report: ${rpTitle(r)}`.slice(0, 150),
+    html: reportEmailHtml(r, url),
+    attachments: [url],
+  };
+  if (bcc.length) body.emailBcc = bcc;
+  if (env.REPORT_FROM) body.emailFrom = env.REPORT_FROM;
+  await ghl(env, "POST", "/conversations/messages", body);
+}
+
+// --- A small PDF writer (A4, the PDF's own Helvetica, so no font files and no outside fonts) ---
+const RP_W = {
+  F1: [278,278,355,556,556,889,667,191,333,333,389,584,278,333,278,278,556,556,556,556,556,556,556,556,556,556,278,278,584,584,584,556,1015,667,667,722,722,667,611,778,722,278,500,667,556,833,722,778,667,778,722,667,611,722,667,944,667,667,611,278,278,278,469,556,333,556,556,500,556,556,278,556,556,222,222,500,222,833,556,556,556,556,333,500,278,556,500,722,500,500,500,334,260,334,584],
+  F2: [278,333,474,556,556,889,722,238,333,333,389,584,278,333,278,278,556,556,556,556,556,556,556,556,556,556,333,333,584,584,584,611,975,722,722,722,722,667,611,778,722,278,556,722,611,833,722,778,667,778,722,667,611,722,667,944,667,667,611,333,278,333,584,556,333,556,611,556,611,556,333,611,611,278,278,556,278,889,611,611,611,611,389,556,333,611,556,778,556,556,500,389,280,389,584],
+};
+// Text as WinAnsi bytes (one char per byte): £ and the middle dot kept, curly quotes and dashes made plain.
+function rpAnsi(s) {
+  return String(s == null ? "" : s)
+    .replace(/[‘’]/g, "'").replace(/[“”]/g, '"').replace(/[–—]/g, "-").replace(/ /g, " ")
+    .replace(/[^\x20-\x7E£·]/g, "?");
+}
+function rpWidth(s, font, size) {
+  const w = RP_W[font];
+  let t = 0;
+  for (const ch of rpAnsi(s)) { const c = ch.charCodeAt(0); t += c >= 32 && c <= 126 ? w[c - 32] : c === 0xa3 ? 556 : 278; }
+  return (t * size) / 1000;
+}
+function rpWrap(s, font, size, width) {
+  const lines = [];
+  for (const para of String(s).split("\n")) {
+    let line = "";
+    for (const word of para.split(/\s+/).filter(Boolean)) {
+      const tryLine = line ? line + " " + word : word;
+      if (rpWidth(tryLine, font, size) <= width || !line) line = tryLine;
+      else { lines.push(line); line = word; }
+    }
+    lines.push(line);
+  }
+  return lines;
+}
+function rpFit(s, font, size, width) {
+  s = rpAnsi(s);
+  if (rpWidth(s, font, size) <= width) return s;
+  while (s.length > 1 && rpWidth(s + "...", font, size) > width) s = s.slice(0, -1);
+  return s.trimEnd() + "...";
+}
+function rpHex(h) { const n = parseInt(h.slice(1), 16); return [(n >> 16) / 255, ((n >> 8) & 255) / 255, (n & 255) / 255].map((x) => x.toFixed(3)).join(" "); }
+
+const RP_C = { olive: "#9FA725", teal: "#074F6E", deep: "#063F58", ink: "#1F2D33", grey: "#5B6B72", light: "#8A979C", line: "#D9E1E4", tint: "#F2F6F7", white: "#FFFFFF" };
+
+class RpDoc {
+  constructor() { this.pages = []; this.page(); }
+  page() { this.ops = []; this.pages.push(this.ops); this.y = 0; }
+  fill(x, y, w, h, col) { this.ops.push(`${rpHex(col)} rg ${x.toFixed(2)} ${(842 - y - h).toFixed(2)} ${w.toFixed(2)} ${h.toFixed(2)} re f`); }
+  stroke(x, y, w, h, col, lw = 0.75) { this.ops.push(`${rpHex(col)} RG ${lw} w ${x.toFixed(2)} ${(842 - y - h).toFixed(2)} ${w.toFixed(2)} ${h.toFixed(2)} re S`); }
+  line(x1, y1, x2, y2, col, lw = 0.75) { this.ops.push(`${rpHex(col)} RG ${lw} w ${x1.toFixed(2)} ${(842 - y1).toFixed(2)} m ${x2.toFixed(2)} ${(842 - y2).toFixed(2)} l S`); }
+  // y is the baseline, measured from the top of the page. align: left | right | center (x is that edge or the centre).
+  text(s, x, y, { font = "F1", size = 10, col = RP_C.ink, align = "left" } = {}) {
+    const t = rpAnsi(s);
+    const w = rpWidth(t, font, size);
+    const x0 = align === "right" ? x - w : align === "center" ? x - w / 2 : x;
+    const esc = t.replace(/\\/g, "\\\\").replace(/\(/g, "\\(").replace(/\)/g, "\\)");
+    this.ops.push(`BT /${font} ${size} Tf ${rpHex(col)} rg ${x0.toFixed(2)} ${(842 - y).toFixed(2)} Td (${esc}) Tj ET`);
+  }
+  para(s, x, y, width, opts = {}) {
+    const lh = opts.lh || (opts.size || 10) * 1.4;
+    const lines = rpWrap(s, opts.font || "F1", opts.size || 10, width);
+    lines.forEach((l, i) => this.text(l, x, y + i * lh, opts));
+    return y + lines.length * lh;
+  }
+  bytes() {
+    const objs = [];
+    const add = (s) => { objs.push(s); return objs.length; };
+    add("<< /Type /Catalog /Pages 2 0 R >>");
+    add(""); // pages, filled in below
+    const f1 = add("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>");
+    const f2 = add("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>");
+    const kids = [];
+    for (const ops of this.pages) {
+      const stream = ops.join("\n");
+      const c = add(`<< /Length ${stream.length} >>\nstream\n${stream}\nendstream`);
+      kids.push(add(`<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 ${f1} 0 R /F2 ${f2} 0 R >> >> /Contents ${c} 0 R >>`));
+    }
+    objs[1] = `<< /Type /Pages /Kids [${kids.map((k) => k + " 0 R").join(" ")}] /Count ${kids.length} >>`;
+    let out = "%PDF-1.4\n%\xE2\xE3\xCF\xD3\n";
+    const offs = [];
+    objs.forEach((o, i) => { offs.push(out.length); out += `${i + 1} 0 obj\n${o}\nendobj\n`; });
+    const xref = out.length;
+    out += `xref\n0 ${objs.length + 1}\n0000000000 65535 f \n` + offs.map((o) => String(o).padStart(10, "0") + " 00000 n \n").join("");
+    out += `trailer\n<< /Size ${objs.length + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`;
+    const b = new Uint8Array(out.length);
+    for (let i = 0; i < out.length; i++) b[i] = out.charCodeAt(i) & 255;
+    return b;
+  }
+}
+
+export function reportPdf(r) {
+  const d = new RpDoc();
+  const L = 40, R = 555, W = R - L;
+  const made = rpDate(r.at, true);
+  const header = (first) => {
+    d.fill(0, 0, 595, first ? 92 : 46, RP_C.deep);
+    d.fill(0, first ? 92 : 46, 595, 4, RP_C.olive);
+    if (first) {
+      d.text("VALUATION SECRETS", L, 34, { font: "F2", size: 10, col: RP_C.olive });
+      d.text("Instant Valuation report", L, 64, { font: "F2", size: 22, col: RP_C.white });
+      d.text(made, R, 34, { size: 9.5, col: RP_C.white, align: "right" });
+      d.text("Ref " + String(r.id || "").slice(0, 8).toUpperCase(), R, 64, { size: 9, col: "#C9D6DB", align: "right" });
+      d.y = 124;
+    } else {
+      d.text("VALUATION SECRETS", L, 28, { font: "F2", size: 9, col: RP_C.olive });
+      d.text("Instant Valuation report · " + rpFit(rpTitle(r), "F1", 9, 300), R, 28, { size: 9, col: RP_C.white, align: "right" });
+      d.y = 74;
+    }
+  };
+  const need = (h) => { if (d.y + h > 770) { d.page(); header(false); } };
+  const heading = (s) => { need(40); d.text(s, L, d.y + 12, { font: "F2", size: 13, col: RP_C.deep }); d.line(L, d.y + 19, R, d.y + 19, RP_C.line); d.y += 32; };
+
+  header(true);
+  // Property
+  d.y = d.para(r.address || r.postcode, L, d.y + 4, W, { font: "F2", size: 16, col: RP_C.teal, lh: 20 });
+  if (r.address) { d.text(r.postcode, L, d.y + 2, { size: 11, col: RP_C.grey }); d.y += 16; }
+  d.y += 8;
+  const det = r.details || {};
+  const facts = [
+    ["Property type", RP_TYPE[det.property_type] || "-"], ["Floor area", det.internal_area ? det.internal_area.toLocaleString("en-GB") + " sq ft" : "-"],
+    ["Bedrooms", det.bedrooms ?? "-"], ["Bathrooms", det.bathrooms ?? "-"],
+    ["Built", RP_AGE[det.construction_date] || "-"], ["Condition today", RP_FINISH[det.finish_quality] || "-"],
+    ["Outdoor space", RP_OUTDOOR[det.outdoor_space] || "-"], ["Off-street parking", det.off_street_parking === undefined ? "-" : det.off_street_parking ? det.off_street_parking + (det.off_street_parking === 1 ? " space" : " spaces") : "None"],
+  ];
+  if (r.asking && r.asking.used) facts.push(["Asking price", rpMoney(r.asking.price) + (r.asking.source === "listing" ? " (on the market now)" : " (seller's price)")]);
+  const colW = W / 2;
+  facts.forEach((f, i) => {
+    const x = L + (i % 2) * colW, y = d.y + Math.floor(i / 2) * 17;
+    d.text(f[0], x, y + 10, { size: 9, col: RP_C.grey });
+    d.text(rpFit(String(f[1]), "F2", 9.5, colW - 110), x + 100, y + 10, { font: "F2", size: 9.5, col: RP_C.ink });
+  });
+  d.y += Math.ceil(facts.length / 2) * 17 + 14;
+
+  // The three values
+  heading("The three values");
+  const vals = [
+    ["Value today", r.saleValue, r.confidence, "What the home is worth now, in its current condition."],
+    ["Refinance value (GDV)", r.refinanceValue, r.refinanceConfidence, "What it should be worth after a cosmetic refresh. The figure to use when planning a refinance."],
+    ["Resale value", r.resaleValue, r.resaleConfidence, "The realistic price once refreshed and back on the market, allowing for local trends and demand."],
+  ].filter((v) => v[1] > 0);
+  const gap = 12, bw = (W - gap * (vals.length - 1)) / vals.length, bh = 112;
+  vals.forEach((v, i) => {
+    const x = L + i * (bw + gap), y = d.y;
+    d.fill(x, y, bw, bh, RP_C.tint);
+    d.fill(x, y, bw, 4, RP_C.olive);
+    d.text(v[0], x + 12, y + 22, { font: "F2", size: 9.5, col: RP_C.teal });
+    d.text(rpMoney(v[1]), x + 12, y + 48, { font: "F2", size: 20, col: RP_C.deep });
+    if (v[2]) {
+      const c = v[2] === "high" ? RP_C.olive : v[2] === "medium" ? "#C99A1E" : "#B5533C";
+      d.fill(x + 12, y + 57, 7, 7, c);
+      d.text(RP_CONF[v[2]] || "", x + 24, y + 64, { font: "F2", size: 8.5, col: RP_C.ink });
+    }
+    d.para(v[3], x + 12, y + 80, bw - 24, { size: 7.8, col: RP_C.grey, lh: 10 });
+  });
+  d.y += bh + 12;
+  d.y = d.para("Use these figures in your deal unless you have stronger evidence, such as a recent sale of a similar refurbished home nearby. Your refinance value (GDV) is deliberately cautious: it is based on the lower end of what similar refreshed homes nearby have sold for.", L, d.y + 8, W, { size: 9, col: RP_C.grey, lh: 12.5 }) + 14;
+
+  // Comparable sales
+  heading("Comparable sales used");
+  d.y = d.para("Completed sales from HM Land Registry, matched to floor areas from energy certificates. The sales that count most are listed first: similar homes, nearby and recent. The condition band shows where each sale sits among local sales by price per sq ft.", L, d.y, W, { size: 8.8, col: RP_C.grey, lh: 12 }) + 8;
+  const cols = [
+    { t: "Address", w: 158 }, { t: "Sold", w: 50 }, { t: "Price", w: 62, r: 1 }, { t: "Floor area", w: 60, r: 1 },
+    { t: "£ per sq ft", w: 56, r: 1 }, { t: "Condition band", w: 74, l: 12 }, { t: "Distance", w: 49, r: 1 },
+  ];
+  const tableHead = () => {
+    d.fill(L, d.y, W, 18, RP_C.teal);
+    let x = L + 6;
+    for (const c of cols) { d.text(c.t, c.r ? x + c.w - 6 : x + (c.l || 0), d.y + 12.5, { font: "F2", size: 8, col: RP_C.white, align: c.r ? "right" : "left" }); x += c.w; }
+    d.y += 18;
+  };
+  const comps = r.comps || [];
+  if (!comps.length) {
+    d.y = d.para("No comparable sales were kept with this valuation.", L, d.y + 10, W, { size: 9.5 }) + 6;
+  } else {
+    tableHead();
+    comps.forEach((c, i) => {
+      if (d.y + 17 > 770) { d.page(); header(false); tableHead(); }
+      if (i % 2) d.fill(L, d.y, W, 17, RP_C.tint);
+      const cells = [
+        c.address || "Nearby sale", rpDate(c.date), rpMoney(c.price), c.sqft ? Math.round(c.sqft).toLocaleString("en-GB") + " sq ft" : "-",
+        c.psf ? rpMoney(c.psf) : "-", RP_BAND[c.band] || "-", c.miles === null || !isFinite(c.miles) ? "-" : (c.miles < 0.1 ? "<0.1" : c.miles.toFixed(1)) + " miles",
+      ];
+      let x = L + 6;
+      cells.forEach((v, j) => {
+        const c2 = cols[j];
+        const s = j === 0 ? rpFit(v, "F1", 8.3, c2.w - 8) : String(v);
+        d.text(s, c2.r ? x + c2.w - 6 : x + (c2.l || 0), d.y + 11.8, { size: 8.3, col: RP_C.ink, align: c2.r ? "right" : "left" });
+        x += c2.w;
+      });
+      d.y += 17;
+    });
+    d.line(L, d.y, R, d.y, RP_C.line);
+    d.y += 12;
+  }
+  const b = r.bands;
+  if (b && b.needsWork && b.cosmetic && b.highEnd) {
+    need(30);
+    d.y = d.para(`Typical price per sq ft for similar homes nearby, brought up to date: needs work ${rpMoney(b.needsWork)}, refreshed ${rpMoney(b.cosmetic)}, high-end ${rpMoney(b.highEnd)}.` + (r.sales ? ` Based on ${r.sales} sales.` : ""), L, d.y + 4, W, { size: 8.8, col: RP_C.grey, lh: 12 }) + 10;
+  }
+
+  // Method
+  heading("How we worked it out");
+  const method = [
+    ["Sold prices", "Real completed sales from HM Land Registry, matched to floor areas from energy certificates. Similar homes nearby and recent sales count most, and the home's own last sale is brought up to date."],
+    ["Condition", "We group local sales into needs work, refreshed and high-end. The condition chosen for this home, or read from its listing screenshots, sets where it sits today."],
+    ["Asking price", "If the home is on the market, its asking price is taken into account, or the seller's asking price when one was entered. It guides the figure but never replaces the sales evidence."],
+    ["The market", "Local price trends, time on the market, the share of homes under offer and recent price cuts shape the resale value."],
+  ];
+  for (const [t, s] of method) {
+    const lines = rpWrap(s, "F1", 9, W - 100);
+    need(lines.length * 12.5 + 8);
+    d.text(t, L, d.y + 9, { font: "F2", size: 9, col: RP_C.teal });
+    d.y = d.para(s, L + 100, d.y + 9, W - 100, { size: 9, lh: 12.5 }) + 6;
+  }
+  heading("What the confidence levels mean");
+  const conf = [
+    ["High", "Plenty of recent sales of similar homes nearby, and they agree closely."],
+    ["Medium", "Fewer similar sales, or their prices vary more."],
+    ["Low", "Limited or mixed evidence, for example few similar homes, an unusual floor area, or sources that disagree. Look closely at the comparable sales in this report."],
+  ];
+  for (const [t, s] of conf) {
+    need(30);
+    d.text(t, L, d.y + 9, { font: "F2", size: 9, col: RP_C.teal });
+    d.y = d.para(s, L + 100, d.y + 9, W - 100, { size: 9, lh: 12.5 }) + 6;
+  }
+
+  // Footer on every page
+  const n = d.pages.length;
+  d.pages.forEach((ops, i) => {
+    d.ops = ops;
+    d.line(L, 790, R, 790, RP_C.line);
+    d.text("Automated estimate, not a RICS valuation. Based on sales and market data available on " + made + ".", L, 804, { size: 7.8, col: RP_C.grey });
+    d.text("Valuation Secrets is a trading name of Wealth Dragons UK Ltd. valuationsecrets.co.uk", L, 816, { size: 7.8, col: RP_C.light });
+    d.text(`Page ${i + 1} of ${n}`, R, 816, { size: 7.8, col: RP_C.light, align: "right" });
+  });
+  return d.bytes();
 }

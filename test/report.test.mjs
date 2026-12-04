@@ -1,0 +1,49 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { reportPdf, reportRecord, reportEmailHtml } from "../worker.js";
+
+const out = {
+  postcode: "LS6 3HN", address: "10 Bennett Road",
+  details: { property_type: "terraced_house", construction_date: "pre_1914", internal_area: 1604, bedrooms: 4, bathrooms: 2, finish_quality: "average", outdoor_space: "garden", off_street_parking: 1 },
+  saleValue: 395000, confidence: "medium", refinanceValue: 430000, refinanceConfidence: "high", resaleValue: 445000, resaleConfidence: "low",
+  avm: { ok: true, comparables: [{ address: "14 Bennett Road (Smith's) \\ test", date: "2025-03-01", price: 280000, sqft: 1000, miles: 0.2, psf: 280, band: "refreshed" }], evidence: { comparables: 40, bandsPsf: { needsWork: 230, cosmetic: 268, highEnd: 309 } } },
+};
+
+test("report record keeps the three values and the comparables", () => {
+  const r = reportRecord(out, "a".repeat(20), "m1", "2026-12-04T10:00:00Z");
+  assert.equal(r.saleValue, 395000);
+  assert.equal(r.refinanceValue, 430000);
+  assert.equal(r.comps.length, 1);
+  assert.equal(r.comps[0].band, "refreshed");
+});
+
+test("report PDF is a valid PDF with a correct cross-reference table", () => {
+  const r = reportRecord(out, "a".repeat(20), "m1", "2026-12-04T10:00:00Z");
+  const b = reportPdf(r);
+  const s = Array.from(b, (c) => String.fromCharCode(c)).join("");
+  assert.ok(s.startsWith("%PDF-1.4"));
+  assert.ok(s.trimEnd().endsWith("%%EOF"));
+  const xref = Number(/startxref\n(\d+)/.exec(s)[1]);
+  assert.equal(s.slice(xref, xref + 4), "xref");
+  // every object offset points at "n 0 obj"
+  const offs = [...s.slice(xref).matchAll(/^(\d{10}) 00000 n $/gm)].map((m) => Number(m[1]));
+  offs.forEach((o, i) => assert.ok(s.slice(o).startsWith(`${i + 1} 0 obj`)));
+  // stream lengths match
+  for (const m of s.matchAll(/<< \/Length (\d+) >>\nstream\n/g)) {
+    const start = m.index + m[0].length;
+    assert.equal(s.slice(start + Number(m[1]), start + Number(m[1]) + 10), "\nendstream");
+  }
+  assert.ok(s.includes("\\(Smith's\\)"), "brackets escaped");
+  assert.ok(s.includes("\xA3395,000"), "pound sign in WinAnsi");
+  assert.ok(s.includes("not a RICS valuation"));
+  for (const bad of [/claude/i, /anthropic/i, /hometrack/i, /auction/i, /\bEIG\b/, /—/]) assert.ok(!bad.test(s), String(bad));
+});
+
+test("report email has the values, the link and the disclaimer, and no banned words", () => {
+  const r = reportRecord(out, "a".repeat(20), "m1");
+  const h = reportEmailHtml(r, "https://w/report/x.pdf?k=1");
+  assert.ok(h.includes("£395,000") && h.includes("£430,000") && h.includes("£445,000"));
+  assert.ok(h.includes("https://w/report/x.pdf?k=1"));
+  assert.ok(h.includes("not a RICS valuation"));
+  for (const bad of [/claude/i, /anthropic/i, /hometrack/i, /auction/i, /\bEIG\b/, /—/, /surveyor/i]) assert.ok(!bad.test(h), String(bad));
+});

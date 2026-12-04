@@ -92,3 +92,29 @@ test("/avm-test is off unless AVM_TEST_OPEN=1, and returns no addresses", async 
   const s = await res.json();
   assert.equal(s.areas.length, 1);
 });
+
+test("/pd/value makes a signed PDF report and emails it to the member once", async () => {
+  const env = { USAGE: kv(), PROPERTYDATA_API_KEY: "x", ALLOWED_ORIGINS: "https://valuationsecrets.co.uk", MEMBER_SECRET: "s".repeat(40), AVM_ENABLED: "1", GHL_API_TOKEN: "pit", REPORT_BCC: "boss@example.com" };
+  env.USAGE._m.set("member:member1", JSON.stringify({ id: "member1", email: "m@example.com", plan: "pro", status: "active" }));
+  const tok = await memberToken(env);
+  const body = JSON.stringify({ postcode: "LS6 3HN", address: "10 Bennett Road", propertyType: "terraced_house", constructionDate: "pre_1914", internalAreaSqft: 1000, bedrooms: 3, bathrooms: 1, finishQuality: "average", outdoorSpace: "garden", parking: 0 });
+  const value = async () => (await worker.fetch(new Request("https://w/pd/value", { method: "POST", headers: { Origin: "https://valuationsecrets.co.uk", "X-Member-Token": tok, "content-type": "application/json" }, body }), env, {})).json();
+  const before = calls.length;
+  const d = await value();
+  assert.ok(d.report && d.report.url.startsWith("https://w/report/") && d.report.emailing, JSON.stringify(d.report));
+  const ghlSends = calls.slice(before).filter((c) => c.includes("/conversations/messages"));
+  assert.equal(ghlSends.length, 1);
+  // The PDF opens with the signed link, not without it.
+  const pdf = await worker.fetch(new Request(d.report.downloadUrl), env, {});
+  assert.equal(pdf.status, 200);
+  assert.equal(pdf.headers.get("Content-Type"), "application/pdf");
+  assert.match(pdf.headers.get("Content-Disposition"), /^attachment; filename="Valuation-report-LS63HN\.pdf"/);
+  const bytes = new Uint8Array(await pdf.arrayBuffer());
+  assert.equal(String.fromCharCode(...bytes.slice(0, 5)), "%PDF-");
+  const bad = await worker.fetch(new Request(d.report.url.replace(/k=.*/, "k=" + "0".repeat(32))), env, {});
+  assert.equal(bad.status, 403);
+  // The same valuation again the same day: a new report link, but no second email.
+  const d2 = await value();
+  assert.ok(d2.report && !d2.report.emailing);
+  assert.equal(calls.slice(before).filter((c) => c.includes("/conversations/messages")).length, 1);
+});
