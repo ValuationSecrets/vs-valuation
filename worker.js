@@ -1876,6 +1876,7 @@ async function handlePd(request, env, url, cors, ctx) {
         applyTenure(out, { tenure, tenureSource, leaseYears: int(b.leaseYears, 1, 999), groundRent: int(b.groundRent, 0, 100000), endTerrace: b.endTerrace === true || b.endTerrace === "1" || b.builtForm === "end", type: p.property_type });
       } catch (e) { console.error("tenure failed", e && e.message); }
       avmGdvFloor(out);
+      if (env.AVM_EXPLAIN === "1") { try { out.explain = avmExplain(out); } catch (e) {} }
       if (!repeat) {
         const item = { key: cacheKey, at: new Date().toISOString(), postcode: pc, address, saleValue: out.saleValue, refinanceValue: out.refinanceValue, low, high };
         await env.USAGE.put("pdrecent:" + id, JSON.stringify([item, ...recent.filter((r) => r.key !== cacheKey)].slice(0, 50)));
@@ -2317,12 +2318,12 @@ export function avmValueV2(input) {
   // (5 years by default) brought up to date. Neighbouring streets can sell for half as much again per sq ft, so the street's own
   // sales say most about its level. Weight grows with the number of sales (full weight from 5).
   const sw = input.streetWeight > 0 ? input.streetWeight : 0;
-  let streetValue = null, streetN = 0, compBeforeStreet = null, streetList = [];
+  let streetValue = null, streetN = 0, compBeforeStreet = null, streetList = [], streetExcluded = 0, streetW = 0;
   if (sw && street) {
     const pool = (input.streetSales || input.sold || []).filter((r) => {
       const d = new Date(r.date), price = Number(r.price);
       if (!(price > 10000) || isNaN(d) || d >= asOf || avmMonthsBetween(d, asOf) > (input.streetMonths || 60)) return false;
-      if (r.cat === "B" || (r.source !== undefined && !avmStandard(r))) return false;
+      if (r.cat === "B" || (r.source !== undefined && !avmStandard(r))) { if (avmStreetKey(r.address) === street && !(r.type && avmType(r.type) && avmType(r.type) !== subject.type)) streetExcluded++; return false; }
       if (s0.exclude && r.address && String(r.address).toLowerCase() === String(s0.exclude).toLowerCase()) return false;
       if (r.type && avmType(r.type) && avmType(r.type) !== subject.type) return false;
       return avmStreetKey(r.address) === street && (!pc || !avmPostcodeOf(r.address) || avmPostcodeOf(r.address).split(" ")[0] === pc.split(" ")[0]);
@@ -2340,6 +2341,7 @@ export function avmValueV2(input) {
       // Targeted rule (being tested): several street sales that clearly disagree with the wider area count for more.
       if (input.streetStrongWeight > 0 && streetN >= (input.streetStrongN || 4) && Math.abs(Math.log(streetValue * cal / compValue)) > (input.streetStrongGap ?? 0.15)) ws = Math.max(ws, input.streetStrongWeight);
       compValue = compValue * (1 - ws) + streetValue * cal * ws;
+      streetW = ws;
     }
   }
   if (lastValue && Math.abs(lastValue / compValue - 1) > 0.4) lastWeight /= 2; // probably changed a lot since (extension, refurb or ruin)
@@ -2354,7 +2356,7 @@ export function avmValueV2(input) {
       floorArea: fa, comparables: comps.length, nearMiles: (() => { const m = comps.filter((c) => c.t === subject.type && c.miles !== null).map((c) => c.miles).sort((a, b) => a - b); return m.length >= 5 ? Math.round(m[4] * 1000) / 1000 : null; })(), likeForLike: likeSet.length, mixedTypes: mixed, street, streetList: streetValue ? streetList : [],
       topComps: (() => { const ps = comps.map((c) => c.price / c.sqf).sort((a, b) => a - b); const q = (x) => ps[Math.min(ps.length - 1, Math.floor(x * ps.length))];
         return [...comps].sort((a, b) => b.w - a.w).slice(0, 12).map((c) => { const psf = c.price / c.sqf; return { address: c.address || null, date: c.date, price: c.price, sqft: c.sqf, type: c.t, miles: c.miles, psf: Math.round(psf), band: psf < q(0.25) ? "needs_work" : psf > q(0.75) ? "high_end" : "refreshed" }; }); })(),
-      streetValue: avmRound(streetValue), streetSales: streetN, compBeforeStreet: avmRound(compBeforeStreet),
+      streetValue: avmRound(streetValue), streetValueCal: avmRound(streetValue ? streetValue * cal : null), streetW: Math.round(streetW * 100) / 100, streetExcluded: streetValue ? streetExcluded : 0, streetName: streetValue ? street : null, streetSales: streetN, compBeforeStreet: avmRound(compBeforeStreet),
     },
   };
 }
@@ -2940,6 +2942,42 @@ export function applyTenure(out, t) {
   out.tenure.notes = notes;
   return out;
 }
+// "How we got this figure" (Vincent, 4 Dec 2026: "you need this explanation for our users"). Plain steps from the
+// evidence to the figures, for the card and the PDF. Lines that don't apply are left out.
+export function avmExplain(out) {
+  const a = out && out.avm;
+  if (!a || !a.ok || !(out.saleValue > 0)) return null;
+  const ev = a.evidence || {}, v2 = ev.v2 || {}, x = v2.explain || {};
+  const k = (n) => "£" + (Math.round(n / 1000) * 1000).toLocaleString("en-GB");
+  const title = (st) => String(st || "").replace(/\b\w/g, (m) => m.toUpperCase());
+  const lines = [];
+  const size = x.sqft ? ` for a home of ${Number(x.sqft).toLocaleString("en-GB")} sq ft` : " for a home this size";
+  if (x.nearby) lines.push(`Similar homes sold nearby, weighted towards the closest and most recent, point to about ${k(x.nearby)}${size}.`);
+  if (x.street && x.streetN) {
+    lines.push(`${x.streetN} recent sale${x.streetN === 1 ? "" : "s"} on ${title(x.streetName) || "this street"} point to about ${k(x.street)} in today's prices.`);
+    if (x.streetW > 0 && x.blended) lines.push(`We give this street's own sales ${Math.round(x.streetW * 100)}% of the weight, which brings it to about ${k(x.blended)}.`);
+  }
+  if (x.lastValue && x.lastWeight > 0) lines.push(`This home's own last sale, brought up to today's prices (about ${k(x.lastValue)}), counts for ${Math.round(x.lastWeight * 100)}% of the figure.`);
+  if (ev.asking && ev.asking.used) lines.push(`The asking price is taken into account too, as homes usually sell a little below it.`);
+  const fin = out.details && out.details.finish_quality;
+  const finName = { unmodernised: "needs full modernisation", below_average: "below average, needs some work", average: "average", high: "high, recently refurbished", very_high: "very high, high-end finish" }[fin];
+  if (finName) lines.unshift(`Condition: ${finName}, ${out.conditionSource === "screenshots" || out.conditionSource === "photos" ? "read from your photos" : "as you chose"}.`);
+  if (ev.condCapped) lines.push("Valued below the typical sale price because few nearby sales were of homes needing this much work.");
+  for (const n of (out.tenure && out.tenure.notes) || []) lines.push(n);
+  if (x.excluded > 0) lines.push(`Not used: ${x.excluded} sale${x.excluded === 1 ? "" : "s"} on this street that Land Registry marks as non-standard, such as repossessions or sales to companies.`);
+  if (out.refinanceValue > 0 && Math.abs(out.refinanceValue - out.saleValue) < 500 && (fin === "average" || fin === "high" || fin === "very_high")) lines.push("Refinance value is the same as today's value because this home was valued as already in average condition, so a cosmetic refresh adds little. If it needs work, choose Needs work or add photos and today's value will come down.");
+  const m = ev.resaleMarket || {};
+  if (out.resaleValue > 0 && out.refinanceValue > 0 && out.resaleValue < out.refinanceValue - 500) {
+    const why = [];
+    if (m.trend < -0.003) why.push("prices nearby easing");
+    if (m.demand < -0.003) why.push("similar homes taking longer to sell");
+    lines.push(`Resale value is a little lower because it allows for ${why.length ? why.join(" and ") : "local prices and demand"} over the time to refresh and sell.`);
+  } else if (out.resaleValue > out.refinanceValue + 500 && out.refinanceValue > 0) {
+    lines.push("Resale value is a little higher because prices nearby are rising and similar homes are selling well.");
+  }
+  return { title: `How we got ${k(out.saleValue)}`, lines: lines.slice(0, 9) };
+}
+
 // Plain reasons behind every confidence level, for the member (Vincent, 4 Dec 2026): a short line on the evidence,
 // then what (if anything) held the confidence back.
 export function avmLowReasons(a, asOf) {
@@ -3305,7 +3343,7 @@ export function avmApplyV2(a, v1Mid, w, type, opts = {}) {
     asIsValue: r(a.asIsValue), low: r(a.low), high: r(a.high),
     refinanceValue: r(a.refinanceValue), refinanceRange: a.refinanceRange.map(r),
     resaleValue: r(a.resaleValue), resaleRange: a.resaleRange.map(r),
-    evidence: { ...a.evidence, v2: { value: w.value, factor: Math.round(k * 1000) / 1000, lastSale: w.parts.lastValue, lastWeight: w.parts.lastWeight, floorArea: w.parts.floorArea, street: w.parts.streetSales ? { n: w.parts.streetSales, value: w.parts.streetValue, vsComp: w.parts.streetValue && w.parts.compBeforeStreet ? Math.round(Math.log(w.parts.streetValue / w.parts.compBeforeStreet) * 1000) / 1000 : null } : null, comparables: w.parts.comparables, national: w.parts.national || null } },
+    evidence: { ...a.evidence, v2: { value: w.value, factor: Math.round(k * 1000) / 1000, lastSale: w.parts.lastValue, lastWeight: w.parts.lastWeight, floorArea: w.parts.floorArea, explain: { nearby: w.parts.compBeforeStreet || null, street: w.parts.streetValueCal || null, streetN: w.parts.streetSales || 0, streetW: w.parts.streetW || 0, streetName: w.parts.streetName || null, excluded: w.parts.streetExcluded || 0, blended: w.parts.compValue || null, lastValue: w.parts.lastValue || null, lastWeight: w.parts.lastWeight || 0, sqft: w.parts.floorArea && w.parts.floorArea.sqft }, street: w.parts.streetSales ? { n: w.parts.streetSales, value: w.parts.streetValue, vsComp: w.parts.streetValue && w.parts.compBeforeStreet ? Math.round(Math.log(w.parts.streetValue / w.parts.compBeforeStreet) * 1000) / 1000 : null } : null, comparables: w.parts.comparables, national: w.parts.national || null } },
   };
 }
 
@@ -5033,6 +5071,7 @@ export function reportRecord(out, rid, member, at) {
     resaleValue: out.resaleValue || null, resaleConfidence: out.resaleConfidence || null,
     comps, asking,
     reasons: (out.confidenceReasons || (a && a.reasons) || []).filter((x) => typeof x === "string").slice(0, 6).map((x) => x.slice(0, 300)),
+    explain: out.explain && Array.isArray(out.explain.lines) ? { title: String(out.explain.title || "").slice(0, 80), lines: out.explain.lines.filter((x) => typeof x === "string").slice(0, 10).map((x) => x.slice(0, 300)) } : null,
     psfQuartiles: ev.psfQuartiles || null, sales: ev.comparables || comps.length,
     growth12m: ev.resaleMarket && ev.resaleMarket.growth12m !== undefined ? ev.resaleMarket.growth12m : null,
   };
@@ -5294,6 +5333,18 @@ export function reportPdf(r) {
   });
   d.y += bh + 12;
   d.y = d.para("Use these figures in your deal unless you have stronger evidence, such as a recent sale of a similar refurbished home nearby. Your refinance value (GDV) is deliberately cautious: it is based on the lower end of what similar refreshed homes nearby have sold for.", L, d.y + 8, W, { size: 9, col: RP_C.grey, lh: 12.5 }) + 14;
+
+  // How we got this figure (Vincent, 4 Dec 2026)
+  if (r.explain && r.explain.lines && r.explain.lines.length) {
+    heading(r.explain.title || "How we got this figure");
+    for (const t of r.explain.lines) {
+      const lines = rpWrap(t, "F1", 9, W - 14);
+      need(lines.length * 12.5 + 4);
+      d.fill(L + 2, d.y + 4, 4, 4, RP_C.teal);
+      d.y = d.para(t, L + 14, d.y + 9, W - 14, { size: 9, lh: 12.5 }) + 4;
+    }
+    d.y += 10;
+  }
 
   // Why this confidence (plain sentences from the model)
   if (r.reasons && r.reasons.length) {

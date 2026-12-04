@@ -1,0 +1,32 @@
+<style id="vs-iv5h">
+.iv-explain{margin:14px 0 4px;padding:12px 14px;border:1px solid #d5dde1;border-left:4px solid #074F6E;border-radius:8px;background:#f7fafb}
+.iv-explain h4{margin:0 0 6px;font-size:15px;color:#063F58}
+.iv-explain ul{margin:0;padding-left:18px;font-size:13px;color:#1f3a45}
+.iv-explain li{margin:3px 0}
+</style>
+<script>
+/* VS add-on 5h (4 Dec 2026): 1) "How we got this figure" box on every valuation card.
+   2) Value waits while photos are still being read, so the condition from the photos is used. */
+(function(){if(window.__vsIv5h)return;window.__vsIv5h=true;
+function el(i){return document.getElementById(i)}
+function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,function(c){return{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]})}
+var LAST=null,of=window.fetch;
+window.fetch=function(u,o){var p=of.apply(this,arguments);try{if(/\/pd\/value(\?|$)/.test(String(u&&u.url||u))&&o&&String(o.method||'').toUpperCase()==='POST'){p.then(function(r){r.clone().json().then(function(d){if(d&&!d.error){LAST=d;tries=0;setTimeout(draw,200)}}).catch(function(){})})}}catch(e){}return p};
+var tries=0;
+function draw(){
+  var d=LAST;if(!d)return;
+  var old=el('ivExplain');
+  if(!d.explain||!d.explain.lines||!d.explain.lines.length){if(old)old.remove();return}
+  var sales=el('ivSales');
+  if(!sales){if(++tries<20)setTimeout(draw,250);return}
+  if(old&&old.__d===d&&old.nextSibling===sales)return;
+  var box=old||document.createElement('div');box.id='ivExplain';box.className='iv-explain';box.__d=d;
+  box.innerHTML='<h4>'+esc(d.explain.title||'How we got this figure')+'</h4><ul>'+d.explain.lines.map(function(x){return '<li>'+esc(x)+'</li>'}).join('')+'</ul>';
+  sales.parentNode.insertBefore(box,sales);
+}
+function reading(){var b=el('ivShotsBtn'),m=el('ivShotsMsg');return !!((b&&b.disabled)||(m&&/^Reading/.test(m.textContent||'')))}
+document.addEventListener('click',function(e){var g=e.target&&e.target.closest&&e.target.closest('#pdGo');if(!g||!reading())return;
+  e.preventDefault();e.stopImmediatePropagation();
+  var m=el('ivShotsMsg');if(m&&!/still reading/.test(m.textContent))m.textContent=m.textContent+' We\'re still reading your photos. Once the details are filled in, check them and press Value.'},true);
+})();
+</script>
