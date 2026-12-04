@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import worker, { planFrom, statusOn } from "../worker.js";
+import worker, { planFrom, statusOn, topupFrom } from "../worker.js";
 
 function kv() { const m = new Map(); return { get: async (k) => (m.has(k) ? m.get(k) : null), put: async (k, v) => { m.set(k, v); }, delete: async (k) => m.delete(k), list: async ({ prefix }) => ({ keys: [...m.keys()].filter((k) => k.startsWith(prefix)).map((name) => ({ name })), list_complete: true }), _m: m }; }
 const ORIGIN = "https://valuationsecrets.co.uk";
@@ -182,5 +182,73 @@ test("one valuations allowance: HMO, commercial and renovation checks share it w
   env.USAGE._m.set(`pdv:${month}:shr111aaa`, "6");
   const r = await call(env, "/hmo-check", { headers: { "X-Member-Token": tok }, body: {} });
   assert.equal(r.status, 429, "a check is refused once Instant Valuations have used the allowance");
-  assert.match((await r.json()).error, /all 8 valuations/);
+  assert.match((await r.json()).error, /all 8 of this month.s valuations/);
+});
+
+const topHook = (env, body, secret = HOOK) => call(env, "/hooks/ghl/topup", { body, headers: { "X-VS-Secret": secret, Origin: "" } });
+
+test("top-up products are read from their names", () => {
+  assert.deepEqual(topupFrom("Top-up: 1 valuation"), { kind: "pd", n: 1 });
+  assert.deepEqual(topupFrom("Top-up: 10 valuations", 2), { kind: "pd", n: 20 });
+  assert.deepEqual(topupFrom("Valuation top-up"), { kind: "pd", n: 1 });
+  assert.deepEqual(topupFrom("Equity X-Ray top-up: 5 pack"), { kind: "xray", n: 5 });
+  assert.equal(topupFrom("Valuation Secrets Pro"), null, "a plan is not a top-up");
+});
+
+test("a bought top-up is used once the month's allowance has gone, then the member is offered more", async () => {
+  const env = { ...envNew(), ANTHROPIC_API_KEY: "k", PROPERTYDATA_API_KEY: "p" };
+  await hook(env, { contact_id: "top111aaa", email: "t@example.com", plan: "starter", status: "active" });
+  const tok = (await (await call(env, "/admin/sign", { headers: { Authorization: "Bearer " + "a".repeat(40) }, body: { id: "top111aaa" } })).json()).token;
+  const month = new Date().toISOString().slice(0, 7);
+  env.USAGE._m.set(`pdv:${month}:top111aaa`, "8");
+
+  let r = await call(env, "/hmo-check", { headers: { "X-Member-Token": tok }, body: {} });
+  assert.equal(r.status, 429);
+  let d = await r.json();
+  assert.equal(d.limitReached, true);
+  assert.deepEqual(d.upgrade, { plan: "pro", name: "Pro", price: 39, valuations: 25 });
+  assert.equal(d.topup.balance, 0);
+  assert.match(d.error, /Buy more valuations or upgrade/);
+
+  assert.equal((await topHook(env, { contact_id: "top111aaa", product: "Top-up: 10 valuations", order_id: "ord1" }, "wrong")).status, 401);
+  r = await topHook(env, { contact_id: "top111aaa", product: "Top-up: 10 valuations", order_id: "ord1" });
+  d = await r.json();
+  assert.equal(r.status, 200, JSON.stringify(d));
+  assert.equal(d.balance.pd, 10);
+  d = await (await topHook(env, { contact_id: "top111aaa", product: "Top-up: 10 valuations", order_id: "ord1" })).json();
+  assert.equal(d.duplicate, true, "the same order counts once");
+  assert.equal(d.balance.pd, 10);
+
+  let me = await (await call(env, "/auth/me", { method: "GET", headers: { "X-Member-Token": tok } })).json();
+  assert.equal(me.topups.pd, 10);
+  const st = await (await call(env, "/pd/status", { method: "GET", headers: { "X-Member-Token": tok } })).json();
+  assert.equal(st.topup, 10); assert.equal(st.upgrade.plan, "pro");
+
+  // Over the allowance, a check now goes ahead (it fails here only because there is no real AI behind it,
+  // and a failed check gives the top-up back).
+  r = await call(env, "/hmo-check", { headers: { "X-Member-Token": tok }, body: {} });
+  assert.notEqual(r.status, 429, "a top-up lets the member carry on");
+  me = await (await call(env, "/auth/me", { method: "GET", headers: { "X-Member-Token": tok } })).json();
+  assert.ok(me.topups.pd === 10 || me.topups.pd === 9);
+
+  // Top-ups expire after 12 months.
+  const t = JSON.parse(env.USAGE._m.get("topup:top111aaa"));
+  const exp = new Date(t.grants[0].exp);
+  assert.ok(exp - Date.now() > 360 * 86400000 && exp - Date.now() < 370 * 86400000);
+});
+
+test("an upgrade sticks when the old plan's subscription is cancelled or renews", async () => {
+  const env = envNew();
+  await hook(env, { contact_id: "upg111aaa", email: "u@example.com", plan: "Valuation Secrets Starter", status: "active" });
+  await hook(env, { contact_id: "upg111aaa", plan: "Valuation Secrets Pro", status: "active" });
+  let m = JSON.parse(env.USAGE._m.get("member:upg111aaa"));
+  assert.equal(m.plan, "pro"); assert.equal(m.previousPlan, "starter"); assert.ok(m.upgradedAt);
+  let d = await (await hook(env, { contact_id: "upg111aaa", plan: "Valuation Secrets Starter", status: "canceled" })).json();
+  assert.equal(d.ignored, "older plan");
+  await hook(env, { contact_id: "upg111aaa", plan: "Valuation Secrets Starter", status: "active" });
+  m = JSON.parse(env.USAGE._m.get("member:upg111aaa"));
+  assert.ok(m.active); assert.equal(m.plan, "pro", "the old plan renewing does not undo the upgrade");
+  await hook(env, { contact_id: "upg111aaa", plan: "Valuation Secrets Pro", status: "canceled" });
+  m = JSON.parse(env.USAGE._m.get("member:upg111aaa"));
+  assert.equal(m.active, false, "cancelling the current plan still switches them off");
 });
