@@ -2824,6 +2824,20 @@ export function avmAskingBlend(a, askingPrice, opts = {}) {
   };
 }
 
+// Area asking prices (for off-market homes with no asking price of their own). Today's like-for-like
+// listings nearby (same type, floor area within 35%), median asking price per sq ft x the home's floor
+// area x ratio. Sold prices lag the market by months; this is the current signal. exclude drops the
+// home itself when it is one of the listings (same type, floor area within 6 sq ft).
+export function avmAreaAsking(rows, subject, opts = {}) {
+  const type = avmType(subject && subject.type), sqft = Number(subject && subject.sqft);
+  if (!type || !(sqft > 0) || !Array.isArray(rows)) return null;
+  const like = rows.filter((r) => avmType(r.type) === type && Number(r.sqf) > 0 && Number(r.price_per_sqf) > 0
+    && Math.abs(Number(r.sqf) / sqft - 1) <= 0.35 && !(opts.exclude && Math.abs(Number(r.sqf) - sqft) <= 6));
+  if (like.length < (opts.min || 4)) return null;
+  const ppsf = avmMedian(like.map((r) => Number(r.price_per_sqf)));
+  return { value: avmRound(ppsf * sqft * (opts.ratio || AVM_ASK_RATIO)), n: like.length, ppsf: Math.round(ppsf) };
+}
+
 // Listing screenshots: read the floor plan, photos and listing text into the valuation form's fields.
 const LISTING_SYSTEM = `You read screenshots of one UK residential property listing (floor plan, photos, the listing page) and pull out facts for a valuation form.
 
@@ -2919,6 +2933,25 @@ async function handleAvmTest(env, url, cors) {
         do {
           const page = await env.USAGE.list({ prefix: "avmlive:", cursor, limit: 1000 });
           for (const k of page.keys) { const v = JSON.parse(await env.USAGE.get(k.name) || "null"); if (v) out.push(v); }
+          cursor = page.list_complete ? null : page.cursor;
+        } while (cursor);
+        return json({ rows: out }, 200, cors);
+      }
+      if (url.searchParams.get("areaask") === "1") {
+        // Test: blend area asking prices (home itself excluded) into our figure for each kept home.
+        const ws = [0.15, 0.25, 0.35, 0.5], out = [];
+        let cursor;
+        do {
+          const page = await env.USAGE.list({ prefix: "avmlive:", cursor, limit: 1000 });
+          for (const k of page.keys) {
+            const v = JSON.parse(await env.USAGE.get(k.name) || "null");
+            if (!v || !v.ours) continue;
+            const lpc = avmPostcodeOf(v.address);
+            const rows = lpc ? JSON.parse(await env.USAGE.get("avmask2:" + lpc.replace(" ", "")) || "null") : null;
+            const aa = rows ? avmAreaAsking(rows, { type: v.type, sqft: v.sqft }, { exclude: true }) : null;
+            out.push({ address: v.address, asking: v.asking, ours: v.ours, conf: v.oursConfidence, propertyData: v.propertyData, areaAsking: aa,
+              blends: aa ? Object.fromEntries(ws.map((w) => [w, avmRound(w * aa.value + (1 - w) * v.ours)])) : null });
+          }
           cursor = page.list_complete ? null : page.cursor;
         } while (cursor);
         return json({ rows: out }, 200, cors);
