@@ -3732,13 +3732,18 @@ async function handleTopupHook(request, env, cors) {
   if (!sameKey(request.headers.get("X-VS-Secret") || "", env.GHL_WEBHOOK_SECRET)) return json({ error: "Not allowed." }, 401, cors);
   let b;
   try { b = await request.json(); } catch (e) { return json({ error: "Invalid request." }, 400, cors); }
+  return addTopup(env, b || {}, cors);
+}
+// Also reached from POST /hooks/ghl when the product named in "plan" or "product" is a top-up,
+// so the existing "member updates" workflow can send top-up orders too.
+async function addTopup(env, b, cors) {
   let id = String(b.contact_id || b.contactId || "").trim();
   if (!/^[A-Za-z0-9_-]{6,60}$/.test(id)) {
     const m = await memberByEmail(env, cleanEmail(b.email));
     id = m ? m.id : "";
   }
   if (!id) return json({ error: "Invalid contact id." }, 400, cors);
-  const got = topupFrom(b.product || b.product_name || b.name, b.quantity);
+  const got = topupFrom(b.product || b.product_name || b.plan || b.name, b.quantity);
   if (!got) return json({ error: "Not a top-up product." }, 400, cors);
   const order = String(b.order_id || b.orderId || b.transaction_id || "").replace(/[^A-Za-z0-9_-]/g, "").slice(0, 80);
   // Without an order id, the same product for the same contact within 10 minutes is a repeat.
@@ -3748,7 +3753,7 @@ async function handleTopupHook(request, env, cors) {
   const t = await topupRead(env, id);
   const now = new Date();
   const exp = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + TOPUP_MONTHS, now.getUTCDate())).toISOString();
-  t.grants.push({ kind: got.kind, n: got.n, left: got.n, at: now.toISOString(), exp, order: order || undefined, product: String(b.product || b.product_name || "").slice(0, 80) });
+  t.grants.push({ kind: got.kind, n: got.n, left: got.n, at: now.toISOString(), exp, order: order || undefined, product: String(b.product || b.product_name || b.plan || "").slice(0, 80) });
   // Keep the record small: drop grants that are used up or expired over a month ago.
   const cutoff = new Date(Date.now() - 31 * 86400000).toISOString();
   t.grants = t.grants.filter((g) => g.left > 0 ? g.exp > cutoff : g.at > cutoff).slice(-50);
@@ -3844,6 +3849,7 @@ async function handleGhlHook(request, env, cors) {
   if (!sameKey(request.headers.get("X-VS-Secret") || "", env.GHL_WEBHOOK_SECRET)) return json({ error: "Not allowed." }, 401, cors);
   let b;
   try { b = await request.json(); } catch (e) { return json({ error: "Invalid request." }, 400, cors); }
+  if (topupFrom(b.product || b.plan, b.quantity)) return addTopup(env, b, cors);
   const id = String(b.contact_id || b.contactId || "").trim();
   if (!/^[A-Za-z0-9_-]{6,60}$/.test(id)) return json({ error: "Invalid contact id." }, 400, cors);
   const old = await getMember(env, id);

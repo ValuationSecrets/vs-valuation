@@ -252,3 +252,12 @@ test("an upgrade sticks when the old plan's subscription is cancelled or renews"
   m = JSON.parse(env.USAGE._m.get("member:upg111aaa"));
   assert.equal(m.active, false, "cancelling the current plan still switches them off");
 });
+
+test("top-up orders sent through the normal member hook are counted as top-ups, not plan changes", async () => {
+  const env = envNew();
+  await hook(env, { contact_id: "tph111aaa", email: "p@example.com", plan: "Valuation Secrets Investor", status: "active" });
+  const d = await (await hook(env, { contact_id: "tph111aaa", plan: "Top-up: 10 valuations (Investor and Partner)", status: "paid" })).json();
+  assert.equal(d.balance.pd, 10);
+  const m = JSON.parse(env.USAGE._m.get("member:tph111aaa"));
+  assert.equal(m.plan, "investor"); assert.ok(m.active);
+});
