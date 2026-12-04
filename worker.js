@@ -4670,8 +4670,8 @@ async function handleAuth(request, env, url, cors, ctx) {
     let old = null; try { old = JSON.parse((await env.USAGE.get(key)) || "null"); } catch (e) { old = null; }
     if (request.method === "GET") return json({ ok: true, done: (old && old.done) || {}, recent: (old && old.recent) || [], at: (old && old.at) || null }, 200, cors);
     const b = await body();
-    if (!b || typeof b.done !== "object" || !b.done || Array.isArray(b.done)) return json({ error: "Invalid request." }, 400, cors);
-    const done = cleanProgress(b.done);
+    if (!b || (b.done !== undefined && (typeof b.done !== "object" || !b.done || Array.isArray(b.done))) || (b.done === undefined && !Array.isArray(b.recent))) return json({ error: "Invalid request." }, 400, cors);
+    const done = b.done === undefined ? cleanProgress((old && old.done) || {}) : cleanProgress(b.done);
     const recent = Array.isArray(b.recent) ? cleanRecent(b.recent) : (old && old.recent) || [];
     if (old && JSON.stringify(old.done || {}) === JSON.stringify(done) && JSON.stringify(old.recent || []) === JSON.stringify(recent)) return json({ ok: true, done, recent, at: old.at, unchanged: true }, 200, cors);
     const at = new Date().toISOString();
@@ -4729,10 +4729,15 @@ async function handleAuth(request, env, url, cors, ctx) {
       const prefs = cleanPrefs(b.prefs || {});
       const next = await save({ ...m, prefs });
       // Marketing choice goes to GHL as a tag, so campaigns can leave them out.
-      if (env.GHL_API_TOKEN && !m.test && (!m.prefs || !!m.prefs.marketing !== prefs.marketing)) {
+      // Each "no" becomes an opt-out tag on the GHL contact, so email workflows can leave the member out.
+      if (env.GHL_API_TOKEN && !m.test) {
+        const was = cleanPrefs(m.prefs || { marketing: true });
+        const tags = { "vs-marketing-optout": [!was.marketing, !prefs.marketing], "vs-optout-product": [!was.notify.product, !prefs.notify.product], "vs-optout-training": [!was.notify.training, !prefs.notify.training], "vs-optout-valuations": [!was.notify.valuations, !prefs.notify.valuations] };
+        const add = Object.keys(tags).filter((t) => tags[t][1] && (!tags[t][0] || !m.prefs));
+        const del = Object.keys(tags).filter((t) => !tags[t][1] && tags[t][0]);
         const cid = encodeURIComponent(m.id);
-        if (prefs.marketing) await ghl(env, "DELETE", `/contacts/${cid}/tags`, { tags: ["vs-marketing-optout"] }).catch(() => {});
-        else await ghl(env, "POST", `/contacts/${cid}/tags`, { tags: ["vs-marketing-optout"] }).catch(() => {});
+        if (add.length) await ghl(env, "POST", `/contacts/${cid}/tags`, { tags: add }).catch(() => {});
+        if (del.length) await ghl(env, "DELETE", `/contacts/${cid}/tags`, { tags: del }).catch(() => {});
       }
       return json({ ok: true, account: accountView(next) }, 200, cors);
     }
@@ -4881,7 +4886,7 @@ export function billingPayments(j) {
 
 export function cleanRecent(a) {
   const seen = new Set();
-  return a.filter((x) => x && /^[A-Za-z0-9_.:-]{1,60}$/.test(x.k) && !isNaN(Date.parse(x.at))).filter((x) => !seen.has(x.k) && seen.add(x.k)).slice(0, 10).map((x) => ({ k: x.k, at: new Date(x.at).toISOString() }));
+  return a.filter((x) => x && /^[A-Za-z0-9_.:-]{1,60}$/.test(x.k) && !isNaN(Date.parse(x.at))).filter((x) => !seen.has(x.k) && seen.add(x.k)).slice(0, 10).map((x) => ({ k: x.k, ...(x.t ? { t: String(x.t).replace(/[<>]/g, "").trim().slice(0, 100) } : {}), at: new Date(x.at).toISOString() }));
 }
 export function cleanProgress(o) {
   const out = {};

@@ -378,7 +378,12 @@ test("member account area: own record only, profile, photo, prefs, password, ema
   ghlCalls.length = 0;
   d = await (await call(env, "/auth/account/prefs", { headers: H(A), body: { prefs: { marketing: false, tz: "Not/AZone", contact: "phone", notify: { training: false } } } })).json();
   assert.equal(d.account.prefs.tz, "Europe/London"); assert.equal(d.account.prefs.contact, "phone"); assert.equal(d.account.prefs.notify.training, false); assert.equal(d.account.prefs.notify.account, true);
-  assert.ok(ghlCalls.some((c) => c.method === "POST" && c.url.endsWith("/tags") && c.body.tags[0] === "vs-marketing-optout"));
+  const added = ghlCalls.filter((c) => c.method === "POST" && c.url.endsWith("/tags")).flatMap((c) => c.body.tags);
+  assert.deepEqual(added.sort(), ["vs-marketing-optout", "vs-optout-training"]);
+  ghlCalls.length = 0;
+  await call(env, "/auth/account/prefs", { headers: H(A), body: { prefs: { marketing: true, notify: { training: false } } } });
+  assert.deepEqual(ghlCalls.filter((c) => c.method === "DELETE").flatMap((c) => c.body.tags), ["vs-marketing-optout"]);
+  assert.equal(ghlCalls.filter((c) => c.method === "POST").length, 0);
 
   // Password: set one via the setup link flow first.
   assert.equal((await call(env, "/auth/account/password", { headers: H(A), body: { current: "x", password: "NewPassword123!" } })).status, 401, "no password yet, so current can't match");
@@ -406,6 +411,9 @@ test("member account area: own record only, profile, photo, prefs, password, ema
   // Recently watched lessons.
   d = await (await call(env, "/auth/progress", { headers: H(B), body: { done: { a: 1 }, recent: [{ k: "lesson-2", at: "2026-12-04T10:00:00Z" }, { k: "lesson-2", at: "2026-12-04T09:00:00Z" }, { k: "bad key", at: "x" }] } })).json();
   assert.deepEqual(d.recent, [{ k: "lesson-2", at: "2026-12-04T10:00:00.000Z" }]);
+  d = await (await call(env, "/auth/progress", { headers: H(B), body: { recent: [{ k: "tutorial-4", t: "Mortgage <b>", at: "2026-12-04T11:00:00Z" }] } })).json();
+  assert.deepEqual(d.done, { a: 1 }, "sending only recent keeps the ticks");
+  assert.deepEqual(d.recent, [{ k: "tutorial-4", t: "Mortgage b", at: "2026-12-04T11:00:00.000Z" }]);
   d = await (await call(env, "/auth/account", { method: "GET", headers: H(B) })).json();
   assert.equal(d.progress.recent.length, 1);
 
