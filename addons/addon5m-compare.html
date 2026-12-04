@@ -62,7 +62,7 @@ var BAND={needs_work:'Cheaper per sq ft than most nearby sales',refreshed:'Typic
 var FINWORD={unmodernised:'needs full modernisation',below_average:'is in below average condition',high:'is recently refurbished',very_high:'has a high-end finish'};
 function avgAdj(s){if(!s.avg||!s.value||!FINWORD[s.finish])return null;var p=Math.round((s.value/s.avg-1)*100);return Math.abs(p)>=2?p:null}
 function salesOf(d){return ((d.sales&&d.sales.length?d.sales:d.comparables)||[]).slice(0,8)}
-function subj(){var d=LAST||{},p=d.details||{};return {address:d.address||(REQ&&REQ.body.address)||'Your home',postcode:d.postcode||p.postcode,type:p.property_type,sqft:p.internal_area,beds:p.bedrooms,baths:p.bathrooms,age:p.construction_date,finish:p.finish_quality,value:d.saleValue,gdv:d.refinanceValue,tenure:d.tenure&&typeof d.tenure==='object'?d.tenure.tenure:d.tenure,avg:d.avm&&d.avm.evidence&&d.avm.evidence.v2&&Number(d.avm.evidence.v2.value)||null}}
+function subj(){var d=LAST||{},p=d.details||{};return {address:d.address||(REQ&&REQ.body.address)||'Your home',postcode:d.postcode||p.postcode,type:p.property_type,sqft:p.internal_area,beds:p.bedrooms,baths:p.bathrooms,age:p.construction_date,finish:p.finish_quality,value:d.saleValue,gdv:d.refinanceValue,tenure:d.tenure&&typeof d.tenure==='object'?d.tenure.tenure:d.tenure,fromPhotos:d.conditionSource==='photos'||d.conditionSource==='screenshots',avg:d.avm&&d.avm.evidence&&d.avm.evidence.v2&&Number(d.avm.evidence.v2.value)||null}}
 function decorate(){
   var d=LAST,box=el('ivSales');if(!d||!box)return;
   SALES=salesOf(d);var rows=box.querySelectorAll('.iv-row');
@@ -121,7 +121,7 @@ function render(idx,cf,sf){
   row('Type',esc(TYPE[s.type]||s.type||'-')+(se.form?'<br><small>'+esc(se.form)+'</small>':''),esc(TYPE[c.type]||(cf&&cf.history&&cf.history[0]&&TYPE[cf.history[0].type])||c.type||'-')+(ce.form?'<br><small>'+esc(ce.form)+'</small>':''),'');
   var eraDiff=se.ageBand&&ce.ageBand&&se.ageBand!==ce.ageBand;row('Built',esc(se.ageBand||AGE[s.age]||'-'),ce.ageBand?esc(ce.ageBand):ld,eraDiff?'<span class="tag dn">Different era</span>':'');
   row('Energy rating',se.rating||'-',ce.rating||ld,se.rating&&ce.rating&&se.rating!==ce.rating?(ce.rating<se.rating?'<span class="tag up">Better</span>':'<span class="tag dn">Worse</span>'):'');
-  row('Condition',esc(FINISH[s.finish]||'-')+'<br><small>what you told us</small>','Not known'+(c.band&&BAND[c.band]?'<br><small>'+esc(BAND[c.band])+'</small>':''),'');
+  row('Condition',esc(FINISH[s.finish]||'-')+'<br><small>'+(s.fromPhotos?'from your photos':'what you told us')+'</small>','Not known'+(c.band&&BAND[c.band]?'<br><small>'+esc(BAND[c.band])+'</small>':''),'');
   var adj=avgAdj(s);if(adj!==null)row('In average condition',gbp(s.avg)+'<br><small>our figure before the condition adjustment</small>','-','<span class="tag '+(adj<0?'dn':'up')+'">'+Math.abs(adj)+'% '+(adj<0?'off':'added')+' for condition</span>');
   var hist=(cf&&cf.history)||[],earlier=hist.filter(function(h){return h.date<String(c.date).slice(0,10)&&!(h.price===c.price)})[0];
   var tn=(cf&&cf.history||[]).filter(function(h){return h.tenure})[0];
@@ -134,7 +134,7 @@ function render(idx,cf,sf){
   row('Sale history','-',hrow,'');
   // What this sale says
   var says=[];
-  if(adj!==null)says.push('You told us your home '+FINWORD[s.finish]+', so our value today ('+gbp(s.value)+') is '+Math.abs(adj)+'% '+(adj<0?'below':'above')+' what we would put on it in average condition (about '+gbp(s.avg)+'). We don\'t know what condition this sale was in.');
+  if(adj!==null)says.push((s.fromPhotos?'Your photos show your home ':'You told us your home ')+FINWORD[s.finish]+', so our value today ('+gbp(s.value)+') is '+Math.abs(adj)+'% '+(adj<0?'below':'above')+' what we would put on it in average condition (about '+gbp(s.avg)+'). We don\'t know what condition this sale was in.');
   if(cpsf&&s.sqft){var eq=Math.round(cpsf*s.sqft/1000)*1000,ref=adj!==null?s.avg:s.value;says.push('In the same condition as this sale, its price per sq ft would put your home at about <b>'+gbp(eq)+'</b>'+(ref?' ('+(Math.abs(pct(eq,ref))<3?'close to':Math.abs(pct(eq,ref))+'% '+(eq>ref?'above':'below'))+' our '+(adj!==null?'average-condition figure':'value today')+').':'.'))}
   if(csq&&s.sqft&&Math.abs(pct(csq,s.sqft))>=15)says.push('It is '+Math.abs(pct(csq,s.sqft))+'% '+(csq>s.sqft?'bigger':'smaller')+' than yours. Bigger homes usually sell for less per sq ft, and smaller ones for more, so lean on its total price less.');
   if(cb&&sb!=null&&cb!==sb)says.push('It has '+Math.abs(cb-sb)+' '+(cb>sb?'more':'fewer')+' bedroom'+(Math.abs(cb-sb)===1?'':'s')+' than yours.');
