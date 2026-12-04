@@ -3042,7 +3042,7 @@ export function avmExplain(out) {
   const title = (st) => String(st || "").replace(/\b\w/g, (m) => m.toUpperCase());
   const lines = [];
   const size = x.sqft ? ` for a home of ${Number(x.sqft).toLocaleString("en-GB")} sq ft` : " for a home this size";
-  if (x.nearby) lines.push(`Similar homes sold nearby, weighted towards the closest and most recent, point to about ${k(x.nearby)}${size}.`);
+  if (x.nearby) lines.push(`Similar homes sold nearby, weighted towards the closest and most recent, point to about ${k(x.nearby)}${size} in average condition.`);
   if (x.street && x.streetN) {
     lines.push(`${x.streetN} recent sale${x.streetN === 1 ? "" : "s"} on ${title(x.streetName) || "this street"} point to about ${k(x.street)} in today's prices.`);
     if (x.streetW > 0 && x.blended) lines.push(`We give this street's own sales ${Math.round(x.streetW * 100)}% of the weight, which brings it to about ${k(x.blended)}.`);
@@ -3057,20 +3057,35 @@ export function avmExplain(out) {
     if (!out.photoRead.finish) lines.splice(1, 0, "Your photos didn't show enough of the inside to judge the condition, so we used the condition you chose.");
     else if (out.photoRead.finish !== fin) lines.splice(1, 0, `Your photos suggested ${String(out.photoRead.finish).replace("_", " ")} condition, but the condition was set differently when you pressed Value.`);
   }
+  const base = Number(v2.value) || 0;
+  if (base > 0 && fin && fin !== "average" && Math.abs(out.saleValue / base - 1) > 0.02) {
+    lines.push(`Putting the evidence together gives about ${k(base)} for a home in average condition. As this one ${{ unmodernised: "needs full modernisation", below_average: "is in below average condition", high: "is recently refurbished", very_high: "has a high-end finish" }[fin]}, we value it towards the ${out.saleValue < base ? "cheaper" : "dearer"} end of those sales, at ${k(out.saleValue)}.`);
+  }
   if (ev.condCapped) lines.push("Valued below the typical sale price because few nearby sales were of homes needing this much work.");
   for (const n of (out.tenure && out.tenure.notes) || []) lines.push(n);
   if (x.excluded > 0) lines.push(`Not used: ${x.excluded} sale${x.excluded === 1 ? "" : "s"} on this street that Land Registry marks as non-standard, such as repossessions or sales to companies.`);
   if (out.refinanceValue > 0 && Math.abs(out.refinanceValue - out.saleValue) < 500 && (fin === "average" || fin === "high" || fin === "very_high")) lines.push("Refinance value is the same as today's value because this home was valued as already in average condition, so a cosmetic refresh adds little. If it needs work, choose Needs work or add photos and today's value will come down.");
+  // One line each for the refinance value and the resale value (Vincent, 4 Dec 2026: explain all three figures).
   const m = ev.resaleMarket || {};
-  if (out.resaleValue > 0 && out.refinanceValue > 0 && out.resaleValue < out.refinanceValue - 500) {
-    const why = [];
-    if (m.trend < -0.003) why.push("prices nearby easing");
-    if (m.demand < -0.003) why.push("similar homes taking longer to sell");
-    lines.push(`Resale value is a little lower because it allows for ${why.length ? why.join(" and ") : "local prices and demand"} over the time to refresh and sell.`);
-  } else if (out.resaleValue > out.refinanceValue + 500 && out.refinanceValue > 0) {
-    lines.push("Resale value is a little higher because prices nearby are rising and similar homes are selling well.");
+  const sq = Number(x.sqft || (out.details && out.details.internal_area)) || 0;
+  const psf = (v) => (sq > 0 ? ` (about £${Math.round(v / sq).toLocaleString("en-GB")} per sq ft)` : "");
+  const head = [`Value today ${k(out.saleValue)}: what this home is worth in its current condition, from the sales below.`];
+  if (out.refinanceValue > 0) {
+    const gap = out.refinanceValue - out.saleValue;
+    let t = `Refinance value ${k(out.refinanceValue)}: what similar homes nearby sold for once refreshed${psf(out.refinanceValue)}. We take the lower half of those sales, as a lender's valuer would, so it's a cautious figure`;
+    t += ev.gdvSales12m > 0 ? `, backed by ${ev.gdvSales12m} refreshed sale${ev.gdvSales12m === 1 ? "" : "s"} in the last 12 months.` : ".";
+    if (gap >= 1000) t += ` The ${k(gap)} above today's value is what buyers have paid for refreshed homes over ones in this condition, not the cost of the work.`;
+    head.push(t);
   }
-  return { title: `How we got ${k(out.saleValue)}`, lines: lines.slice(0, 9) };
+  if (out.resaleValue > 0) {
+    const bits = [];
+    if (m.trend > 0.003) bits.push("prices nearby rising");
+    else if (m.trend < -0.003) bits.push("prices nearby easing");
+    if (m.demand > 0.003) bits.push("similar homes selling quickly");
+    else if (m.demand < -0.003) bits.push("similar homes taking longer to sell");
+    head.push(`Resale value ${k(out.resaleValue)}: the typical price of refreshed similar homes nearby${psf(out.resaleValue)}, allowing for ${bits.length ? bits.join(" and ") : "local prices and demand"} over the time to refresh and sell.`);
+  }
+  return { title: "How we got these figures", lines: [...lines.slice(0, 1), head[0], ...lines.slice(1, 8), ...head.slice(1)] };
 }
 
 // Plain reasons behind every confidence level, for the member (Vincent, 4 Dec 2026): a short line on the evidence,
