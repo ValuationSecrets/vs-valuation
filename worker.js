@@ -3720,6 +3720,10 @@ async function avmForProperty(env, pc, p, crossCheck, address, askingPrice) {
     subject: { type: p.property_type, sqft: p.internal_area },
     sold, asking, area, crossCheck, reduced, refurbMonths: p.refurbMonths, subjectCutPct: p.subjectCutPct,
     calibration: parseFloat(env.AVM_CALIBRATION) || undefined,
+    // AVM_COND1_SHARE (4 Dec 2026): value today for a home needing full modernisation as a share of the average-condition
+    // value. Back-test on 95 homes resold for 25%+ more within 3 to 24 months (23 areas): 0.75 ran about 10% low
+    // (median error 14.5%), 0.80 had bias -1% (11.8%). Scaling it by how cheap nearby sales are did no better.
+    condLadder: parseFloat(env.AVM_COND1_SHARE) > 0.6 && parseFloat(env.AVM_COND1_SHARE) < 0.95 ? { ...AVM_COND_LADDER, 1: parseFloat(env.AVM_COND1_SHARE) } : undefined,
   };
   const a0 = await avmForPropertyLevel(env, pc, p, base, address, v2On, sold, area);
   // AVM_ASKING=1: blend in the home's own asking price (what the market is saying about this exact home).
