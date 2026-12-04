@@ -2317,7 +2317,7 @@ export function avmValueV2(input) {
   // (5 years by default) brought up to date. Neighbouring streets can sell for half as much again per sq ft, so the street's own
   // sales say most about its level. Weight grows with the number of sales (full weight from 5).
   const sw = input.streetWeight > 0 ? input.streetWeight : 0;
-  let streetValue = null, streetN = 0;
+  let streetValue = null, streetN = 0, compBeforeStreet = null;
   if (sw && street) {
     const pool = (input.streetSales || input.sold || []).filter((r) => {
       const d = new Date(r.date), price = Number(r.price);
@@ -2332,7 +2332,13 @@ export function avmValueV2(input) {
     if (withArea.length >= 3) streetValue = avmMedian(withArea.map((r) => Number(r.price) * idx(r) / Number(r.sqf))) * subject.sqft;
     else if (pool.length >= 3) streetValue = avmMedian(pool.map((r) => Number(r.price) * idx(r)));
     streetN = withArea.length >= 3 ? withArea.length : pool.length;
-    if (streetValue) { const ws = sw * Math.min(1, streetN / 5); compValue = compValue * (1 - ws) + streetValue * cal * ws; }
+    if (streetValue) {
+      compBeforeStreet = compValue;
+      let ws = sw * Math.min(1, streetN / 5);
+      // Targeted rule (being tested): several street sales that clearly disagree with the wider area count for more.
+      if (input.streetStrongWeight > 0 && streetN >= (input.streetStrongN || 4) && Math.abs(Math.log(streetValue * cal / compValue)) > (input.streetStrongGap ?? 0.15)) ws = Math.max(ws, input.streetStrongWeight);
+      compValue = compValue * (1 - ws) + streetValue * cal * ws;
+    }
   }
   if (lastValue && Math.abs(lastValue / compValue - 1) > 0.4) lastWeight /= 2; // probably changed a lot since (extension, refurb or ruin)
   const value = lastValue ? compValue * (1 - lastWeight) + lastValue * lastWeight : compValue;
@@ -2343,7 +2349,7 @@ export function avmValueV2(input) {
     parts: {
       psfValue: avmRound(psfValue), priceValue: avmRound(priceValue), lastValue: avmRound(lastValue), compValue: avmRound(compValue),
       lastWeight, lastYears: lastYears === null ? null : Math.round(lastYears * 10) / 10,
-      floorArea: fa, comparables: comps.length, likeForLike: likeSet.length, mixedTypes: mixed, street, streetValue: avmRound(streetValue), streetSales: streetN,
+      floorArea: fa, comparables: comps.length, likeForLike: likeSet.length, mixedTypes: mixed, street, streetValue: avmRound(streetValue), streetSales: streetN, compBeforeStreet: avmRound(compBeforeStreet),
     },
   };
 }
@@ -2558,7 +2564,7 @@ export function avmBacktest(sold, area, opts = {}) {
   for (const t of tests) {
     if (opts.v2) {
       // v2 on the same sale (no own last sale here: that needs Land Registry, see /avm-test/h2h).
-      const w = avmValueV2({ subject: { type: avmType(t.type), sqft: Number(t.sqf), bedrooms: Number(t.bedrooms) || null, address: t.address, exclude: t.address }, sold, asOf: t.date, growthRate, subjectMiles: avmMiles(t.distance), calibration: opts.calibration, distScale: opts.distScale, streetBonus: opts.streetBonus, postcodeBonus: opts.postcodeBonus, streetWeight: opts.streetWeight, streetMonths: opts.streetMonths });
+      const w = avmValueV2({ subject: { type: avmType(t.type), sqft: Number(t.sqf), bedrooms: Number(t.bedrooms) || null, address: t.address, exclude: t.address }, sold, asOf: t.date, growthRate, subjectMiles: avmMiles(t.distance), calibration: opts.calibration, distScale: opts.distScale, streetBonus: opts.streetBonus, postcodeBonus: opts.postcodeBonus, streetWeight: opts.streetWeight, streetMonths: opts.streetMonths, streetStrongWeight: opts.streetStrongWeight, streetStrongGap: opts.streetStrongGap, streetStrongN: opts.streetStrongN });
       if (!w.ok) { rows.push({ date: t.date, type: avmType(t.type), price: Number(t.price), skipped: w.reason }); continue; }
       // The confidence label members would see comes from the v1 spread (avmApplyV2 keeps it).
       const v1 = avmValue({ subject: { type: avmType(t.type), sqft: Number(t.sqf), exclude: t.address }, sold, asOf: t.date, growthRate, condition: 3 });
@@ -2605,6 +2611,7 @@ export function avmConfFeatures(w, v1) {
     floorAdj: !!(p.floorArea && p.floorArea.adjusted), mixed: !!p.mixedTypes,
     v1v2: v1 && v1.ok && w && w.value ? r3(Math.log(w.value / v1.asIsValue)) : null,
     lastWeight: p.lastWeight || 0, lastVsComp: p.lastValue && p.compValue ? r3(Math.log(p.lastValue / p.compValue)) : null,
+    streetN: p.streetSales || 0, streetVsComp: p.streetValue && p.compBeforeStreet ? r3(Math.log(p.streetValue / p.compBeforeStreet)) : null,
   };
 }
 
@@ -3369,7 +3376,7 @@ export function parseListingRead(text) {
 async function handleAvmTest(env, url, cors) {
   try {
     const num = (k) => { const x = parseFloat(url.searchParams.get(k)); return isFinite(x) ? x : undefined; };
-    const tuning = { beta: num("beta"), dist: num("dist"), recency: num("recency"), calibration: num("cal"), v2: url.searchParams.get("v2") === "1" || undefined, distScale: num("ds"), streetBonus: num("street"), postcodeBonus: num("pcb"), streetWeight: num("sw"), streetMonths: num("sm") };
+    const tuning = { beta: num("beta"), dist: num("dist"), recency: num("recency"), calibration: num("cal"), v2: url.searchParams.get("v2") === "1" || undefined, distScale: num("ds"), streetBonus: num("street"), postcodeBonus: num("pcb"), streetWeight: num("sw"), streetMonths: num("sm"), streetStrongWeight: num("swx"), streetStrongGap: num("sdx"), streetStrongN: num("snx") };
     if (url.pathname === "/avm-test/summary" && Object.values(tuning).some((x) => x !== undefined)) {
       // Re-run every tested area with other settings, from cached data only (no credits).
       const rows = [], areas = [];
