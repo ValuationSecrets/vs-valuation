@@ -93,6 +93,10 @@ export default {
       if (!originOk) return json({ error: "This website is not allowed to do that." }, 403, cors);
       return handleEnterprise(request, env, cors, ctx);
     }
+    if (url.pathname === "/ref/info" || url.pathname === "/ref/claim") {
+      if (!originOk) return json({ error: "This website is not allowed to do that." }, 403, cors);
+      return handleRef(request, env, url, cors);
+    }
     if (request.method === "POST" && url.pathname === "/hooks/ghl/topup") {
       return handleTopupHook(request, env, cors);
     }
@@ -225,6 +229,7 @@ export default {
   // Cron (every 10 minutes): builds our own sales database for areas members have valued.
   async scheduled(event, env, ctx) {
     if (env.USAGE) ctx.waitUntil(avmDbCron(env).catch((e) => console.error("db cron failed", e && e.message)));
+    if (env.USAGE) ctx.waitUntil(refCron(env).catch((e) => console.error("referral cron failed", e && e.message)));
   },
 };
 
@@ -1097,6 +1102,7 @@ async function handleAdmin(request, env, url, cors, ctx) {
   } else adminWho = { passcode: true };
   if (url.pathname.startsWith("/admin/users")) return adminUsersRoute(request, env, url, cors, adminWho);
   if (url.pathname.startsWith("/admin/promos")) return adminPromosRoute(request, env, url, cors, adminWho);
+  if (url.pathname.startsWith("/admin/referrals")) return adminRefRoute(request, env, url, cors);
   if (url.pathname.startsWith("/admin/pap")) return adminPapRoute(request, env, url, cors, adminWho);
   if (request.method === "GET" && url.pathname === "/admin/support") return adminSupportList(env, cors);
   if (request.method === "GET" && url.pathname === "/admin/history") {
@@ -4940,6 +4946,253 @@ async function promoAttach(env, m, code) {
   await env.USAGE.put("promo:" + p.code, JSON.stringify({ ...p, n: (p.n || 0) + 1 }));
   return "";
 }
+// ---- Refer a friend, 4 Dec 2026 (Vincent approved the scheme): ----
+// Every member gets a personal link (valuationsecrets.co.uk/welcome#ref=CODE). The friend leaves their email on the
+// Welcome page (POST /ref/claim, kept 60 days as refpend:<email>) and joins with the same email at checkout.
+// - Friend: 20% off one month (coupon REF_FRIEND_COUPON, duration once) on a MONTHLY plan. With the Starter trial it
+//   comes off the first payment; on plans paid at checkout it comes off the next bill.
+// - Member: 20% off their own plan for every referred friend who is PAYING (Stripe subscription active, not trialing,
+//   with a paid invoice), up to 100% (5 friends). Coupon vs-ref-<pct> (forever) sits on the plan item only, so
+//   extra seats are not discounted. Recomputed when either side's GHL hook arrives, after a plan change, when the
+//   member opens their referrals, and once a day by the cron.
+// Switched on with the Worker variable REFERRALS=1. REF_PCT (default 20) and REF_MAX (default 100) tune it.
+// KV: refcode:<CODE> = member id; refs:<id> = [{ id, at }] friends; refpend:<email> = { code, ref, at }.
+//     member.refCode, member.referredBy { id, code, at }, member.refFriend { at, sub } (friend discount given),
+//     member.refStats { n, pct, friends, at }, member.refDiscount { pct, sub, item, at } (what Stripe holds).
+export function refOn(env) { return !!env && env.REFERRALS === "1"; }
+export function refPct(env, n) {
+  const per = Math.max(1, Math.min(100, parseInt((env && env.REF_PCT) || "20", 10) || 20));
+  const max = Math.max(per, Math.min(100, parseInt((env && env.REF_MAX) || "100", 10) || 100));
+  return Math.min(max, Math.max(0, n | 0) * per);
+}
+const REF_ALPHA = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
+export function refCodeClean(s) { const c = String(s || "").trim().toUpperCase().replace(/[^A-Z0-9]/g, ""); return /^[A-Z0-9]{4,16}$/.test(c) ? c : ""; }
+async function refCodeFor(env, m) {
+  if (m.refCode && (await env.USAGE.get("refcode:" + m.refCode)) === m.id) return m.refCode;
+  const first = String((m.profile && m.profile.first) || m.name || "").split(/\s+/)[0].toUpperCase().replace(/[^A-Z]/g, "").slice(0, 6) || "VS";
+  for (let i = 0; i < 8; i++) {
+    const rnd = [...crypto.getRandomValues(new Uint8Array(4))].map((b) => REF_ALPHA[b % REF_ALPHA.length]).join("");
+    const code = first + rnd;
+    if (await env.USAGE.get("refcode:" + code)) continue;
+    await env.USAGE.put("refcode:" + code, m.id);
+    await saveMember(env, { id: m.id, refCode: code });
+    return code;
+  }
+  throw new Error("no referral code");
+}
+async function refList(env, id) {
+  try { const l = JSON.parse((await env.USAGE.get("refs:" + id)) || "[]"); return Array.isArray(l) ? l : []; } catch (e) { return []; }
+}
+function refLink(env, code) { return `${(env.SITE_URL || "https://valuationsecrets.co.uk").replace(/\/$/, "")}/welcome#ref=${code}`; }
+// Someone who has never had a paid plan with us (a free promo or PAP-ended account still counts as new).
+export function refIsNew(old) {
+  if (!old) return true;
+  if (old.referredBy) return false;
+  return !(Array.isArray(old.history) ? old.history : []).some((h) => planFrom(h.plan) && statusOn(h.status) && !h.test && h.status !== "pap");
+}
+// Links a new member to whoever referred them (from refpend:<email>). Returns the referrer id or "".
+async function refLinkFriend(env, old, m) {
+  if (!refOn(env) || !m || !m.email || m.referredBy || m.test || m.seatOf || !refIsNew(old)) return "";
+  let p = null;
+  try { p = JSON.parse((await env.USAGE.get("refpend:" + m.email)) || "null"); } catch (e) {}
+  if (!p || !p.ref || p.ref === m.id) return "";
+  const r = await getMember(env, p.ref);
+  if (!r || (r.email && r.email === m.email)) return "";
+  const at = new Date().toISOString();
+  await saveMember(env, { id: m.id, referredBy: { id: r.id, code: p.code, at } });
+  const list = await refList(env, r.id);
+  if (!list.some((x) => x.id === m.id)) await env.USAGE.put("refs:" + r.id, JSON.stringify([...list, { id: m.id, at }].slice(-500)));
+  await env.USAGE.delete("refpend:" + m.email);
+  return r.id;
+}
+// Plan subscription and its plan item for a member (null if none).
+async function refPlanItem(env, email) {
+  const [subs, prices] = await Promise.all([vsSubscriptions(env, email), vsPrices(env)]);
+  const sub = subs[0];
+  if (!sub) return null;
+  const ids = new Set(prices.map((x) => x.id));
+  const items = (sub.items && sub.items.data) || [];
+  const item = items.find((x) => x.price && ids.has(x.price.id)) || items[0];
+  return item ? { sub, item, interval: (item.price && item.price.recurring && item.price.recurring.interval) || "month" } : null;
+}
+const refCouponSeen = new Set();
+async function refCoupon(env, id, params) {
+  if (refCouponSeen.has(id)) return id;
+  try { await stripeCall(env, "GET", `/coupons/${encodeURIComponent(id)}`); }
+  catch (e) { await stripeCall(env, "POST", "/coupons", { id, currency: "gbp", ...params }); }
+  refCouponSeen.add(id);
+  return id;
+}
+// Is a referred friend paying? Stripe: a Valuation Secrets subscription that is active (not trialing) and has a
+// paid invoice. Without Stripe (tests, admin-made members): their own record is active and not on a trial.
+export async function refFriendPaying(env, f) {
+  if (!f || !f.active || f.test || f.seatOf || f.status === "pap" || !planFrom(f.plan) || /trial/.test(f.status || "")) return false;
+  if (!env.STRIPE_KEY || !f.email) return true;
+  const subs = await vsSubscriptions(env, f.email);
+  for (const s of subs) {
+    if (s.status !== "active") continue;
+    const inv = await stripeCall(env, "GET", "/invoices", { subscription: s.id, status: "paid", limit: "5" });
+    if ((inv.data || []).some((x) => (x.amount_paid || 0) > 0)) return true;
+  }
+  return false;
+}
+// Gives a referred friend their one month at 20% off (monthly plans only), once.
+async function refFriendDiscount(env, f) {
+  if (!refOn(env) || !env.STRIPE_KEY || !f || !f.referredBy || f.refFriend || !f.email || !f.active) return null;
+  const pi = await refPlanItem(env, f.email);
+  if (!pi) return null;
+  if (pi.interval !== "month") { await saveMember(env, { id: f.id, refFriend: { at: new Date().toISOString(), skipped: "annual" } }); return "annual"; }
+  const pct = refPct(env, 1);
+  const coupon = await refCoupon(env, env.REF_FRIEND_COUPON || `vs-friend-${pct}`, { percent_off: String(pct), duration: "once", name: `Referred by a member: ${pct}% off one month` });
+  await stripeCall(env, "POST", `/subscriptions/${encodeURIComponent(pi.sub.id)}`, { "discounts[0][coupon]": coupon, proration_behavior: "none" });
+  await saveMember(env, { id: f.id, refFriend: { at: new Date().toISOString(), sub: pi.sub.id, pct } });
+  return coupon;
+}
+// Recounts a member's paying friends and puts the matching discount on their own plan in Stripe.
+export async function refSync(env, rid, force) {
+  if (!refOn(env) || !rid) return null;
+  const r = await getMember(env, rid);
+  if (!r) return null;
+  const list = await refList(env, rid);
+  const friends = [];
+  for (const x of list.slice(-100)) {
+    let f = await getMember(env, x.id);
+    if (f && f.referredBy && f.referredBy.id === rid && !f.refFriend) {
+      try { if (await refFriendDiscount(env, f)) f = await getMember(env, x.id); } catch (e) { console.error("friend discount failed", x.id, e && e.message); }
+    }
+    let paying = false;
+    try { paying = await refFriendPaying(env, f); } catch (e) { paying = !!(r.refPaying && r.refPaying.includes(x.id)); }
+    friends.push({ id: x.id, paying });
+  }
+  const n = friends.filter((x) => x.paying).length;
+  const pct = refPct(env, n);
+  let disc = r.refDiscount || null, error = "";
+  if (env.STRIPE_KEY && r.email && !r.seatOf && !papOn(r) && !r.test) {
+    try {
+      const pi = await refPlanItem(env, r.email);
+      if (pi && (force || !disc || disc.pct !== pct || disc.sub !== pi.sub.id || disc.item !== pi.item.id)) {
+        if (pct > 0 || (disc && disc.pct > 0) || force) {
+          const params = { proration_behavior: "none" };
+          if (pct > 0) params["discounts[0][coupon]"] = await refCoupon(env, `vs-ref-${pct}`, { percent_off: String(pct), duration: "forever", name: `Member referrals: ${pct}% off` });
+          else params.discounts = "";
+          await stripeCall(env, "POST", `/subscription_items/${encodeURIComponent(pi.item.id)}`, params);
+        }
+        disc = { pct, sub: pi.sub.id, item: pi.item.id, at: new Date().toISOString() };
+      }
+    } catch (e) { error = (e && e.message) || "stripe"; console.error("referral discount failed", rid, error); }
+  }
+  const stats = { n, pct, friends: list.length, at: new Date().toISOString(), ...(error ? { error } : {}) };
+  await saveMember(env, { id: rid, refStats: stats, refDiscount: disc, refPaying: friends.filter((x) => x.paying).map((x) => x.id) });
+  return stats;
+}
+// After a GHL hook: link a new friend, give their discount, and recount for both sides. Never throws.
+async function refAfterHook(env, old, m) {
+  if (!refOn(env) || !m) return;
+  try {
+    const rid = (m.referredBy && m.referredBy.id) || (await refLinkFriend(env, old, m));
+    if (rid) await refSync(env, rid);
+    if ((await refList(env, m.id)).length) await refSync(env, m.id);
+  } catch (e) { console.error("referral hook step failed", m.id, e && e.message); }
+}
+// Once a day from the cron: recount every member who has referred someone (trials that turned into payments,
+// friends who left, discounts that failed earlier).
+async function refCron(env) {
+  if (!refOn(env)) return;
+  const day = new Date().toISOString().slice(0, 10);
+  if (await env.USAGE.get("refcron:" + day)) return;
+  await env.USAGE.put("refcron:" + day, "1", { expirationTtl: 3 * 86400 });
+  let cursor;
+  do {
+    const page = await env.USAGE.list({ prefix: "refs:", cursor });
+    for (const k of page.keys) { try { await refSync(env, k.name.slice(5)); } catch (e) { console.error("referral cron failed", k.name, e && e.message); } }
+    cursor = page.list_complete ? null : page.cursor;
+  } while (cursor);
+}
+function refFriendStatus(f, paying) {
+  if (!f) return "left";
+  if (paying) return "paying";
+  if (/trial/.test(f.status || "") && f.active) return "trial";
+  if (f.active && planFrom(f.plan)) return "joined";
+  return "left";
+}
+// What My Account shows: link, friends (first name and initial only) and the discount.
+async function refView(env, m) {
+  const code = await refCodeFor(env, m);
+  const list = await refList(env, m.id);
+  const paying = new Set(m.refPaying || []);
+  const friends = [];
+  for (const x of list.slice(-50).reverse()) {
+    const f = await getMember(env, x.id);
+    const nm = String((f && ((f.profile && f.profile.first) || f.name)) || "A friend").trim().split(/\s+/);
+    const last = f && f.profile && f.profile.last ? " " + f.profile.last[0].toUpperCase() + "." : "";
+    friends.push({ name: nm[0] + last, since: x.at, status: refFriendStatus(f, paying.has(x.id)) });
+  }
+  const st = m.refStats || { n: 0, pct: 0 };
+  return { on: true, code, link: refLink(env, code), perFriend: refPct(env, 1), max: refPct(env, 1000), active: st.n || 0, pct: st.pct || 0,
+    friends, applied: !!(m.refDiscount && m.refDiscount.pct === st.pct && st.pct > 0), paid: !!(planFrom(m.plan) && m.active && m.status !== "pap" && !m.seatOf), updated: st.at || null };
+}
+async function handleRef(request, env, url, cors) {
+  if (!refOn(env) || !env.USAGE) return json({ error: "Not found." }, 404, cors);
+  const ip = request.headers.get("CF-Connecting-IP") || "unknown";
+  if (request.method === "GET" && url.pathname === "/ref/info") {
+    if (!(await underLimit(env, "refinfo:" + ip, 60, 3600))) return json({ error: "Too many requests." }, 429, cors);
+    const code = refCodeClean(url.searchParams.get("code"));
+    const id = code && (await env.USAGE.get("refcode:" + code));
+    const r = id && (await getMember(env, id));
+    if (!r) return json({ error: "That invite link isn't valid." }, 404, cors);
+    const first = String((r.profile && r.profile.first) || r.name || "").trim().split(/\s+/)[0].slice(0, 30);
+    return json({ ok: true, code, name: first, pct: refPct(env, 1) }, 200, cors);
+  }
+  if (request.method === "POST" && url.pathname === "/ref/claim") {
+    let b; try { b = (await request.json()) || {}; } catch (e) { return json({ error: "Invalid request." }, 400, cors); }
+    if (!(await underLimit(env, "refclaim:" + ip, 10, 3600))) return json({ error: "Too many requests. Please try again in an hour." }, 429, cors);
+    const code = refCodeClean(b.code);
+    const email = cleanEmail(b.email);
+    if (!email) return json({ error: "Please enter a valid email address." }, 400, cors);
+    const id = code && (await env.USAGE.get("refcode:" + code));
+    const r = id && (await getMember(env, id));
+    if (!r) return json({ error: "That invite link isn't valid." }, 404, cors);
+    if (r.email === email) return json({ error: "That's your own invite link. Share it with a friend instead." }, 400, cors);
+    await env.USAGE.put("refpend:" + email, JSON.stringify({ code, ref: r.id, at: new Date().toISOString() }), { expirationTtl: 60 * 86400 });
+    return json({ ok: true, email, pct: refPct(env, 1) }, 200, cors);
+  }
+  return json({ error: "Not found." }, 404, cors);
+}
+// Admin: GET /admin/referrals (everyone who has referred someone), POST /admin/referrals/sync { id },
+// POST /admin/referrals/link { email, code } (a friend who joined with a different email).
+async function adminRefRoute(request, env, url, cors) {
+  if (request.method === "GET" && url.pathname === "/admin/referrals") {
+    const out = [];
+    let cursor;
+    do {
+      const page = await env.USAGE.list({ prefix: "refs:", cursor });
+      for (const k of page.keys) {
+        const id = k.name.slice(5), m = await getMember(env, id), list = await refList(env, id);
+        out.push({ id, name: (m && m.name) || "", email: (m && m.email) || "", code: (m && m.refCode) || "", friends: list.length, paying: (m && m.refStats && m.refStats.n) || 0, pct: (m && m.refStats && m.refStats.pct) || 0, applied: (m && m.refDiscount && m.refDiscount.pct) || 0, error: (m && m.refStats && m.refStats.error) || "", at: (m && m.refStats && m.refStats.at) || null });
+      }
+      cursor = page.list_complete ? null : page.cursor;
+    } while (cursor);
+    return json({ ok: true, on: refOn(env), referrers: out.sort((a, b) => b.paying - a.paying || b.friends - a.friends) }, 200, cors);
+  }
+  let b; try { b = (await request.json()) || {}; } catch (e) { return json({ error: "Invalid request." }, 400, cors); }
+  if (request.method === "POST" && url.pathname === "/admin/referrals/sync") {
+    if (!refOn(env)) return json({ error: "Referrals are switched off (REFERRALS)." }, 400, cors);
+    return json({ ok: true, stats: await refSync(env, String(b.id || ""), true) }, 200, cors);
+  }
+  if (request.method === "POST" && url.pathname === "/admin/referrals/link") {
+    const f = await memberByEmail(env, cleanEmail(b.email));
+    const rid = await env.USAGE.get("refcode:" + refCodeClean(b.code));
+    if (!f || !rid) return json({ error: "Member or code not found." }, 404, cors);
+    if (f.referredBy) return json({ error: "That member is already linked to a referrer." }, 400, cors);
+    if (f.id === rid) return json({ error: "A member can't refer themselves." }, 400, cors);
+    await env.USAGE.put("refpend:" + f.email, JSON.stringify({ code: refCodeClean(b.code), ref: rid, at: new Date().toISOString(), admin: true }), { expirationTtl: 86400 });
+    const got = await refLinkFriend(env, null, f);
+    if (!got) return json({ error: "Couldn't link them (switched off, a test member, or the same email)." }, 400, cors);
+    return json({ ok: true, stats: await refSync(env, got) }, 200, cors);
+  }
+  return json({ error: "Not found." }, 404, cors);
+}
+
 // Extra allowance for one member this month, given from the Admin Dashboard: bonus:<YYYY-MM>:<id> = { pd, ai, xray }.
 async function bonusFor(env, id) {
   let b = {};
@@ -5224,6 +5477,7 @@ async function endCancelled(env, id) {
   if (!m || !m.cancelRequest || !m.active) { await env.USAGE.put("blocked:" + id, "1"); return false; }
   if (await rejoined(env, m)) { await saveMember(env, { id, cancelRequest: null, rejoinedAt: new Date().toISOString() }); return true; }
   await saveMember(env, { id, status: "cancelled", cancelRequest: null, cancelled: { ...m.cancelRequest, ended: new Date().toISOString() } });
+  if (m.referredBy && refOn(env)) await refSync(env, m.referredBy.id).catch(() => {});
   return false;
 }
 // A member with a pending cancellation who has since bought again: Stripe shows a live Valuation Secrets
@@ -5357,6 +5611,7 @@ async function handleGhlHook(request, env, cors) {
       }
     } catch (e) { console.error("repeat trial check failed", e && e.message); }
   }
+  await refAfterHook(env, old, m2);
   if (m2 !== m) return json({ ok: true, member: memberView(m2), ...(m2.trialRepeat && m2.trialRepeat !== m.trialRepeat ? { trialRepeat: m2.trialRepeat } : {}) }, 200, cors);
   // First time we see an active member with no password: email the "Create your account" link (once).
   let setupSent = false;
@@ -5477,6 +5732,19 @@ async function handleAuth(request, env, url, cors, ctx) {
     const exp = Number((request.headers.get("X-Member-Token") || "").split(".")[1] || 0);
     if (exp - Date.now() / 1000 < MEMBER_REFRESH_DAYS * 86400) out.token = await makeMemberToken(env, who.id, MEMBER_TOKEN_DAYS);
     return json(out, 200, cors);
+  }
+
+  // Refer a friend (REFERRALS=1): the member's link, friends and discount. Recounted when over an hour old.
+  if (request.method === "GET" && url.pathname === "/auth/referrals") {
+    if (!refOn(env)) return json({ ok: true, on: false }, 200, cors);
+    const who = await verifyMember(request, env);
+    if (!who.ok) return json({ error: who.error }, who.status, cors);
+    let m = await getMember(env, who.id);
+    if (!m || m.seatOf) return json({ ok: true, on: false, team: true }, 200, cors);
+    if ((await refList(env, m.id)).length && (!m.refStats || Date.now() - Date.parse(m.refStats.at) > 3600e3 || url.searchParams.get("fresh") === "1")) {
+      try { await refSync(env, m.id); m = await getMember(env, m.id); } catch (e) { console.error("referral sync failed", e && e.message); }
+    }
+    return json({ ok: true, ...(await refView(env, m)) }, 200, cors);
   }
 
   // A signed-in member adds a promo code to their account.
@@ -5816,6 +6084,7 @@ async function handleAuth(request, env, url, cors, ctx) {
       const next = to === from ? await saveMember(env, { id: m.id, planSource: "stripe", pendingPlan: null })
         : up ? await saveMember(env, { id: m.id, plan: to, status: "active", planSource: "stripe", upgradedAt: now, previousPlan: from, pendingPlan: null })
         : await saveMember(env, { id: m.id, planSource: "stripe", pendingPlan: { plan: to, from: new Date(subPeriodEnd(sub) * 1000).toISOString(), at: now } });
+      if (refOn(env) && (await refList(env, m.id)).length) await refSync(env, m.id, true).catch((e) => console.error("referral after plan change", e && e.message));
       return json({ ok: true, account: accountView(next, env) }, 200, cors);
     }
     if (url.pathname === "/auth/account/delete") {
