@@ -35,6 +35,9 @@ html body .rail .nav a[data-v="analyse"]::after{content:none!important;display:n
 #vsSaved .chip.c-high{background:rgba(63,122,78,.14);color:var(--sv-good)}
 #vsSaved .chip.c-medium{background:var(--sv-ts);color:var(--sv-t)}
 #vsSaved .chip.c-low{background:rgba(154,106,18,.14);color:var(--sv-warn)}
+#vsSaved .chip.ty{background:#fff;color:var(--sv-td);border:1px solid #BFD0D7}
+#vsSaved .chip.ty-iv{background:#074F6E;color:#fff;border-color:#074F6E}
+#vsSaved .chip.ty-xray{background:var(--sv-o);color:#0B2530;border-color:var(--sv-o)}
 #vsSaved .chip.st{background:var(--sv-os);color:#5F6416}
 #vsSaved .sv-dash{color:#9AACB4}
 #vsSaved .sv-btn{appearance:none;border:0;border-radius:10px;padding:9px 16px;font:inherit;font-size:14px;font-weight:700;cursor:pointer;background:var(--sv-o);color:#fff;display:inline-flex;align-items:center;gap:7px;text-decoration:none;white-space:nowrap;transition:background .15s,box-shadow .15s}
@@ -85,6 +88,9 @@ html body .rail .nav a[data-v="analyse"]::after{content:none!important;display:n
   var W='https://vs-valuation.still-bonus-0cfa.workers.dev';
   var TYPES={flat:'Flat',terraced_house:'Terraced house',semi_detached_house:'Semi-detached house',detached_house:'Detached house',bungalow:'Bungalow',maisonette:'Maisonette'};
   var FIN={very_high:'High-end',high:'Refreshed',average:'Average',below_average:'Needs some work',unmodernised:'Needs full refurb'};
+  var TOOLS={iv:'Instant Valuation',hmo:'HMO Valuation',commercial:'Commercial Valuation',reno:'Renovation Cost Estimate',xray:'Equity X-Ray'};
+  var TOOLHASH={hmo:'#hmo',commercial:'#commercial',reno:'#reno',xray:'#xray'};
+  function tool(r){return TOOLS[r.tool]?r.tool:'iv'}
   var STAGES=[['','No stage'],['watching','Watching'],['viewing','Viewing booked'],['offer','Offer made'],['agreed','Offer accepted'],['bought','Bought'],['passed','Passed']];
   var I={
     pdf:'<path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"/><path d="M14 3v6h6M12 12v6M9 15l3 3 3-3"/>',
@@ -114,14 +120,15 @@ html body .rail .nav a[data-v="analyse"]::after{content:none!important;display:n
     return '<span class="chip bad">'+p+'% above value</span>';
   }
   function title(r){return r.address?r.address+', '+r.postcode:r.postcode}
-  function bits(r){var b=[];if(TYPES[r.type])b.push(TYPES[r.type]);if(r.beds!=null&&r.beds!=='')b.push(r.beds+' bed');if(r.sqft)b.push(Math.round(r.sqft).toLocaleString('en-GB')+' sq ft');if(FIN[r.finish])b.push(FIN[r.finish]);return b.join(' · ')}
+  function bits(r){if(tool(r)!=='iv')return r.detail||'';var b=[];if(TYPES[r.type])b.push(TYPES[r.type]);if(r.beds!=null&&r.beds!=='')b.push(r.beds+' bed');if(r.sqft)b.push(Math.round(r.sqft).toLocaleString('en-GB')+' sq ft');if(FIN[r.finish])b.push(FIN[r.finish]);return b.join(' · ')}
   function stageName(s){for(var i=0;i<STAGES.length;i++)if(STAGES[i][0]===s)return STAGES[i][1];return ''}
 
-  var D=null,open='',q='',sort='new',stage='',busy=false,sec,box;
+  var D=null,open='',q='',sort='new',stage='',ftype='',busy=false,sec,box;
 
   function sorted(){
     var list=(D&&D.items||[]).filter(function(r){
-      if(q){var t=(title(r)+' '+(r.note||'')).toLowerCase();if(t.indexOf(q)<0)return false}
+      if(q){var t=(title(r)+' '+(r.note||'')+' '+(r.detail||'')+' '+(r.ref||'')).toLowerCase();if(t.indexOf(q)<0)return false}
+      if(ftype&&tool(r)!==ftype)return false;
       if(stage==='starred')return !!r.star;
       if(stage&&stage!=='all')return (r.stage||'')===stage;
       return true;
@@ -140,23 +147,26 @@ html body .rail .nav a[data-v="analyse"]::after{content:none!important;display:n
     it.forEach(function(r){if(String(r.at).slice(0,7)===m)month++;if(/^(viewing|offer|agreed)$/.test(r.stage||''))live++;if(r.star)star++});
     return '<div class="sv-tiles">'+
       '<div class="sv-tile"><b>'+it.length+'</b><span>Saved properties</span></div>'+
-      '<div class="sv-tile"><b>'+month+'</b><span>Valued this month</span></div>'+
+      '<div class="sv-tile"><b>'+month+'</b><span>Added this month</span></div>'+
       '<div class="sv-tile o"><b>'+(D.deals?live:'–')+'</b><span>Deals in progress</span></div>'+
       '<div class="sv-tile o"><b>'+(D.deals?star:'–')+'</b><span>Starred</span></div></div>';
   }
   function row(r){
-    var on=open===r.key;
+    var on=open===r.key,tl=tool(r),iv=tl==='iv';
     return '<tr class="sv-row'+(on?' open':'')+'" data-k="'+esc(r.key)+'" tabindex="0" aria-expanded="'+on+'">'+
       '<td><div class="sv-addr">'+(r.star?'<span class="sv-star" title="Starred">★</span>':'')+esc(title(r))+'</div><div class="sv-sub">'+esc(bits(r))+(r.stage?' <span class="chip st">'+esc(stageName(r.stage))+'</span>':'')+'</div></td>'+
+      '<td><span class="chip ty ty-'+tl+'">'+esc(TOOLS[tl])+'</span></td>'+
       '<td class="hm" style="white-space:nowrap;color:var(--sv-mu)">'+esc(day(r.at))+'</td>'+
-      '<td class="n sv-val"><b>'+(gbp(r.saleValue)||dash())+'</b>'+conf(r.confidence)+'</td>'+
+      (iv?'<td class="n sv-val"><b>'+(gbp(r.saleValue)||dash())+'</b>'+conf(r.confidence)+'</td>'+
       '<td class="n hm">'+(gbp(r.refinanceValue)||dash())+'</td>'+
-      '<td class="n hm">'+(gbp(r.resaleValue)||dash())+'</td>'+
+      '<td class="n hm">'+(gbp(r.resaleValue)||dash())+'</td>':
+      '<td class="n sv-val" colspan="3"><b>'+(esc(r.headline)||dash())+'</b>'+conf(r.confidence)+'</td>')+
       '<td class="n">'+(gbp(r.asking)||dash())+'</td>'+
-      '<td class="hm">'+vsAsk(r)+'</td></tr>'+
+      '<td class="hm">'+(iv?vsAsk(r):dash())+'</td></tr>'+
       (on?detail(r):'');
   }
   function detail(r){
+    if(tool(r)!=='iv')return detailOther(r);
     var facts='<div class="sv-facts">'+
       '<div class="sv-fact"><small>Value today</small><b>'+(gbp(r.saleValue)||'–')+'</b>'+conf(r.confidence)+'</div>'+
       '<div class="sv-fact"><small>Refinance value (GDV)</small><b>'+(gbp(r.refinanceValue)||'–')+'</b>'+conf(r.refinanceConfidence)+'</div>'+
@@ -167,13 +177,23 @@ html body .rail .nav a[data-v="analyse"]::after{content:none!important;display:n
       '<button type="button" class="sv-btn sec sm" data-a="again">'+ic('again')+'Value again</button>'+
       '<span data-a="delwrap"><button type="button" class="sv-btn del sm" data-a="del">'+ic('trash')+'Remove</button></span></div>'+
       '<p class="sv-sub" style="margin:10px 0 0">Valued '+esc(day(r.at))+'. Value again for today’s figure; it uses one valuation from your allowance unless you valued it with the same details this month.</p>';
-    var deal=D.deals?
+    return '<tr class="sv-det"><td colspan="8"><div class="sv-detgrid"><div>'+facts+acts+'</div>'+dealBox(r)+'</div></td></tr>';
+  }
+  function dealBox(r){
+    return D.deals?
       '<div class="sv-deal"><div class="row"><div style="flex:1 1 180px"><label for="svStage">Deal stage</label><select id="svStage">'+STAGES.map(function(s){return '<option value="'+s[0]+'"'+((r.stage||'')===s[0]?' selected':'')+'>'+s[1]+'</option>'}).join('')+'</select></div>'+
       '<button type="button" class="sv-btn sec sm" data-a="star" aria-pressed="'+!!r.star+'">'+ic('star')+(r.star?'Starred':'Star')+'</button></div>'+
       '<label for="svNote">Notes</label><textarea id="svNote" maxlength="1000" placeholder="Agent, viewing notes, offer made, works needed...">'+esc(r.note||'')+'</textarea>'+
       '<div style="margin-top:8px"><button type="button" class="sv-btn dark sm" data-a="save">Save</button><span class="sv-msg" id="svMsg" role="status"></span></div></div>'
       :'<div class="sv-lock"><b>Track this as a deal</b><p>Add notes, a deal stage and a star to any saved property with Pro, Investor or Partner.</p><button type="button" class="sv-btn sm" data-a="up">See plans</button></div>';
-    return '<tr class="sv-det"><td colspan="7"><div class="sv-detgrid"><div>'+facts+acts+'</div>'+deal+'</div></td></tr>';
+  }
+  function detailOther(r){
+    var tl=tool(r);
+    var facts='<div class="sv-fact" style="margin-bottom:14px"><small>'+esc(TOOLS[tl])+(r.ref?' \u00b7 '+esc(r.ref):'')+'</small><b>'+(esc(r.headline)||'\u2013')+'</b>'+conf(r.confidence)+(r.result&&r.result!==r.headline?'<div class="sv-sub" style="margin-top:4px">'+esc(r.result)+'</div>':'')+(r.detail?'<div class="sv-sub">'+esc(r.detail)+'</div>':'')+'</div>';
+    var acts='<div class="sv-acts"><button type="button" class="sv-btn sm" data-a="open">Open '+esc(TOOLS[tl])+'</button>'+
+      '<span data-a="delwrap"><button type="button" class="sv-btn del sm" data-a="del">'+ic('trash')+'Remove</button></span></div>'+
+      '<p class="sv-sub" style="margin:10px 0 0">'+(tl==='xray'?'Requested ':'Checked ')+esc(day(r.at))+'.'+(tl==='xray'?' We email your Equity X-Ray when it is ready.':'')+'</p>';
+    return '<tr class="sv-det"><td colspan="8"><div class="sv-detgrid"><div>'+facts+acts+'</div>'+dealBox(r)+'</div></td></tr>';
   }
   function render(){
     if(!box)return;
@@ -181,18 +201,19 @@ html body .rail .nav a[data-v="analyse"]::after{content:none!important;display:n
     if(!D){box.innerHTML='<div class="sv-panel sv-empty"><p>Loading your saved properties…</p></div>';return}
     if(D.error){box.innerHTML='<div class="sv-panel sv-empty"><h2>We couldn’t load your saved properties</h2><p>'+esc(D.error)+'</p><button type="button" class="sv-btn" data-a="retry">Try again</button></div>';return}
     var it=D.items||[];
-    var intro='<p class="sv-intro">Every property you value is saved here automatically, with its report. Click a property to download the report, open it in the Deal Stacker or value it again'+(D.deals?', and to keep notes and track the deal.':'.')+'</p>';
+    var intro='<p class="sv-intro">Every valuation, check and Equity X-Ray request you make is saved here automatically. The Type column shows which tool it came from. Click a row to see more'+(D.deals?', keep notes and track the deal.':'.')+'</p>';
     if(!it.length){box.innerHTML=intro+'<div class="sv-panel sv-empty"><h2>No saved properties yet</h2><p>Value a property and it will appear here, with its report, ready for your deal.</p><a class="sv-btn" href="#explore">'+ic('home')+'Value a property</a></div>';return}
     var list=sorted();
     var stOpts='<option value="all">All properties</option>'+(D.deals?'<option value="starred"'+(stage==='starred'?' selected':'')+'>Starred</option>'+STAGES.slice(1).map(function(s){return '<option value="'+s[0]+'"'+(stage===s[0]?' selected':'')+'>'+s[1]+'</option>'}).join(''):'');
     box.innerHTML=intro+tiles()+
       '<div class="sv-bar"><input type="search" id="svQ" placeholder="Search address, postcode'+(D.deals?' or notes':'')+'" value="'+esc(q)+'" aria-label="Search saved properties">'+
+      '<select id="svTy" aria-label="Filter by type"><option value="">All types</option>'+Object.keys(TOOLS).map(function(k){return '<option value="'+k+'"'+(ftype===k?' selected':'')+'>'+TOOLS[k]+'</option>'}).join('')+'</select>'+
       (D.deals?'<select id="svSt" aria-label="Filter by deal stage">'+stOpts+'</select>':'')+
       '<select id="svSort" aria-label="Sort"><option value="new">Newest first</option><option value="old">Oldest first</option><option value="high">Highest value</option><option value="low">Lowest value</option><option value="gap">Furthest below value</option></select></div>'+
-      '<div class="sv-panel"><div class="sv-wrap"><table><thead><tr><th>Property</th><th class="hm">Valued</th><th class="n">Value today</th><th class="n hm">Refinance (GDV)</th><th class="n hm">Resale</th><th class="n">Asking</th><th class="hm">Asking vs value</th></tr></thead><tbody>'+
-      (list.length?list.map(row).join(''):'<tr><td colspan="7" class="sv-sub" style="padding:22px">No saved properties match.</td></tr>')+
+      '<div class="sv-panel"><div class="sv-wrap"><table><thead><tr><th>Property</th><th>Type</th><th class="hm">Date</th><th class="n">Value today / result</th><th class="n hm">Refinance (GDV)</th><th class="n hm">Resale</th><th class="n">Asking</th><th class="hm">Asking vs value</th></tr></thead><tbody>'+
+      (list.length?list.map(row).join(''):'<tr><td colspan="8" class="sv-sub" style="padding:22px">No saved properties match.</td></tr>')+
       '</tbody></table></div></div>'+
-      '<p class="sv-foot">Showing '+list.length+' of '+it.length+'. We keep your last '+(D.max||200)+' valuations; reports stay available for 13 months. Asking price shows when you entered one or uploaded listing screenshots. Automated estimate, not a RICS valuation.</p>';
+      '<p class="sv-foot">Showing '+list.length+' of '+it.length+'. We keep up to '+(D.max||200)+' Instant Valuations and '+(D.max||200)+' other checks; reports stay available for 13 months. Asking price shows when you entered one or uploaded listing screenshots. Automated estimate, not a RICS valuation.</p>';
     var s=box.querySelector('#svSort');if(s)s.value=sort;
   }
   function find(k){var it=D&&D.items||[];for(var i=0;i<it.length;i++)if(it[i].key===k)return it[i];return null}
@@ -207,7 +228,7 @@ html body .rail .nav a[data-v="analyse"]::after{content:none!important;display:n
     location.hash='#explore';
     var n=0;(function go(){var pc=document.getElementById('pdPc'),f=document.getElementById('pdFind');if((!pc||!f)&&n++<20)return setTimeout(go,150);if(!pc||!f)return;
       pc.value=r.postcode||'';var num=document.getElementById('pdNum');if(num)num.value=String(r.address||'').split(',')[0];
-      pc.dispatchEvent(new Event('input',{bubbles:true}));f.click()})();
+      pc.dispatchEvent(new Event('input',{bubbles:true}));if(f.tagName==='FORM'){if(f.requestSubmit)f.requestSubmit();else f.dispatchEvent(new Event('submit',{cancelable:true}))}else f.click()})();
   }
   function toDealStacker(r){
     var v=r.refinanceValue||r.saleValue;
@@ -223,7 +244,8 @@ html body .rail .nav a[data-v="analyse"]::after{content:none!important;display:n
       if(act==='retry'){D=null;render();load();return}
       if(act==='up'){upgrade();return}
       if(!r)return;
-      if(act==='ds')toDealStacker(r);
+      if(act==='open'){var h=TOOLHASH[tool(r)];if(h)location.hash=h}
+      else if(act==='ds')toDealStacker(r);
       else if(act==='again')valueAgain(r);
       else if(act==='del'){var w=a.parentNode;w.innerHTML='<span class="sv-confirm">Remove from your list?</span><button type="button" class="sv-btn del sm" data-a="delyes">Yes, remove</button> <button type="button" class="sv-btn sec sm" data-a="delno">Keep it</button>'}
       else if(act==='delno')render();
@@ -249,7 +271,7 @@ html body .rail .nav a[data-v="analyse"]::after{content:none!important;display:n
       box.addEventListener('click',click);
       box.addEventListener('keydown',function(e){if(e.key==='Enter'&&e.target.matches('tr.sv-row'))click(e)});
       box.addEventListener('input',function(e){if(e.target.id==='svQ'){q=e.target.value.trim().toLowerCase();var p=e.target.selectionStart;render();var n=box.querySelector('#svQ');if(n){n.focus();try{n.setSelectionRange(p,p)}catch(x){}}}});
-      box.addEventListener('change',function(e){if(e.target.id==='svSort'){sort=e.target.value;render()}else if(e.target.id==='svSt'){stage=e.target.value;render()}});
+      box.addEventListener('change',function(e){if(e.target.id==='svSort'){sort=e.target.value;render()}else if(e.target.id==='svSt'){stage=e.target.value;render()}else if(e.target.id==='svTy'){ftype=e.target.value;render()}});
     }else box=document.getElementById('vsSaved');
     return true;
   }
