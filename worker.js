@@ -2461,7 +2461,7 @@ async function avmAsking(env, pc) {
 // postcode to a queue (one KV write); the cron works through it a few steps per run. Areas finished per
 // day are capped (AVM_DB_DAILY, default 8 on the free plan's 1,000 KV writes a day; raise on Workers Paid).
 const AVM_DBQ = "avmdbq";
-export function avmQueueAdd(q, pc, max = 50) {
+export function avmQueueAdd(q, pc, max = 500) {
   const list = (q && Array.isArray(q.list)) ? q.list : [];
   if (list.includes(pc) || list.length >= max) return null;
   return { ...(q || {}), list: [...list, pc] };
@@ -2473,23 +2473,42 @@ async function avmDbEnqueue(env, pc) {
   if (next) await env.USAGE.put(AVM_DBQ, JSON.stringify(next));
 }
 async function avmDbCron(env) {
+  // Several areas per run, up to AVM_DB_RUN_STEPS steps (default 40). KV reads can be up to a minute
+  // stale and valuations add to the queue at the same time, so areas already built are skipped here
+  // and the queue is read again just before it is written back.
   const q = JSON.parse(await env.USAGE.get(AVM_DBQ) || "null");
   if (!q || !q.list || !q.list.length) return;
   const day = new Date().toISOString().slice(0, 10);
-  const doneToday = q.day === day ? q.doneToday || 0 : 0;
-  if (doneToday >= parseInt(env.AVM_DB_DAILY || "8", 10)) return;
-  const pc = q.list[0];
-  const steps = parseInt(env.AVM_DB_STEPS || "4", 10);
-  let r = null;
-  for (let i = 0; i < steps; i++) {
-    r = await avmDbStep(env, pc);
-    if (r.done || r.error) break;
+  let doneToday = q.day === day ? q.doneToday || 0 : 0;
+  const daily = parseInt(env.AVM_DB_DAILY || "8", 10);
+  let budget = parseInt(env.AVM_DB_RUN_STEPS || "40", 10);
+  const drop = new Set();
+  let last = q.last || null;
+  for (const pc of q.list) {
+    if (budget <= 0 || doneToday >= daily) break;
+    const key = pc.replace(" ", "");
+    if (await env.USAGE.get("avmlr:" + key)) {
+      if (!(await env.USAGE.get("avmtrain:" + key))) { try { await avmNatTrainArea(env, pc); } catch (e) {} }
+      drop.add(pc);
+      continue;
+    }
+    let r = null;
+    while (budget > 0) {
+      r = await avmDbStep(env, pc);
+      budget--;
+      if (r.done || r.error) break;
+    }
+    if (r && r.done) { try { await avmNatTrainArea(env, pc); } catch (e) {} }
+    if (r && (r.done || r.error)) {
+      drop.add(pc);
+      doneToday++;
+      last = { pc, at: new Date().toISOString(), rows: r.rows || 0, error: r.error || null };
+    } else break;
   }
-  if (r && r.done) { try { await avmNatTrainArea(env, pc); } catch (e) {} }
-  if (r && (r.done || r.error)) {
-    // Finished (or Land Registry refused it): take it off the queue; a failed area can be queued again later.
-    await env.USAGE.put(AVM_DBQ, JSON.stringify({ list: q.list.slice(1), day, doneToday: doneToday + 1, last: { pc, at: new Date().toISOString(), rows: r.rows || 0, error: r.error || null } }));
-  }
+  if (!drop.size && doneToday === (q.day === day ? q.doneToday || 0 : 0)) return;
+  const now = JSON.parse(await env.USAGE.get(AVM_DBQ) || "null") || q;
+  const list = [...new Set([...(now.list || []), ...q.list])].filter((p) => !drop.has(p));
+  await env.USAGE.put(AVM_DBQ, JSON.stringify({ list, day, doneToday, last }));
 }
 
 // Disagreement check: when our as-is figure is more than 20% from the home's own last sale (brought up to
