@@ -98,6 +98,14 @@ export default {
       if (!env.USAGE) return json({ error: "Not found" }, 404, cors);
       return json(await avmStats(env, url.searchParams.get("fresh") === "1"), 200, cors);
     }
+    if (request.method === "GET" && url.pathname === "/avm-test/value") {
+      // Test only (4 Dec 2026): run the member valuation for given details as test id "avmtest-runner", without
+      // touching any member's allowance, history or reports. ?b=<JSON body as the page sends it>.
+      if (env.AVM_TEST_OPEN !== "1" || !env.USAGE) return json({ error: "Not found" }, 404, cors);
+      const body = url.searchParams.get("b") || "{}";
+      const req = new Request(url.origin + "/pd/value", { method: "POST", headers: { "content-type": "application/json" }, body });
+      return handlePd(req, env, new URL(url.origin + "/pd/value"), cors, ctx, "avmtest-runner");
+    }
     if (request.method === "GET" && (url.pathname === "/avm-test" || url.pathname === "/avm-test/summary" || url.pathname === "/avm-test/repeat" || url.pathname === "/avm-test/vs-pd" || url.pathname === "/avm-test/h2h" || url.pathname === "/avm-test/db" || url.pathname === "/avm-test/national" || url.pathname === "/avm-test/live")) {
       if (env.AVM_TEST_OPEN !== "1" || !env.USAGE) return json({ error: "Not found" }, 404, cors);
       return handleAvmTest(env, url, cors);
@@ -1719,8 +1727,8 @@ export function epcAreaNotes(epc, memberSqft, now) {
   return out;
 }
 
-async function handlePd(request, env, url, cors, ctx) {
-  const who = await verifyMember(request, env);
+async function handlePd(request, env, url, cors, ctx, testId) {
+  const who = testId ? { ok: true, id: testId } : await verifyMember(request, env);
   if (!who.ok) return json({ error: who.error }, who.status, cors);
   const id = who.id;
   try {
@@ -1974,13 +1982,13 @@ async function handlePd(request, env, url, cors, ctx) {
       let photoSurvey = null;
       if (lr) { out.photoRead = { finish: lr.finish, minutesAgo: Math.round((Date.now() - lr.at) / 60000) }; photoSurvey = { modelCond: lr.modelCond ?? null, surveyCond: lr.surveyCond ?? null, source: lr.surveySource || null, rooms: lr.rooms || null, check: photoCrossCheck(out.saleValue, out.refinanceValue, lr.cosmetic, lr.contingency ?? 0.1) }; }
       if (env.AVM_EXPLAIN === "1") { try { out.explain = avmExplain(out); } catch (e) {} }
-      if (!repeat) {
+      if (!repeat && id !== "avmtest-runner") {
         const item = { key: cacheKey, at: new Date().toISOString(), postcode: pc, address, saleValue: out.saleValue, refinanceValue: out.refinanceValue, low, high };
         await env.USAGE.put("pdrecent:" + id, JSON.stringify([item, ...recent.filter((r) => r.key !== cacheKey)].slice(0, 50)));
         await logValuation(env, id, item, out, photoSurvey);
       }
       // Downloadable PDF report with the comparable sales, also emailed to the member (REPORT_EMAIL).
-      try { out.report = await reportForValuation(env, ctx, url.origin, id, cacheKey, out); } catch (e) { console.error("report failed", e && e.message); }
+      if (id !== "avmtest-runner") try { out.report = await reportForValuation(env, ctx, url.origin, id, cacheKey, out); } catch (e) { console.error("report failed", e && e.message); }
       return json(out, 200, cors);
     }
     return json({ error: "Not found" }, 404, cors);
