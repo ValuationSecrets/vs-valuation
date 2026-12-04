@@ -119,7 +119,7 @@
     var signed=!!tok();
     var last='';for(var i=chat.length-1;i>=0;i--){if(chat[i].role==='user'){last=chat[i].content;break}}
     form.innerHTML='<h4>Send to our team</h4>'+
-      '<p>'+(chat.length?'We\'ll send them this chat so you don\'t have to repeat yourself. ':'')+'They\'ll reply by email'+(signed?' to the email on your account':'')+', usually within one working day.</p>'+
+      '<p>'+(chat.length?'We\'ll send them this chat so you don\'t have to repeat yourself. ':'')+'We\'ll reply by email'+(signed?' to the email on your account':'')+' within 1 working day.</p>'+
       (signed?'':'<label for="vshName">Your name</label><input id="vshName" autocomplete="name" maxlength="60"><label for="vshEmail">Your email</label><input id="vshEmail" type="email" autocomplete="email" maxlength="200" required>')+
       '<label for="vshMsg">'+(chat.length?'Anything to add? (optional)':'How can we help?')+'</label><textarea id="vshMsg" maxlength="3000">'+(chat.length?'':esc(last))+'</textarea>'+
       '<button type="submit" class="vsh-team">Send to our team</button><button type="button" class="vsh-link" data-back>Back to the chat</button><div class="vsh-msg" role="status"></div>';

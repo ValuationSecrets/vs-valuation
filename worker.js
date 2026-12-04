@@ -7146,7 +7146,7 @@ export function reportPdf(r) {
 //   SUPPORT_TAG         var, GHL tag that starts the "New support request" workflow, default vs-support-request
 //   SUPPORT_FIELD_ID    var, optional id of a GHL contact custom field (large text) that gets the latest
 //                       request, so the workflow email can show it; without it the request is a contact note only.
-//   SUPPORT_EMAIL       var, shown to members as a last resort, default info@wealthdragons.co.uk
+//   SUPPORT_EMAIL       var, shown to members as a last resort, default support@valuationsecrets.co.uk
 // KV: suppreq:<ISO time>:<ref> = request (kept 400 days), suppday:<YYYY-MM-DD>:<id or ip>, suppglobal:<YYYY-MM-DD>.
 
 export const SUPPORT_GUIDE = `
@@ -7198,6 +7198,9 @@ ACCOUNT AND BILLING
 - Cancel: My Account, Billing, "Cancel membership" if you see it. You keep access to the end of the period you have paid for and are not charged again. If you don't see the button, our team will cancel it for you.
 - Payments are handled by Stripe; we never see card numbers. Changing the card, invoices, receipts, refunds and anything about a charge are handled by our team.
 - Within 14 days of joining, members can ask for a refund, less a fair amount for anything used. Only our team can decide refunds.
+
+CONTACTING OUR TEAM
+- Press "Send to our team" in this help window, or email support@valuationsecrets.co.uk. Our team replies by email within 1 working day.
 `.trim();
 
 const SUPPORT_SYSTEM = [
@@ -7356,10 +7359,10 @@ async function handleSupport(request, env, url, cors, ctx) {
     }
     rec.sentToTeam = ghlOk;
     await env.USAGE.put(`suppreq:${at}:${ref}`, JSON.stringify(rec), { expirationTtl: 400 * 86400 });
-    const fallback = env.SUPPORT_EMAIL || "info@wealthdragons.co.uk";
+    const fallback = env.SUPPORT_EMAIL || "support@valuationsecrets.co.uk";
     return json({ ok: true, ref, sentToTeam: ghlOk,
-      message: ghlOk ? `Thanks, we've sent this to our team (reference ${ref}). They'll reply by email${email ? " to " + email : ""}, usually within one working day.`
-        : `Thanks, we've saved your request (reference ${ref}). If you don't hear from us within one working day, please email ${fallback} with this reference.` }, 200, cors);
+      message: ghlOk ? `Thanks, we've sent this to our team (reference ${ref}). We'll reply by email${email ? " to " + email : ""} within 1 working day.`
+        : `Thanks, we've saved your request (reference ${ref}). If you don't hear from us within 1 working day, please email ${fallback} with this reference.` }, 200, cors);
   }
 
   return json({ error: "Not found" }, 404, cors);
