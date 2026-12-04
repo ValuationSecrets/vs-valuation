@@ -26,3 +26,8 @@ test("a seller's own asking price counts for half and never raises confidence", 
   assert.equal(l.evidence.asking.weight, 0.5);
   assert.equal(l.confidence, "high");
 });
+test("a twin on the same street with the same floor area blocks the match", () => {
+  const others = [{ address: "8 Telephone Road, Southsea, PO4 0AY", type: "terraced_house", sqf: 968 }];
+  assert.equal(avmFindListing(rows, { type: "terraced_house", sqft: 966, address: "6 Telephone Road, Southsea, PO4 0AY" }, others), null);
+  assert.equal(avmFindListing(rows, { type: "terraced_house", sqft: 966, address: "6 Telephone Road, Southsea, PO4 0AY" }, [{ ...others[0], sqf: 1200 }]).price, 260000);
+});

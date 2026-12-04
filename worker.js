@@ -2427,10 +2427,18 @@ async function avmSold(env, pc) {
 // so a listing counts as this home only when it is the same type, on the same street (and postcode,
 // when the listing shows one) and its floor area is within 6 sq ft of the home's (both usually come
 // from the same energy certificate). Exactly one such listing, or none is used.
-export function avmFindListing(rows, subject) {
+// others: sold homes nearby (our sales database). If another home on the same street has the same floor
+// area (identical flats in a block, matching terraces), a listing could be either, so none is used.
+export function avmFindListing(rows, subject, others) {
   const type = avmType(subject && subject.type), sqft = Number(subject && subject.sqft);
   const street = avmStreetKey(subject && subject.address), pc = avmPostcodeOf(subject && subject.address) || (subject && subject.postcode) || null;
   if (!type || !(sqft > 0) || !street || !Array.isArray(rows)) return null;
+  if (Array.isArray(others)) {
+    const me = normAddr(subject.address);
+    const twin = others.some((o) => o && o.address && normAddr(o.address) !== me && avmType(o.type) === type
+      && Math.abs(Number(o.sqf) - sqft) <= 6 && avmStreetKey(o.address) === street);
+    if (twin) return null;
+  }
   const hits = rows.filter((r) => {
     if (avmType(r.type) !== type || !(Number(r.price) > 0) || !(Number(r.sqf) > 0)) return false;
     if (Math.abs(Number(r.sqf) - sqft) > 6) return false;
@@ -2782,7 +2790,7 @@ async function avmForProperty(env, pc, p, crossCheck, address, askingPrice) {
   // recommended price), else the price the seller told the member (optional field). Off-market sellers
   // often ask more than the market, so a seller's price counts for less (AVM_SELLER_ASK_SHARE, default half).
   let listing = null;
-  if (env.AVM_LISTING === "1" && address) { try { listing = avmFindListing(asking, { type: p.property_type, sqft: p.internal_area, address: address + ", " + pc, postcode: pc }); } catch (e) {} }
+  if (env.AVM_LISTING === "1" && address) { try { listing = avmFindListing(asking, { type: p.property_type, sqft: p.internal_area, address: address + ", " + pc, postcode: pc }, sold); } catch (e) {} }
   const askSource = listing ? "listing" : askingPrice ? "seller" : null;
   const askUse = listing ? listing.price : askingPrice;
   const a1 = env.AVM_ASKING === "1" && askUse ? avmAskingBlend(a0, askUse, { ratio: parseFloat(env.AVM_ASK_RATIO) || undefined, source: askSource, listing, sellerPrice: askingPrice || null, share: askSource === "seller" ? (parseFloat(env.AVM_SELLER_ASK_SHARE) || 0.5) : 1 })
@@ -3002,7 +3010,8 @@ async function handleAvmTest(env, url, cors) {
             const lpc = avmPostcodeOf(v.address);
             if (!lpc) continue;
             const rows = await avmAsking(env, lpc);
-            const m = avmFindListing(rows, { type: v.type, sqft: v.sqft, address: v.address });
+            const lrAll = JSON.parse(await env.USAGE.get("avmlr:" + lpc.replace(" ", "")) || "[]");
+            const m = avmFindListing(rows, { type: v.type, sqft: v.sqft, address: v.address }, lrAll);
             found.push({ address: v.address, asking: v.asking, matched: m ? m.price : null, right: !!m && m.price === v.asking });
             if (!areas.has(lpc)) {
               areas.add(lpc);
@@ -3012,7 +3021,7 @@ async function handleAvmTest(env, url, cors) {
                 const key = normAddr(r.address);
                 if (seenAddr.has(key)) continue;
                 seenAddr.add(key); homes++;
-                const mm = avmFindListing(rows, { type: r.type, sqft: r.sqf, address: r.address });
+                const mm = avmFindListing(rows, { type: r.type, sqft: r.sqf, address: r.address }, lr);
                 if (mm && normAddr(r.address) !== normAddr(v.address)) wrong.push({ home: r.address, sqft: r.sqf, listing: mm.address, price: mm.price });
               }
             }
