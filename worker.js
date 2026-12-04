@@ -1841,7 +1841,7 @@ async function handlePd(request, env, url, cors, ctx) {
         delete out.cosmeticRefresh;
         if (env.AVM_PHOTO_COND !== "1") delete out.rooms;
         // What the photos said, so the valuation can tell the member (and we can check) whether it was used.
-        try { await env.USAGE.put("lreadlast:" + id, JSON.stringify({ at: Date.now(), finish: out.finishQuality || null, notes: out.conditionNotes.length, modelCond, surveyCond, surveySource: survey.source, rooms: survey.rooms, cosmetic: survey.cosmetic || null, contingency: survey.contingency }), { expirationTtl: 3600 }); } catch (e) {}
+        try { await env.USAGE.put("lreadlast:" + id, JSON.stringify({ at: Date.now(), pc: pdPostcode(b && b.postcode) || null, finish: out.finishQuality || null, notes: out.conditionNotes.length, modelCond, surveyCond, surveySource: survey.source, rooms: survey.rooms, cosmetic: survey.cosmetic || null, contingency: survey.contingency }), { expirationTtl: 3600 }); } catch (e) {}
         return json({ ...out, screenshots: images.length }, 200, cors);
       } catch (e) {
         console.error("listing read failed", e && e.message);
@@ -1870,6 +1870,19 @@ async function handlePd(request, env, url, cors, ctx) {
       };
       const missing = Object.keys(p).filter((k) => p[k] === "" || p[k] === null);
       if (missing.length) return json({ error: missing.includes("internal_area") ? "Please enter the floor area in square feet (300 or more)." : "Please fill in every property detail." }, 400, cors);
+      // The member's last photo read (4 Dec 2026). It counts only for this home: same postcode when the page sent one,
+      // otherwise only for the next valuation, and not after the member pressed Clear photos.
+      let lr = null, photoOverrule = null;
+      try {
+        const x = JSON.parse(await env.USAGE.get("lreadlast:" + id) || "null");
+        if (x && Date.now() - x.at < 30 * 60000 && !b.photosCleared && (!x.pc || x.pc === pc)) lr = x;
+        if (x && !x.pc) await env.USAGE.delete("lreadlast:" + id);
+      } catch (e) {}
+      // AVM_PHOTO_OVERRULE=1 (Vincent, 4 Dec 2026): the condition read from this home's photos overrules the one chosen.
+      if (env.AVM_PHOTO_OVERRULE === "1" && lr && lr.finish && PD_FINISH.includes(lr.finish) && lr.finish !== p.finish_quality) {
+        photoOverrule = { chosen: p.finish_quality, photos: lr.finish };
+        p.finish_quality = lr.finish;
+      }
       // The EPC address list already ends in the postcode; drop it so the card doesn't show it twice (4 Dec 2026).
       const address = String(b.address || "").replace(/[<>]/g, "").trim().slice(0, 120).replace(/,?\s*[A-Z]{1,2}[0-9][0-9A-Z]?\s*[0-9][A-Z]{2}\s*$/i, "").trim();
       const askingPrice = int(String(b.askingPrice == null ? "" : b.askingPrice).replace(/[£,\s]/g, ""), 10000, 20000000);
@@ -1914,7 +1927,8 @@ async function handlePd(request, env, url, cors, ctx) {
       const low = round(v.estimate - v.margin), high = round(v.estimate + v.margin);
       const out = {
         postcode: pc, address, details: p, askingPrice,
-        conditionSource: ["photos", "screenshots", "member"].includes(String(b.conditionSource || "")) ? String(b.conditionSource) : null,
+        conditionSource: photoOverrule ? "photos" : ["photos", "screenshots", "member"].includes(String(b.conditionSource || "")) ? String(b.conditionSource) : null,
+        conditionOverruled: photoOverrule || undefined,
         saleValue: round(v.estimate), low, high, confidence: v.confidence,
         // Lender-style figure: the lower end of the range.
         refinanceValue: low,
@@ -1958,10 +1972,7 @@ async function handlePd(request, env, url, cors, ctx) {
       } catch (e) { console.error("tenure failed", e && e.message); }
       avmGdvFloor(out);
       let photoSurvey = null;
-      try { const lr = JSON.parse(await env.USAGE.get("lreadlast:" + id) || "null"); if (lr && Date.now() - lr.at < 30 * 60000) { out.photoRead = { finish: lr.finish, minutesAgo: Math.round((Date.now() - lr.at) / 60000) }; photoSurvey = { modelCond: lr.modelCond ?? null, surveyCond: lr.surveyCond ?? null, source: lr.surveySource || null, rooms: lr.rooms || null, check: photoCrossCheck(out.saleValue, out.refinanceValue, lr.cosmetic, lr.contingency ?? 0.1) }; }
-        // A photo read belongs to the next valuation only (4 Dec 2026: Almond Way's photos were shown against Innis Avenue).
-        if (lr && !repeat) await env.USAGE.delete("lreadlast:" + id);
-      } catch (e) {}
+      if (lr) { out.photoRead = { finish: lr.finish, minutesAgo: Math.round((Date.now() - lr.at) / 60000) }; photoSurvey = { modelCond: lr.modelCond ?? null, surveyCond: lr.surveyCond ?? null, source: lr.surveySource || null, rooms: lr.rooms || null, check: photoCrossCheck(out.saleValue, out.refinanceValue, lr.cosmetic, lr.contingency ?? 0.1) }; }
       if (env.AVM_EXPLAIN === "1") { try { out.explain = avmExplain(out); } catch (e) {} }
       if (!repeat) {
         const item = { key: cacheKey, at: new Date().toISOString(), postcode: pc, address, saleValue: out.saleValue, refinanceValue: out.refinanceValue, low, high };
@@ -3061,7 +3072,8 @@ export function avmExplain(out) {
   const fin = out.details && out.details.finish_quality;
   const finName = { unmodernised: "needs full modernisation", below_average: "below average, needs some work", average: "average", high: "high, recently refurbished", very_high: "very high, high-end finish" }[fin];
   const fromPhotos = out.conditionSource === "screenshots" || out.conditionSource === "photos";
-  if (finName) lines.unshift(`Condition: ${finName}, ${fromPhotos ? "read from your photos" : "as you chose"}.`);
+  const chosenName = out.conditionOverruled && { unmodernised: "needs full modernisation", below_average: "below average", average: "average", high: "high", very_high: "very high" }[out.conditionOverruled.chosen];
+  if (finName) lines.unshift(`Condition: ${finName}, ${fromPhotos ? "read from your photos" : "as you chose"}${chosenName ? ` (you chose ${chosenName}, but the photos of this home take priority)` : ""}.`);
   if (!fromPhotos && out.photoRead) {
     if (!out.photoRead.finish) lines.splice(1, 0, "Your photos didn't show enough of the inside to judge the condition, so we used the condition you chose.");
     else if (out.photoRead.finish !== fin) lines.splice(1, 0, `Your photos suggested ${String(out.photoRead.finish).replace("_", " ")} condition, but the condition was set differently when you pressed Value.`);

@@ -16,3 +16,10 @@ test("explains the figure in plain steps", () => {
   assert.ok(e.lines.some((l) => /prices nearby easing/.test(l)));
   assert.ok(!e.lines.some((l) => /—/.test(l)));
 });
+
+test("explain says when photos overruled the chosen condition", async () => {
+  const { avmExplain } = await import("../worker.js");
+  const out = { saleValue: 150000, refinanceValue: 190000, conditionSource: "photos", conditionOverruled: { chosen: "average", photos: "unmodernised" }, details: { finish_quality: "unmodernised" }, avm: { ok: true, evidence: { v2: { value: 200000, explain: {} } } } };
+  const e = avmExplain(out);
+  assert.match(e.lines[0], /read from your photos \(you chose average, but the photos of this home take priority\)/);
+});
