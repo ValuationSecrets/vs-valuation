@@ -4442,7 +4442,7 @@ async function handleAvmTest(env, url, cors) {
 //   POST /auth/login    { email, password } Answers { token, member }. 10 wrong tries per email per hour.
 //   GET|POST /auth/progress  With X-Member-Token. The member's training ticks { done: { key: 1 } }; POST replaces them.
 //   GET /auth/account                Signed-in member's own account (profile, privacy, prefs, plan, history) + lesson progress.
-//   POST /auth/account/profile|photo|prefs|password|email|delete  Change own record (password/email/delete need current password).
+//   POST /auth/account/profile|photo|prefs|password|email|delete|cancel  Change own record (password/email/delete need current password).
 //   GET /auth/account/photo          Own profile photo (data URL) or null.
 //   GET /auth/billing                Own GHL subscriptions + payments (needs payments read scopes on the GHL token).
 //   GET  /auth/me       With X-Member-Token. Answers the member's name, plan, allowances and use this
@@ -5113,6 +5113,26 @@ async function handleAuth(request, env, url, cors, ctx) {
       const next = await saveMember(env, { ...m, email });
       return json({ ok: true, account: accountView(next) }, 200, cors);
     }
+    // Cancel membership: the member asks to stop renewing. Saved on the member record and tagged in GHL
+    // ("vs-cancel-request"), where a workflow emails the member a confirmation and alerts the team, who cancel
+    // the subscription in GHL Payments. Access carries on until the end of the period already paid for.
+    if (url.pathname === "/auth/account/cancel") {
+      const tag = "vs-cancel-request";
+      if (b.undo) {
+        const { cancelRequest, ...rest } = m;
+        await save(rest);
+        if (env.GHL_API_TOKEN && !m.test) await ghl(env, "DELETE", `/contacts/${encodeURIComponent(m.id)}/tags`, { tags: [tag] }).catch(() => {});
+        return json({ ok: true, account: accountView(rest) }, 200, cors);
+      }
+      if (papOn(m)) return json({ error: "Your plan is included with your franchise licence, so there is nothing to cancel." }, 400, cors);
+      if (m.cancelRequest) return json({ ok: true, account: accountView(m) }, 200, cors);
+      const next = await save({ ...m, cancelRequest: { at: new Date().toISOString(), reason: String(b.reason || "").replace(/[\u0000-\u001f]/g, " ").trim().slice(0, 500) } });
+      if (env.GHL_API_TOKEN && !m.test) {
+        await ghl(env, "DELETE", `/contacts/${encodeURIComponent(m.id)}/tags`, { tags: [tag] }).catch(() => {});
+        await ghl(env, "POST", `/contacts/${encodeURIComponent(m.id)}/tags`, { tags: [tag] }).catch((e) => console.error("cancel tag failed", e && e.message));
+      }
+      return json({ ok: true, account: accountView(next) }, 200, cors);
+    }
     if (url.pathname === "/auth/account/delete") {
       if (b.cancel) { const { deleteRequest, ...rest } = m; await save(rest); return json({ ok: true, account: accountView(rest) }, 200, cors); }
       if (!(await pwOk())) return json({ error: "Your current password isn't right." }, 401, cors);
@@ -5208,6 +5228,7 @@ export function accountView(m) {
     hasPhoto: !!m.hasPhoto,
     passwordSet: (m.pw && m.pw.set) || null,
     deleteRequest: m.deleteRequest || null,
+    cancelRequest: m.cancelRequest ? { at: m.cancelRequest.at } : null,
   };
 }
 const money = (v) => { const n = Number(v); return Number.isFinite(n) ? Math.round(n * 100) / 100 : null; };
