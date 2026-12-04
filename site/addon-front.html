@@ -29,7 +29,9 @@ html.vsfp-on body{overflow:hidden!important}
 .vsfp-top{position:sticky;top:0;z-index:2;background:var(--td);color:#fff;border-bottom:1px solid rgba(255,255,255,.08)}
 .vsfp-top .vsfp-w{display:flex;align-items:center;gap:20px;min-height:68px}
 .vsfp-logo{display:flex;align-items:center;gap:10px;font-weight:750;font-size:19px;letter-spacing:-.01em;color:#fff;text-decoration:none;margin-right:auto}
-.vsfp-logo img{height:40px;width:auto}
+.vsfp-logo img{height:52px;width:auto;display:block}
+.vsfp-foot .vsfp-logo img{height:40px}
+@media(max-width:560px){.vsfp-logo img{height:38px}}
 .vsfp-nav{display:flex;gap:4px}
 .vsfp-nav button{background:none;border:0;color:#D9E6EB;font:inherit;font-size:15px;padding:10px 12px;border-radius:8px;cursor:pointer}
 .vsfp-nav button:hover{color:#fff;background:rgba(255,255,255,.08)}
@@ -301,6 +303,7 @@ html.vsfp-on body{overflow:hidden!important}
   </div></section>
 
   <footer class="vsfp-foot"><div class="vsfp-w">
+    <a class="vsfp-logo" href="/" data-vsfp="top" aria-label="Valuation Secrets home" style="flex-basis:100%;margin:0 0 6px"><span>Valuation Secrets</span></a>
     <span>&copy; <span id="vsfp-yr">2026</span> Valuation Secrets, a trading name of Wealth Dragons UK Ltd. Instant Valuations are automated estimates, not RICS valuations.</span>
     <nav aria-label="Legal"><a href="/terms">Terms of Use</a><a href="/privacy">Privacy Policy</a></nav>
   </div></footer>
@@ -335,7 +338,7 @@ html.vsfp-on body{overflow:hidden!important}
   var yr=document.getElementById('vsfp-yr'); if(yr) yr.textContent=new Date().getFullYear();
 
   // Use the site's own logo if the page has one.
-  try{var img=document.querySelector('.rail img, aside img, nav img'); if(img&&img.src){var l=fp.querySelector('.vsfp-logo');l.innerHTML='';var c=img.cloneNode();c.removeAttribute('id');c.removeAttribute('class');c.alt='Valuation Secrets';l.appendChild(c)}}catch(e){}
+  try{var img=document.querySelector('img.brand-logo')||document.querySelector('.rail img'); if(img&&img.src){[].forEach.call(fp.querySelectorAll('.vsfp-logo'),function(l){l.innerHTML='';var c=img.cloneNode();c.removeAttribute('id');c.removeAttribute('class');c.removeAttribute('style');c.alt='Valuation Secrets';l.appendChild(c)})}}catch(e){}
 
   var calm=window.matchMedia&&matchMedia('(prefers-reduced-motion: reduce)').matches;
   var motionReady=false;
