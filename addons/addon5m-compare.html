@@ -60,7 +60,7 @@ function facts(addr,pc){var k=addr+'|'+(pc||'');if(FACTS[k])return FACTS[k];
 var TYPE={flat:'Flat','terraced_house':'Terraced house','semi-detached_house':'Semi-detached house','detached_house':'Detached house',Flat:'Flat',Terraced:'Terraced house','Semi-detached':'Semi-detached house',Detached:'Detached house',terraced:'Terraced house','semi-detached':'Semi-detached house',detached:'Detached house'};
 var FINISH={very_high:'Very high finish',high:'High finish',average:'Average',below_average:'Below average',unmodernised:'Needs work (unmodernised)'};
 var AGE={pre_1914:'Before 1914','1914_2000':'1914 to 2000','2000_onwards':'2000 onwards'};
-var BAND={needs_work:'Cheaper per sq ft than most nearby sales',refreshed:'Typical price per sq ft for the area',high_end:'Dearer per sq ft than most nearby sales'};
+var BAND={needs_work:'Sold at a low price per sq ft for the area, so it may have needed work',refreshed:'Sold at a typical price per sq ft for the area',high_end:'Sold at a high price per sq ft for the area, so it may have been done up'};
 var FINWORD={unmodernised:'needs full modernisation',below_average:'is in below average condition',high:'is recently refurbished',very_high:'has a high-end finish'};
 function avgAdj(s){if(!s.avg||!s.value||!FINWORD[s.finish])return null;var p=Math.round((s.value/s.avg-1)*100);return Math.abs(p)>=2?p:null}
 function salesOf(d){return ((d.sales&&d.sales.length?d.sales:d.comparables)||[]).slice(0,8)}
@@ -125,7 +125,7 @@ function render(idx,cf,sf){
   row('Type',esc(TYPE[s.type]||s.type||'-')+(se.form?'<br><small>'+esc(se.form)+'</small>':''),esc(TYPE[c.type]||(cf&&cf.history&&cf.history[0]&&TYPE[cf.history[0].type])||c.type||'-')+(ce.form?'<br><small>'+esc(ce.form)+'</small>':''),'');
   var eraDiff=se.ageBand&&ce.ageBand&&se.ageBand!==ce.ageBand;row('Built',esc(se.ageBand||AGE[s.age]||'-'),ce.ageBand?esc(ce.ageBand):ld,eraDiff?'<span class="tag dn">Different era</span>':'');
   row('Energy rating',se.rating||'-',ce.rating||ld,se.rating&&ce.rating&&se.rating!==ce.rating?(ce.rating<se.rating?'<span class="tag up">Better</span>':'<span class="tag dn">Worse</span>'):'');
-  row('Condition',esc(FINISH[s.finish]||'-')+'<br><small>'+(s.fromPhotos?'from your photos':'what you told us')+'</small>','Not known'+(c.band&&BAND[c.band]?'<br><small>'+esc(BAND[c.band])+'</small>':''),'');
+  row('Condition',esc(FINISH[s.finish]||'-')+'<br><small>'+(s.fromPhotos?'from your photos':'what you told us')+'</small>','Not on record'+(c.band&&BAND[c.band]?'<br><small>'+esc(BAND[c.band])+'</small>':''),'');
   var adj=avgAdj(s);if(adj!==null)row('In average condition',gbp(s.avg)+'<br><small>our figure before the condition adjustment</small>','-','<span class="tag '+(adj<0?'dn':'up')+'">'+Math.abs(adj)+'% '+(adj<0?'off':'added')+' for condition</span>');
   var hist=(cf&&cf.history)||[],earlier=hist.filter(function(h){return h.date<String(c.date).slice(0,10)&&!(h.price===c.price)})[0];
   var tn=(cf&&cf.history||[]).filter(function(h){return h.tenure})[0];
