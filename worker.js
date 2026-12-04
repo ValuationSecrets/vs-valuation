@@ -267,7 +267,9 @@ async function verifyMember(request, env) {
     const until = /^at:\d+$/.test(blk) ? Number(blk.slice(3)) : 0;
     if (!until) return { ok: false, status: 403, error: "This membership is not active." };
     if (Date.now() >= until) {
-      try { await endCancelled(env, id); } catch (e) { console.error("cancel end failed", e && e.message); }
+      let still = false;
+      try { still = await endCancelled(env, id); } catch (e) { console.error("cancel end failed", e && e.message); }
+      if (still) return { ok: true, id };
       return { ok: false, status: 403, error: "Your membership has ended. You can rejoin at any time." };
     }
   }
@@ -5044,10 +5046,20 @@ export function pendingPlanNow(m, now = Date.now()) {
   return { ...rest, plan: pendingPlan.plan };
 }
 // The paid period of a cancelled member has run out: switch them off (Stripe has stopped the subscription).
+// Returns true if they rejoined in the meantime (a new subscription that isn't ending), so access carries on.
 async function endCancelled(env, id) {
   const m = await getMember(env, id);
-  if (!m || !m.cancelRequest || !m.active) { await env.USAGE.put("blocked:" + id, "1"); return; }
+  if (!m || !m.cancelRequest || !m.active) { await env.USAGE.put("blocked:" + id, "1"); return false; }
+  if (await rejoined(env, m)) { await saveMember(env, { id, cancelRequest: null, rejoinedAt: new Date().toISOString() }); return true; }
   await saveMember(env, { id, status: "cancelled", cancelRequest: null, cancelled: { ...m.cancelRequest, ended: new Date().toISOString() } });
+  return false;
+}
+// A member with a pending cancellation who has since bought again: Stripe shows a live Valuation Secrets
+// subscription that is not set to end (and isn't one of the ones they cancelled).
+export async function rejoined(env, m) {
+  if (!env.STRIPE_KEY || !m || !m.cancelRequest || !m.email) return false;
+  const gone = new Set(m.cancelRequest.subs || []);
+  return (await vsSubscriptions(env, m.email)).some((x) => !x.cancel_at_period_end && !gone.has(x.id));
 }
 
 async function underLimit(env, key, max, ttl) {
@@ -5145,8 +5157,14 @@ async function handleGhlHook(request, env, cors) {
     name: String(b.first_name || b.name || "").slice(0, 60) || undefined,
     ...(upgraded ? { upgradedAt: new Date().toISOString(), previousPlan: old.plan } : {}),
   });
+  // Bought again after cancelling: the old cancellation no longer ends their access.
+  let m1 = m;
+  if (m.active && m.cancelRequest) {
+    try { if (await rejoined(env, m)) m1 = await saveMember(env, { id, cancelRequest: null, rejoinedAt: new Date().toISOString() }); }
+    catch (e) { console.error("rejoin check failed", e && e.message); }
+  }
   // One free trial per email (see repeatTrial).
-  let m2 = m;
+  let m2 = m1;
   if (/trial/.test(status) && m.email && !(old && old.trialRepeat && /trial/.test(old.status || ""))) {
     try {
       const rep = await repeatTrial(env, m.email);
@@ -5156,7 +5174,7 @@ async function handleGhlHook(request, env, cors) {
       }
     } catch (e) { console.error("repeat trial check failed", e && e.message); }
   }
-  if (m2 !== m) return json({ ok: true, member: memberView(m2), trialRepeat: m2.trialRepeat }, 200, cors);
+  if (m2 !== m) return json({ ok: true, member: memberView(m2), ...(m2.trialRepeat && m2.trialRepeat !== m.trialRepeat ? { trialRepeat: m2.trialRepeat } : {}) }, 200, cors);
   // First time we see an active member with no password: email the "Create your account" link (once).
   let setupSent = false;
   if (m.active && !m.pw && !m.setupSent && m.email && env.GHL_API_TOKEN) {
