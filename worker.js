@@ -4136,6 +4136,80 @@ async function handleAvmTest(env, url, cors) {
       await env.USAGE.put("avmepcf:" + key, JSON.stringify(ef), { expirationTtl: PD_CACHE_TTL });
       return json(ef.done ? { done: true, sales: Object.keys(ef.bySale).length, eras: ef.eras, failed: ef.failed } : { left: homes.length - ef.i, got: Object.keys(ef.facts).length, failed: ef.failed }, 200, cors);
     }
+    if (url.pathname === "/avm-test/epcx") {
+      // Test only (4 Dec 2026, Vincent: test the last valuer steps). For one built area, every energy certificate
+      // (not only the newest) of every home that sold, with its rating, rooms, extensions, floor level, glazing,
+      // heating and other condition clues, joined to each sale with its Land Registry tenure. Kept under
+      // avmepcx:<pc>; call repeatedly until done. ?raw=<cert> returns one certificate as the service sends it.
+      const token = env.EPC_API_TOKEN || env.EPC_API_KEY;
+      const auth = { Accept: "application/json", Authorization: "Bearer " + token };
+      const raw = url.searchParams.get("raw");
+      if (raw) {
+        const res = await fetch(`${EPC_BASE}/api/certificate?certificate_number=${encodeURIComponent(raw)}`, { headers: auth });
+        return json({ status: res.status, doc: res.ok ? await res.json() : null }, 200, cors);
+      }
+      const pc = pdPostcode(url.searchParams.get("pc") || "");
+      if (!pc) return json({ error: "postcode" }, 400, cors);
+      const key = pc.replace(" ", "");
+      let ex = JSON.parse(await env.USAGE.get("avmepcx:" + key) || "null");
+      if (ex && ex.done && url.searchParams.get("redo") !== "1") return json({ done: true, sales: Object.keys(ex.bySale).length, certs: ex.certs }, 200, cors);
+      const st = JSON.parse(await env.USAGE.get("avmdb:" + key) || "null");
+      if (!st || !st.sales) return json({ error: "no sales database state for " + pc }, 404, cors);
+      if (!ex || ex.done) ex = { pcs: [...new Set(st.sales.map((t) => t.postcode).filter(Boolean))], todo: [], facts: {}, failed: 0 };
+      const KEEP = /efficien|energy_?eff|rating|habitable|heated|extension|floor_?level|storey|glaz|light|transaction|tenure|built_?form|age_?band|floor_?area|heating|boiler|wall|roof|window|insulat|hot_?water|secondheat|mainheat|fuel|lodg|inspection|registration|date/i;
+      const flat = (o, pre, out, depth) => {
+        if (!o || typeof o !== "object" || depth > 5) return out;
+        for (const [k, v] of Object.entries(o)) {
+          const kk = pre ? pre + "." + k : k;
+          if (v && typeof v === "object") flat(v, kk, out, depth + 1);
+          else if (v !== null && v !== "" && KEEP.test(kk) && String(v).length <= 120) out[kk] = v;
+        }
+        return out;
+      };
+      const t0 = Date.now();
+      if (ex.pcs.length) {
+        const batch = ex.pcs.splice(0, 12);
+        await Promise.all(batch.map(async (p) => {
+          try {
+            const res = await fetch(`${EPC_BASE}/api/domestic/search?postcode=${encodeURIComponent(p)}&page_size=500`, { headers: auth });
+            if (!res.ok) { ex.failed++; return; }
+            for (const r of ((await res.json()) || {}).data || []) {
+              const address = [r.addressLine1, r.addressLine2, r.addressLine3, r.addressLine4].filter(Boolean).join(", ").trim();
+              if (!address || !r.certificateNumber) continue;
+              if (!st.sales.some((t) => t.postcode === p && avmMatchLrAddress(address, t))) continue;
+              ex.todo.push({ p, a: address, c: String(r.certificateNumber), d: r.registrationDate || r.lodgementDate || "" });
+            }
+          } catch (e) { ex.failed++; }
+        }));
+        await env.USAGE.put("avmepcx:" + key, JSON.stringify(ex), { expirationTtl: PD_CACHE_TTL });
+        return json({ step: "search", left: ex.pcs.length, certs: ex.todo.length }, 200, cors);
+      }
+      const need = ex.todo.filter((h) => !ex.facts[h.c]);
+      const batch = need.slice(0, 90);
+      await Promise.all(batch.map(async (h) => {
+        try {
+          const res = await fetch(`${EPC_BASE}/api/certificate?certificate_number=${encodeURIComponent(h.c)}`, { headers: auth });
+          if (!res.ok) { ex.facts[h.c] = { err: res.status }; ex.failed++; return; }
+          const doc = ((await res.json()) || {}).data;
+          ex.facts[h.c] = doc ? flat(doc, "", {}, 0) : { err: "empty" };
+        } catch (e) { ex.facts[h.c] = { err: "fetch" }; ex.failed++; }
+      }));
+      if (need.length > batch.length) {
+        await env.USAGE.put("avmepcx:" + key, JSON.stringify(ex), { expirationTtl: PD_CACHE_TTL });
+        return json({ step: "certificates", left: need.length - batch.length, ms: Date.now() - t0 }, 200, cors);
+      }
+      const bySale = {};
+      let certs = 0;
+      for (const t of st.sales) {
+        const address = [t.saon, t.paon, t.street].filter(Boolean).map((x) => x.replace(/\b([A-Z])([A-Z]*)\b/g, (m, a, b) => a + b.toLowerCase())).join(", ") + ", " + t.postcode;
+        const list = ex.todo.filter((h) => h.p === t.postcode && avmMatchLrAddress(h.a, t)).map((h) => ({ date: h.d, ...ex.facts[h.c] }));
+        certs += list.length;
+        bySale[avmSaleKey(address)] = { tenure: t.tenure || null, certs: list };
+      }
+      ex = { done: true, bySale, certs, failed: ex.failed };
+      await env.USAGE.put("avmepcx:" + key, JSON.stringify(ex), { expirationTtl: PD_CACHE_TTL });
+      return json({ done: true, sales: Object.keys(bySale).length, certs, failed: ex.failed }, 200, cors);
+    }
     if (url.pathname === "/avm-test/dump") {
       // Test only (4 Dec 2026): one tested area's sales, growth and postcode locations as JSON, so model ideas can be
       // back-tested offline in seconds. Cached data only (no credits); public Land Registry and EPC facts.
@@ -4146,6 +4220,8 @@ async function handleAvmTest(env, url, cors) {
       const ef = JSON.parse(await env.USAGE.get("avmepcf:" + pc.replace(" ", "")) || "null");
       const map = (ef && ef.done && ef.bySale) || {};
       sold = sold.map((r) => { const f = map[avmSaleKey(r.address)]; return f ? { ...r, era: f.era, form: f.form } : r; });
+      const exd = JSON.parse(await env.USAGE.get("avmepcx:" + pc.replace(" ", "")) || "null");
+      if (exd && exd.done) sold = sold.map((r) => { const x = exd.bySale[avmSaleKey(r.address)]; return x ? { ...r, tenure: r.tenure || x.tenure, epcx: x.certs } : r; });
       const geo = await geoForSales(env, pc, sold);
       return json({ pc, area, sold, geo }, 200, cors);
     }
