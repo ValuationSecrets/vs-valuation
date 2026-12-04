@@ -31,6 +31,9 @@ test("GHL tag hook: needs the secret, adds a PAP member with the GHL end date, e
   let d = await (await papHook({ contact_id: "tagpap001", email: "T@example.com", first_name: "Terry", last_name: "Tag", until: day(100) })).json();
   assert.equal(d.ok, true); assert.equal(d.until, day(100)); assert.equal(d.sent, "Create your account"); assert.equal(d.note, "");
   assert.ok(tagsSent().includes("vs-account-setup"), "Create your account email sent");
+  assert.ok(!tagsSent().some((t) => /pap member/.test(t)), "never adds a pap member tag, which would restart GHL workflow 11");
+  const up = calls.find((c) => String(c.url).endsWith("/contacts/upsert"));
+  assert.ok(!up || !up.body.tags, "no tag on the GHL contact upsert");
   const list = await (await admin("/admin/pap")).json();
   const row = list.members.find((m) => m.email === "t@example.com");
   assert.equal(row.until, day(100)); assert.equal(row.on, true); assert.equal(row.name, "Terry Tag");

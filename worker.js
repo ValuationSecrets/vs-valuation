@@ -5721,19 +5721,22 @@ async function adminPapRoute(request, env, url, cors, who) {
     const u = papUntil(b.until, today); if (u.error) return json({ error: u.error }, 400, cors);
     const name = String(b.name || "").trim().slice(0, 60);
     let m = await memberByEmail(env, email);
+    // Members added by hand in the dashboard get this GHL tag. Members who came from the GHL "pap member" tag get none:
+    // that tag starts GHL workflow 11, so it must never be added from here.
+    const papTag = /^GHL tag/.test(String(by)) ? "" : PAP_MANUAL_TAG;
     // Someone already paying: warn first, so their Stripe subscription can be cancelled before it charges them again.
     if (m && m.active && m.status !== "pap" && m.plan && !b.confirmPaid) {
       return json({ error: `${email} is already a paying ${PLAN_LIMITS[m.plan] ? PLAN_LIMITS[m.plan].name : m.plan} member (${m.status}). Cancel their subscription in GHL first so they aren't charged, then tick "They're already paying" and add them again.`, paid: true }, 409, cors);
     }
     if (!m) {
       if (!env.GHL_API_TOKEN) return json({ error: "GHL is not connected, so the member can't be created." }, 503, cors);
-      const r = await ghl(env, "POST", "/contacts/upsert", { locationId: env.GHL_LOCATION_ID || GHL_LOCATION, email, name: name || undefined, firstName: name.split(" ")[0] || undefined, lastName: name.split(" ").slice(1).join(" ") || undefined, source: "Valuation Secrets PAP", tags: ["vs-pap"] }).then((x) => x.json()).catch((e) => ({ error: e && e.message }));
+      const r = await ghl(env, "POST", "/contacts/upsert", { locationId: env.GHL_LOCATION_ID || GHL_LOCATION, email, name: name || undefined, firstName: name.split(" ")[0] || undefined, lastName: name.split(" ").slice(1).join(" ") || undefined, source: "Valuation Secrets PAP", tags: papTag ? [papTag] : undefined }).then((x) => x.json()).catch((e) => ({ error: e && e.message }));
       const id = r && r.contact && r.contact.id;
       if (!id) return json({ error: "GHL did not create the contact" + (r && r.error ? " (" + r.error + ")" : "") + ". Please try again." }, 502, cors);
       m = await getMember(env, id);
       if (!m) m = { id, email };
-    } else if (env.GHL_API_TOKEN && !m.test) {
-      await ghl(env, "POST", `/contacts/${encodeURIComponent(m.id)}/tags`, { tags: ["vs-pap"] }).catch(() => {});
+    } else if (papTag && env.GHL_API_TOKEN && !m.test) {
+      await ghl(env, "POST", `/contacts/${encodeURIComponent(m.id)}/tags`, { tags: [papTag] }).catch(() => {});
     }
     m = await saveMember(env, { id: m.id, email, name: name || m.name || undefined, plan: "partner", status: "pap", billing: "", papEnded: null, source: m.source || "pap", pap: logged(m, m.pap ? "re-added" : "added", u.until) });
     let sent = "";
@@ -5779,6 +5782,8 @@ async function adminPapRoute(request, env, url, cors, who) {
 // Body: { contact_id, email, first_name, last_name, until } where until is the contact's licence end date field.
 // Same rules as adding a PAP member in the Admin Dashboard (Partner free until that date, not if they already pay).
 // No usable end date: 12 months from today, noted in the member's PAP history so an admin can correct it.
+export const PAP_MANUAL_TAG = "pap member - vs added";
+
 export function papDate(s, today) {
   const v = String(s || "").trim();
   if (!v) return "";

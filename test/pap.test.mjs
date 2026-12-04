@@ -41,7 +41,7 @@ test("PAP member: admin adds them, they get Partner free, billing says complimen
   assert.equal(r.status, 200, JSON.stringify(d));
   assert.equal(d.member.plan, "partner"); assert.equal(d.member.on, true); assert.equal(d.sent, "Create your account");
   const up = calls.find((c) => c.url.endsWith("/contacts/upsert"));
-  assert.deepEqual(up.body.tags, ["vs-pap"]);
+  assert.deepEqual(up.body.tags, ["pap member - vs added"]);
   let m = JSON.parse(env.USAGE._m.get("member:pap001xyz"));
   assert.equal(m.status, "pap"); assert.equal(m.pap.until, day(200)); assert.equal(m.pap.log[0].what, "added"); assert.equal(m.pap.log[0].by, "passcode");
   assert.ok(!env.USAGE._m.get("blocked:pap001xyz"));
