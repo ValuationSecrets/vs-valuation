@@ -2179,13 +2179,22 @@ async function handlePd(request, env, url, cors, ctx, testId) {
       // On a plan, the HMO, commercial and renovation checks share this allowance.
       const otherUsed = SHARED && (await planLimit(env, id, "pd")) !== null ? (await sharedUsed(env, id)).ai : 0;
       const recent = await pdRecent(env, id);
-      const repeat = recent.find((r) => r.key === cacheKey && String(r.at || "").slice(0, 7) === month);
+      let repeat = recent.find((r) => r.key === cacheKey && String(r.at || "").slice(0, 7) === month);
+      // Improve this valuation (Vincent, 4 Dec 2026): after a valuation the member can go back one step, add photos,
+      // a floor plan, the asking price or correct details, and value the same home again for free. Only for the same
+      // postcode and address, within 24 hours, up to REFINE_MAX times; the improved result replaces the earlier one.
+      const REFINE_MAX = parseInt(env.REFINE_MAX || "3", 10);
+      const addrKey = (x) => String(x || "").toUpperCase().replace(/[^A-Z0-9]/g, "");
+      const refineOf = !repeat && b.refineOf ? recent.find((r) => r.key === String(b.refineOf)) : null;
+      const refine = refineOf && refineOf.postcode === pc && addrKey(refineOf.address) === addrKey(address) && addrKey(address)
+        && Date.now() - Date.parse(refineOf.firstAt || refineOf.at) < 86400000 && (refineOf.refines || 0) < REFINE_MAX ? refineOf : null;
+      const free = !!(repeat || refine);
       let usedTopup = false;
-      if (!repeat && used + otherUsed >= limit) {
+      if (!free && used + otherUsed >= limit) {
         usedTopup = await spendTopup(env, id, "pd");
         if (!usedTopup) return json({ error: limitMessage(limit), ...(await limitInfo(env, id, used + otherUsed, limit)) }, 429, cors);
       }
-      if (!repeat) await env.USAGE.put(counterKey, String(used + 1), { expirationTtl: COUNTER_TTL.month });
+      if (!free) await env.USAGE.put(counterKey, String(used + 1), { expirationTtl: COUNTER_TTL.month });
 
       let v;
       try {
@@ -2201,7 +2210,7 @@ async function handlePd(request, env, url, cors, ctx, testId) {
           await env.USAGE.put(cacheKey, JSON.stringify(v), { expirationTtl: PD_CACHE_TTL });
         }
       } catch (e) {
-        if (!repeat) await env.USAGE.put(counterKey, String(used), { expirationTtl: COUNTER_TTL.month });
+        if (!free) await env.USAGE.put(counterKey, String(used), { expirationTtl: COUNTER_TTL.month });
         if (usedTopup) await refundTopup(env, id, "pd").catch(() => {});
         throw e;
       }
@@ -2215,7 +2224,9 @@ async function handlePd(request, env, url, cors, ctx, testId) {
         // Lender-style figure: the lower end of the range.
         refinanceValue: low,
         area: await pdGrowth(env, pdDistrict(pc), true),
-        used: (repeat ? used : used + 1) + otherUsed, limit, resetsOn: pdResetDate(),
+        used: (free ? used : used + 1) + otherUsed, limit, resetsOn: pdResetDate(),
+        valuationKey: cacheKey,
+        refine: refine ? { of: refine.key, left: REFINE_MAX - (refine.refines || 0) - 1 } : b.refineOf ? { refused: true } : undefined,
       };
       // Our own AVM: refinance (GDV), resale (flip) and as-is values. Switched on with AVM_ENABLED=1.
       // Until the back-test is signed off, the headline as-is figure stays PropertyData's unless AVM_ASIS=1.
@@ -2262,7 +2273,12 @@ async function handlePd(request, env, url, cors, ctx, testId) {
       // Saved Properties (4 Dec 2026): every valuation is kept on the member's list with its report.
       if (id !== "avmtest-runner") {
         const item = savedItem(cacheKey, pc, address, out, low, high);
-        if (!repeat) {
+        if (refine) {
+          // The improved valuation takes the earlier one's place (and its note, stage and star) on the saved list.
+          const keep = { firstAt: refine.firstAt || refine.at, refines: (refine.refines || 0) + 1, note: refine.note, stage: refine.stage, star: refine.star };
+          await env.USAGE.put("pdrecent:" + id, JSON.stringify([{ ...item, ...keep }, ...recent.filter((r) => r.key !== cacheKey && r.key !== refine.key)].slice(0, SAVED_MAX)));
+          await logValuation(env, id, { ...item, refineOf: refine.key }, out, photoSurvey);
+        } else if (!repeat) {
           await env.USAGE.put("pdrecent:" + id, JSON.stringify([item, ...recent.filter((r) => r.key !== cacheKey)].slice(0, SAVED_MAX)));
           await logValuation(env, id, item, out, photoSurvey);
         } else {
@@ -5628,7 +5644,7 @@ async function logValuation(env, member, item, out, photoSurvey) {
     const key = `vlog:${String(9999999999999 - now).padStart(13, "0")}:${Math.random().toString(36).slice(2, 8)}`;
     const d = out.details || {};
     const rec = {
-      t: new Date(now).toISOString(), member, key: item.key,
+      t: new Date(now).toISOString(), member, key: item.key, refineOf: item.refineOf || undefined,
       postcode: item.postcode, address: item.address,
       type: d.property_type || "", beds: d.bedrooms, sqft: d.internal_area, finish: d.finish_quality || "",
       saleValue: out.saleValue, low: out.low, high: out.high, confidence: out.confidence || "",
