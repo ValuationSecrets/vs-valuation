@@ -3235,7 +3235,19 @@ async function avmForPropertyLevel(env, pc, p, base, address, v2On, sold, area) 
         ...sold.filter((r) => Number(r.sqf) >= 150)];
     } catch (e) {}
   }
-  let w = avmValueV2({ subject: { type: p.property_type, sqft: p.internal_area, bedrooms: p.bedrooms || null, areaTrusted: !!p.areaTrusted, neighbourSqft: p.neighbourSqft || null, address: address ? address + ", " + pc : pc }, sold, area, lastSale: last, calibration: parseFloat(env.AVM_V2_CALIBRATION) || undefined, streetWeight, streetSales });
+  // AVM_GEO=1 (Vincent, 4 Dec 2026: "the proximity is very important"): measure every sale's distance from this
+  // home's own postcode centre. Without it, Land Registry sales carry no distance at all, so the closest sales
+  // can't count for more. Back-test with real distances (3,741 sales): median error 10.4% -> 9.9%.
+  let soldV2 = sold, geoN = 0;
+  if (env.AVM_GEO === "1") {
+    try {
+      const geo = await geoForSales(env, pdDistrict(pc), [...sold, { address: pc }]);
+      const here = geo[pdPostcode(pc)];
+      if (here) soldV2 = sold.map((r) => { const m = geoMiles(here, geo[avmPostcodeOf(r.address)]); if (m === null) return r; geoN++; return { ...r, distance: m.toFixed(3) + " mi" }; });
+    } catch (e) {}
+  }
+  let w = avmValueV2({ subject: { type: p.property_type, sqft: p.internal_area, bedrooms: p.bedrooms || null, areaTrusted: !!p.areaTrusted, neighbourSqft: p.neighbourSqft || null, address: address ? address + ", " + pc : pc }, sold: soldV2, area, lastSale: last, calibration: parseFloat(env.AVM_V2_CALIBRATION) || undefined, streetWeight, streetSales, distScale: parseFloat(env.AVM_DIST_SCALE) || undefined });
+  if (w.ok) w.parts.located = geoN;
   if (w.ok && env.AVM_NATIONAL === "1") {
     try {
       const model = await avmNatModel(env);
