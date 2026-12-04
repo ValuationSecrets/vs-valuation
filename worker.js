@@ -82,6 +82,9 @@ export default {
     if (request.method === "POST" && url.pathname === "/hooks/ghl") {
       return handleGhlHook(request, env, cors);
     }
+    if (request.method === "POST" && url.pathname === "/hooks/ghl/pap") {
+      return handlePapHook(request, env, cors);
+    }
     if (request.method === "POST" && url.pathname === "/hooks/ghl/topup") {
       return handleTopupHook(request, env, cors);
     }
@@ -5723,6 +5726,55 @@ async function adminPapRoute(request, env, url, cors, who) {
     return json({ ok: true, member: row(next) }, 200, cors);
   }
   return json({ error: "Not found" }, 404, cors);
+}
+
+// GHL workflow "VS PAP member" (trigger: tag "pap member" added) posts here with the shared secret.
+// Body: { contact_id, email, first_name, last_name, until } where until is the contact's licence end date field.
+// Same rules as adding a PAP member in the Admin Dashboard (Partner free until that date, not if they already pay).
+// No usable end date: 12 months from today, noted in the member's PAP history so an admin can correct it.
+export function papDate(s, today) {
+  const v = String(s || "").trim();
+  if (!v) return "";
+  let m = v.match(/^(\d{4})-(\d{1,2})-(\d{1,2})/);
+  if (m) return `${m[1]}-${m[2].padStart(2, "0")}-${m[3].padStart(2, "0")}`;
+  m = v.match(/^(\d{1,2})[\/.-](\d{1,2})[\/.-](\d{4})$/); // UK order: day/month/year
+  if (m) return `${m[3]}-${m[2].padStart(2, "0")}-${m[1].padStart(2, "0")}`;
+  const t = Date.parse(v.replace(/(\d+)(st|nd|rd|th)\b/i, "$1"));
+  return isNaN(t) ? "" : new Date(t - new Date(t).getTimezoneOffset() * 60000).toISOString().slice(0, 10);
+}
+async function handlePapHook(request, env, cors) {
+  if (!env.GHL_WEBHOOK_SECRET || env.GHL_WEBHOOK_SECRET.length < 32 || !env.USAGE) return json({ error: "Not set up." }, 503, cors);
+  if (!sameKey(request.headers.get("X-VS-Secret") || "", env.GHL_WEBHOOK_SECRET)) return json({ error: "Not allowed." }, 401, cors);
+  let b; try { b = (await request.json()) || {}; } catch (e) { return json({ error: "Invalid request." }, 400, cors); }
+  const today = new Date().toISOString().slice(0, 10);
+  const email = cleanEmail(b.email);
+  if (!email) return json({ error: "No email on the contact." }, 400, cors);
+  let until = papDate(b.until || b.licence_end || b.pap_until, today), note = "";
+  if (!until || papUntil(until, today).error) {
+    note = until ? ` (GHL end date ${until} not usable, set to 12 months)` : " (no licence end date in GHL, set to 12 months)";
+    const d = new Date(); d.setUTCFullYear(d.getUTCFullYear() + 1); until = d.toISOString().slice(0, 10);
+  }
+  // A GHL retry, or the same tag added twice within 10 minutes: do nothing.
+  const already = await memberByEmail(env, email);
+  if (already && papOn(already, today) && already.pap.until === until && already.pap.log && already.pap.log.length) {
+    const last = already.pap.log[already.pap.log.length - 1];
+    if (Date.now() - Date.parse(last.t) < 10 * 60000) return json({ ok: true, duplicate: true }, 200, cors);
+  }
+  const name = [b.first_name, b.last_name].filter(Boolean).join(" ") || b.name || b.full_name || "";
+  const req = new Request("https://w/admin/pap", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ email, name, until }) });
+  const res = await adminPapRoute(req, env, new URL("https://w/admin/pap"), cors, { email: "GHL tag" + note });
+  if (!res.ok) return res;
+  const d = await res.json();
+  // Someone who already has a password gets a "Set a new password" email instead of "Create your account".
+  let sent = d.sent || "";
+  if (!sent && env.GHL_API_TOKEN) {
+    const m = await getMember(env, d.member.id);
+    if (m && m.pw) {
+      try { await sendLoginLink(env, m, await makeLink(env, m, "reset"), "reset"); sent = "Set a new password"; }
+      catch (e) { console.error("pap reset email failed", e && e.message); }
+    }
+  }
+  return json({ ok: true, id: d.member.id, until, sent, note: note.trim() }, 200, cors);
 }
 
 async function adminUsersRoute(request, env, url, cors, who) {
