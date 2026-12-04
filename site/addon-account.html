@@ -303,7 +303,7 @@ body.vah-on .me,body.vah-on .vsli-out{display:none!important}
       (seatHolder(a)?'<div class="vac-note" style="margin-top:12px">You’re on '+esc(a.seat.ownerName||a.seat.ownerEmail||'your team')+'’s '+esc(a.seat.planName||'team')+' plan. You share its monthly allowance with the rest of the team, and they look after billing.</div>':
       '<div class="vac-actions">'+(nextPlan()?'<a class="vac-btn" href="'+LINK[nextPlan().id]+'">Upgrade to '+nextPlan().name+'</a>':'')+'<button type="button" class="vac-btn sec" data-go="billing">Billing</button></div>')+'</section>'+
     teamCard(a)+
-    (seatHolder(a)?'':brandCard(a))+
+    (seatHolder(a)||!SHOW_BRAND?'':brandCard(a))+
     '<section class="vac-card"><h2><span class="ic">'+ic('chart')+'</span>This month</h2><p class="sub">Each Instant Valuation, HMO Valuation, Commercial Valuation and Renovation Cost Estimate uses one valuation.</p>'+
       (lim!=null?'<div style="display:flex;justify-content:space-between;font-size:14px"><b>'+used+' of '+lim+' valuations used</b><span style="color:var(--ac-mu)">'+(resets?'resets '+esc(resets):'')+'</span></div><div class="vac-bar"><i style="width:'+Math.min(100,lim?used/lim*100:0)+'%"></i></div>'+(top?'<div class="hint">Plus '+top+' top-up valuation'+(top===1?'':'s')+'.</div>':''):'<div class="vac-note">Choose a plan to start valuing properties.</div>')+
       '<h3 style="font-size:14px;margin:18px 0 6px">Your benefits</h3><ul class="vac-list">'+benefits.map(function(b){return '<li><span class="dot on">'+ic('check')+'</span>'+esc(b)+'</li>'}).join('')+'</ul>'+
@@ -508,6 +508,7 @@ body.vah-on .me,body.vah-on .vsli-out{display:none!important}
   function chk(id){var e=document.getElementById(id);return !!(e&&e.checked)}
   function busy(btn,on){if(btn){btn.disabled=on}}
   var FLAGS={planChange:false,autoCancel:false,seats:false,seatPrice:15,seatMax:{investor:4,partner:9}};
+  var SHOW_BRAND=false; // Partner own branding card: hidden until Vincent approves it
   function seatHolder(a){return !!(a&&a.seat)}
   function seatCost(a){var p=FLAGS.seatPrice||15;return a&&a.billing==='annual'?'&pound;'+(p*10)+' a year':'&pound;'+p+' a month'}
   function planName(id){var p=PL.filter(function(x){return x.id===id})[0];return p?p.name:id}
