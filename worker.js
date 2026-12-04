@@ -175,6 +175,11 @@ export default {
       return json({ error: "The live check could not finish. Please try again in a moment." }, 502, cors);
     }
   },
+
+  // Cron (every 10 minutes): builds our own sales database for areas members have valued.
+  async scheduled(event, env, ctx) {
+    if (env.USAGE) ctx.waitUntil(avmDbCron(env).catch((e) => console.error("db cron failed", e && e.message)));
+  },
 };
 
 function json(body, status, headers) {
@@ -2429,6 +2434,55 @@ async function avmAsking(env, pc) {
   await env.USAGE.put(key, JSON.stringify(rows), { expirationTtl: PD_CACHE_TTL });
   return rows;
 }
+// Background database build. A valuation in an area without our Land Registry + EPC sales adds the
+// postcode to a queue (one KV write); the cron works through it a few steps per run. Areas finished per
+// day are capped (AVM_DB_DAILY, default 8 on the free plan's 1,000 KV writes a day; raise on Workers Paid).
+const AVM_DBQ = "avmdbq";
+export function avmQueueAdd(q, pc, max = 50) {
+  const list = (q && Array.isArray(q.list)) ? q.list : [];
+  if (list.includes(pc) || list.length >= max) return null;
+  return { ...(q || {}), list: [...list, pc] };
+}
+async function avmDbEnqueue(env, pc) {
+  if (await env.USAGE.get("avmlr:" + pc.replace(" ", ""))) return;
+  const q = JSON.parse(await env.USAGE.get(AVM_DBQ) || "null");
+  const next = avmQueueAdd(q, pc);
+  if (next) await env.USAGE.put(AVM_DBQ, JSON.stringify(next));
+}
+async function avmDbCron(env) {
+  const q = JSON.parse(await env.USAGE.get(AVM_DBQ) || "null");
+  if (!q || !q.list || !q.list.length) return;
+  const day = new Date().toISOString().slice(0, 10);
+  const doneToday = q.day === day ? q.doneToday || 0 : 0;
+  if (doneToday >= parseInt(env.AVM_DB_DAILY || "8", 10)) return;
+  const pc = q.list[0];
+  const steps = parseInt(env.AVM_DB_STEPS || "4", 10);
+  let r = null;
+  for (let i = 0; i < steps; i++) {
+    r = await avmDbStep(env, pc);
+    if (r.done || r.error) break;
+  }
+  if (r && (r.done || r.error)) {
+    // Finished (or Land Registry refused it): take it off the queue; a failed area can be queued again later.
+    await env.USAGE.put(AVM_DBQ, JSON.stringify({ list: q.list.slice(1), day, doneToday: doneToday + 1, last: { pc, at: new Date().toISOString(), rows: r.rows || 0, error: r.error || null } }));
+  }
+}
+
+// Disagreement check: when our as-is figure is more than 20% from the home's own last sale (brought up to
+// today) or from PropertyData's figure, something is probably off (floor area, an extension, the wrong
+// comparables), so every figure drops to Low confidence and the comparables are shown.
+export function avmDisagreement(a, checks) {
+  if (!a || !a.ok || !(a.asIsValue > 0)) return a;
+  const out = [];
+  for (const [name, v] of Object.entries(checks || {})) {
+    if (!(v > 0)) continue;
+    const diff = a.asIsValue / v - 1;
+    if (Math.abs(diff) > 0.2) out.push({ check: name, value: Math.round(v), diff: Math.round(diff * 1000) / 1000 });
+  }
+  if (!out.length) return a;
+  return { ...a, confidence: "low", refinanceConfidence: "low", resaleConfidence: "low", evidence: { ...a.evidence, disagreement: out } };
+}
+
 async function avmForProperty(env, pc, p, crossCheck, address, askingPrice) {
   const [pdSold, asking, area, reduced] = [await avmSold(env, pc), await avmAsking(env, pc), await pdGrowth(env, pdDistrict(pc), true), await avmReduced(env, pc)];
   const v2On = env.AVM_V2 === "1";
@@ -2441,7 +2495,10 @@ async function avmForProperty(env, pc, p, crossCheck, address, askingPrice) {
   };
   const a0 = await avmForPropertyLevel(env, pc, p, base, address, v2On, sold, area);
   // AVM_ASKING=1: blend in the home's own asking price (what the market is saying about this exact home).
-  return env.AVM_ASKING === "1" && askingPrice ? avmAskingBlend(a0, askingPrice, { ratio: parseFloat(env.AVM_ASK_RATIO) || undefined }) : a0;
+  const a1 = env.AVM_ASKING === "1" && askingPrice ? avmAskingBlend(a0, askingPrice, { ratio: parseFloat(env.AVM_ASK_RATIO) || undefined }) : a0;
+  if (v2On) { try { await avmDbEnqueue(env, pc); } catch (e) {} }
+  const last = a1 && a1.evidence && a1.evidence.v2 ? a1.evidence.v2.lastSale : null;
+  return avmDisagreement(a1, { lastSale: last, propertyData: crossCheck });
 }
 async function avmForPropertyLevel(env, pc, p, base, address, v2On, sold, area) {
   const a = avmValue({ ...base, condition: AVM_FINISH_COND[p.finish_quality] || 3 });
