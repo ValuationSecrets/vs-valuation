@@ -191,7 +191,13 @@ label { display: block; font-size: 13px; color: var(--muted); margin-bottom: 4px
   // ---------- Graphs (Overview) ----------
   var SERIES = ["#257de0", "#f47230", "#00b894", "#f2a600"]; // validated categorical order (4th only in stacks: adjacent pairs pass)
   var ONE = "#074F6E"; // brand teal for single-series charts
-  var trendRange = "30d";
+  var trendRange = "30d", trendFrom = "", trendTo = "";
+  function trendQuery() { return "/admin/trends?range=" + trendRange + (trendRange === "custom" ? "&from=" + trendFrom + "&to=" + trendTo : ""); }
+  function periodNote(d) {
+    if (d.range !== "custom") return null;
+    var f = function (x) { return new Date(x + "T00:00:00Z").toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric", timeZone: "UTC" }); };
+    return el("p", { cls: "muted", style: "margin:0 0 8px", text: "Showing " + f(d.from) + " to " + f(d.to) + ", by " + (d.unit === "12m" ? "month" : d.unit === "12w" ? "week" : "day") + "." });
+  }
   var SVGNS = "http://www.w3.org/2000/svg";
   function sv(tag, attrs) { var e = document.createElementNS(SVGNS, tag); Object.keys(attrs || {}).forEach(function (k) { e.setAttribute(k, attrs[k]); }); return e; }
   function niceMax(v) { if (v <= 0) return 1; var p = Math.pow(10, Math.floor(Math.log10(v))), n = v / p; return (n <= 1 ? 1 : n <= 2 ? 2 : n <= 5 ? 5 : 10) * p; }
@@ -280,20 +286,21 @@ label { display: block; font-size: 13px; color: var(--muted); margin-bottom: 4px
   function drawTrends(holder) {
     holder.textContent = "";
     holder.appendChild(el("div", { cls: "card muted", text: "Loading graphs..." }));
-    return api("/admin/trends?range=" + trendRange).then(function (d) {
-      var rows = d.buckets, per = trendRange === "12m" ? "month" : trendRange === "12w" ? "week" : "day";
+    return api(trendQuery()).then(function (d) {
+      var rows = d.buckets, u = d.unit || trendRange, per = u === "12m" ? "month" : u === "12w" ? "week" : "day";
       var int = function (v) { return String(Math.round(v)); };
       holder.textContent = "";
+      var pn = periodNote(d); if (pn) holder.appendChild(pn);
       holder.appendChild(el("div", { cls: "charts" }, [
-        chart(rows, trendRange, { title: "Members", sub: "Paying and on free trial, at the end of each " + per, kind: "line", integer: true, fmt: int,
+        chart(rows, u, { title: "Members", sub: "Paying and on free trial, at the end of each " + per, kind: "line", integer: true, fmt: int,
           series: [{ key: "paying", name: "Paying", color: SERIES[0] }, { key: "trialing", name: "On free trial", color: SERIES[1] }] }),
-        chart(rows, trendRange, { title: "Estimated monthly revenue", sub: "From paying members' plans, at the end of each " + per, kind: "line", fmt: function (v) { return gbp(v); },
+        chart(rows, u, { title: "Estimated monthly revenue", sub: "From paying members' plans, at the end of each " + per, kind: "line", fmt: function (v) { return gbp(v); },
           series: [{ key: "revenue", name: "Monthly revenue", color: ONE }] }),
-        chart(rows, trendRange, { title: "Sign-ups and cancellations", sub: "New members and members who cancelled or lapsed, each " + per, kind: "bars", integer: true, fmt: int,
+        chart(rows, u, { title: "Sign-ups and cancellations", sub: "New members and members who cancelled or lapsed, each " + per, kind: "bars", integer: true, fmt: int,
           series: [{ key: "signups", name: "Sign-ups", color: SERIES[0] }, { key: "cancels", name: "Cancellations", color: SERIES[1] }] }),
-        chart(rows, trendRange, { title: "Valuations and checks run", sub: "By members, each " + per + " (tests left out)", kind: "stack", integer: true, fmt: int,
+        chart(rows, u, { title: "Valuations and checks run", sub: "By members, each " + per + " (tests left out)", kind: "stack", integer: true, fmt: int,
           series: [{ key: "valuations", name: "Instant Valuations", color: SERIES[0] }, { key: "checks", name: "HMO, commercial and renovation checks", color: SERIES[1] }, { key: "xrays", name: "Equity X-Ray requests", color: SERIES[2] }] }),
-        chart(rows, trendRange, { title: "AI check cost", sub: "What the HMO, commercial and renovation checks cost us, each " + per, kind: "bars", fmt: function (v) { return gbp(v, 2); },
+        chart(rows, u, { title: "AI check cost", sub: "What the HMO, commercial and renovation checks cost us, each " + per, kind: "bars", fmt: function (v) { return gbp(v, 2); },
           series: [{ key: "aiCost", name: "Cost", color: ONE }] }),
       ]));
       holder.appendChild(el("p", { cls: "muted", text: "Test accounts are left out. Plan and status changes are recorded from 4 December 2026; before that, the graphs work them out from each member's join date and, for cancelled members, the date of their last change. Revenue uses today's plan prices." }));
@@ -302,16 +309,28 @@ label { display: block; font-size: 13px; color: var(--muted); margin-bottom: 4px
   function trendsCard(title, draw) {
     title = title || "How the business is going"; draw = draw || drawTrends;
     var holder = el("div");
-    var seg = el("div", { cls: "seg" }, [["30d", "Last 30 days"], ["12w", "Last 12 weeks"], ["12m", "Last 12 months"]].map(function (o) {
+    function redraw() { draw(holder).catch(function (e) { holder.textContent = ""; holder.appendChild(el("div", { cls: "card msg err", text: e.message })); }); }
+    var today = new Date().toISOString().slice(0, 10);
+    var fromIn = el("input", { type: "date", max: today, "aria-label": "From" }), toIn = el("input", { type: "date", max: today, "aria-label": "To" });
+    if (!trendFrom) { trendFrom = new Date(Date.now() - 89 * 86400000).toISOString().slice(0, 10); trendTo = today; }
+    fromIn.value = trendFrom; toIn.value = trendTo;
+    var apply = el("button", { cls: "btn", text: "Show" });
+    var customBox = el("div", { cls: "bar", style: "margin:0;display:" + (trendRange === "custom" ? "flex" : "none") }, [el("label", { style: "margin:0", text: "From" }), fromIn, el("label", { style: "margin:0", text: "to" }), toIn, apply]);
+    apply.addEventListener("click", function () {
+      if (!fromIn.value || !toIn.value) return;
+      trendFrom = fromIn.value; trendTo = toIn.value; trendRange = "custom"; redraw();
+    });
+    var seg = el("div", { cls: "seg" }, [["30d", "Last 30 days"], ["12w", "Last 12 weeks"], ["12m", "Last 12 months"], ["custom", "Custom"]].map(function (o) {
       var b = el("button", { cls: o[0] === trendRange ? "on" : "", text: o[1] });
       b.addEventListener("click", function () {
-        trendRange = o[0];
         Array.prototype.forEach.call(seg.children, function (c) { c.classList.toggle("on", c === b); });
-        draw(holder).catch(function (e) { holder.textContent = ""; holder.appendChild(el("div", { cls: "card msg err", text: e.message })); });
+        customBox.style.display = o[0] === "custom" ? "flex" : "none";
+        trendRange = o[0];
+        redraw();
       });
       return b;
     }));
-    var wrap = el("div", null, [el("div", { cls: "bar", style: "margin:8px 0 12px" }, [el("h2", { text: title, style: "margin:0;font-size:16px;color:var(--deep)" }), seg]), holder]);
+    var wrap = el("div", null, [el("div", { cls: "bar", style: "margin:8px 0 12px" }, [el("h2", { text: title, style: "margin:0;font-size:16px;color:var(--deep)" }), seg, customBox]), holder]);
     draw(holder).catch(function (e) { holder.textContent = ""; holder.appendChild(el("div", { cls: "card msg err", text: e.message })); });
     return wrap;
   }
@@ -654,16 +673,17 @@ label { display: block; font-size: 13px; color: var(--muted); margin-bottom: 4px
   function drawPlanTrends(holder) {
     holder.textContent = "";
     holder.appendChild(el("div", { cls: "card muted", text: "Loading graphs..." }));
-    return api("/admin/trends?range=" + trendRange).then(function (d) {
-      var rows = d.buckets, per = trendRange === "12m" ? "month" : trendRange === "12w" ? "week" : "day";
+    return api(trendQuery()).then(function (d) {
+      var rows = d.buckets, u = d.unit || trendRange, per = u === "12m" ? "month" : u === "12w" ? "week" : "day";
       var int = function (v) { return String(Math.round(v)); };
       var keys = ["starter", "pro", "investor", "partner"];
       function ser(prefix) { return keys.map(function (k, i) { return { key: prefix + k, name: PLAN_NAMES[k], color: SERIES[i] }; }); }
       holder.textContent = "";
+      var pn = periodNote(d); if (pn) holder.appendChild(pn);
       holder.appendChild(el("div", { cls: "charts" }, [
-        chart(rows, trendRange, { title: "Paying members by plan", sub: "At the end of each " + per, kind: "stack", integer: true, fmt: int, series: ser("plan_") }),
-        chart(rows, trendRange, { title: "Estimated monthly revenue by plan", sub: "At the end of each " + per + ", annual plans counted as a twelfth", kind: "stack", fmt: function (v) { return gbp(v); }, series: ser("rev_") }),
-        chart(rows, trendRange, { title: "Free trials by plan", sub: "Members on a free trial at the end of each " + per, kind: "stack", integer: true, fmt: int, series: ser("trial_") }),
+        chart(rows, u, { title: "Paying members by plan", sub: "At the end of each " + per, kind: "stack", integer: true, fmt: int, series: ser("plan_") }),
+        chart(rows, u, { title: "Estimated monthly revenue by plan", sub: "At the end of each " + per + ", annual plans counted as a twelfth", kind: "stack", fmt: function (v) { return gbp(v); }, series: ser("rev_") }),
+        chart(rows, u, { title: "Free trials by plan", sub: "Members on a free trial at the end of each " + per, kind: "stack", integer: true, fmt: int, series: ser("trial_") }),
       ]));
       holder.appendChild(el("p", { cls: "muted", text: "Test accounts are left out. Plan changes are recorded from 4 December 2026; before that, each member is counted on the plan they are on now. Revenue uses today's plan prices." }));
     });

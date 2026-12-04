@@ -183,6 +183,23 @@ test("trends: members, revenue, sign-ups, cancellations and usage over time", as
   assert.equal(m[11].signups, 1); assert.equal(m[10].signups, 2);
 });
 
+test("trends: custom period picks days, weeks or months", async () => {
+  const { customPeriod, trendBuckets } = await import("../worker.js");
+  const now = new Date("2026-12-04T05:00:00Z");
+  const d = customPeriod("2026-11-01", "2026-11-30", now);
+  assert.equal(d.unit, "30d");
+  const b = trendBuckets("custom", now, d);
+  assert.equal(b.length, 30); assert.equal(b[0].label, "2026-11-01"); assert.equal(b[29].label, "2026-11-30");
+  const w = customPeriod("2026-09-01", "2026-12-04", now);
+  assert.equal(w.unit, "12w");
+  assert.equal(trendBuckets("custom", now, w)[0].label, "2026-08-31", "weeks start on the Monday");
+  const m = customPeriod("2026-12-31", "2025-03-15", now);
+  assert.equal(m.unit, "12m", "dates swapped and future end clipped to today");
+  const mb = trendBuckets("custom", now, m);
+  assert.equal(mb[0].label, "2025-03"); assert.equal(mb[mb.length - 1].label, "2026-12");
+  assert.equal(customPeriod("bad", "2026-01-01", now), null);
+});
+
 test("member history is recorded when plan or status changes", async () => {
   const env = envNew();
   await hook(env, { contact_id: "hist11aaa", email: "h@x.co", plan: "Pro", status: "trialing" });
