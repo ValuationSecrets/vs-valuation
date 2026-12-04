@@ -2101,7 +2101,7 @@ export function avmComparables(sold, subject, asOf, growthRate) {
     if (d >= asOf || !avmStandard(r)) continue;
     if (subject.exclude && r.address && String(r.address).toLowerCase() === String(subject.exclude).toLowerCase()) continue;
     const months = avmMonthsBetween(d, asOf);
-    if (months > AVM_MAX_MONTHS) continue;
+    if (months > (subject.maxMonths || AVM_MAX_MONTHS)) continue;
     const t = avmType(r.type);
     if (!t || (t === "flat") !== isFlat) continue; // never mix flats and houses
     const idx = Math.pow(1 + (growthRate || 0), months / 12);
@@ -2187,7 +2187,7 @@ export function avmValue(input) {
   const subject = input.subject || {};
   if (!subject.type || !(subject.sqft > 0)) return { ok: false, reason: "details" };
   const growthRate = input.growthRate !== undefined ? input.growthRate : avmGrowthRate(input.area);
-  const { comps, mixed } = avmComparables(input.sold, { ...subject, beta: input.beta, dist: input.dist, recency: input.recency }, asOf, growthRate);
+  const { comps, mixed } = avmComparables(input.sold, { ...subject, beta: input.beta, dist: input.dist, recency: input.recency, maxMonths: input.maxMonths }, asOf, growthRate);
   if (comps.length < 4) return { ok: false, reason: "few_comparables", count: comps.length };
 
   const q = (p) => avmWeightedQuantile(comps, p);
@@ -2373,7 +2373,7 @@ export function avmValueV2(input) {
   if (!s0.type || !(s0.sqft > 0)) return { ok: false, reason: "details" };
   const growthRate = input.growthRate !== undefined ? input.growthRate : avmGrowthRate(input.area);
   const fa = avmCheckFloorArea(s0, input.sold);
-  const subject = { ...s0, sqft: fa.sqft };
+  const subject = { ...s0, sqft: fa.sqft, maxMonths: input.maxMonths };
   let { comps, mixed } = avmComparables(input.sold, subject, asOf, growthRate);
   if (comps.length < 4) return { ok: false, reason: "few_comparables", count: comps.length };
   const street = avmStreetKey(s0.address || s0.exclude);
@@ -2394,7 +2394,7 @@ export function avmValueV2(input) {
     }
   }
   for (const c of comps) {
-    const recency = Math.exp(-c.months / 18);
+    const recency = Math.exp(-c.months / (input.recencyV2 || 18));
     const dist = !distUsable ? 0.5 : c.miles === null ? 0.3 : 1 / (1 + Math.pow(c.miles / distScale, 1.5));
     const size = Math.exp(-2 * Math.abs(Math.log(c.sqf / subject.sqft)));
     const sameStreet = street && avmStreetKey(c.address) === street ? (input.streetBonus ?? 2.5) : 1;
@@ -2721,10 +2721,10 @@ export function avmBacktest(sold, area, opts = {}) {
         soldT = sold.map((r) => { const m = geoMiles(here, opts.geo[avmPostcodeOf(r.address)]); return { ...r, distance: m === null ? null : m.toFixed(3) + " mi" }; });
         subjMiles = 0; geoUsed = true;
       } else if (opts.geoOnly) { rows.push({ date: t.date, type: avmType(t.type), price: Number(t.price), skipped: "no_location" }); continue; }
-      const w = avmValueV2({ subject: { type: avmType(t.type), sqft: Number(t.sqf), bedrooms: Number(t.bedrooms) || null, address: t.address, exclude: t.address }, sold: soldT, asOf: t.date, growthRate, subjectMiles: subjMiles, calibration: opts.calibration, distScale: opts.distScale, streetBonus: opts.streetBonus, postcodeBonus: opts.postcodeBonus, streetWeight: opts.streetWeight, streetMonths: opts.streetMonths, streetStrongWeight: opts.streetStrongWeight, streetStrongGap: opts.streetStrongGap, streetStrongN: opts.streetStrongN, tierMin: opts.tierMin });
+      const w = avmValueV2({ subject: { type: avmType(t.type), sqft: Number(t.sqf), bedrooms: Number(t.bedrooms) || null, address: t.address, exclude: t.address }, sold: soldT, asOf: t.date, growthRate, subjectMiles: subjMiles, calibration: opts.calibration, distScale: opts.distScale, streetBonus: opts.streetBonus, postcodeBonus: opts.postcodeBonus, streetWeight: opts.streetWeight, streetMonths: opts.streetMonths, streetStrongWeight: opts.streetStrongWeight, streetStrongGap: opts.streetStrongGap, streetStrongN: opts.streetStrongN, tierMin: opts.tierMin, maxMonths: opts.maxMonths, recencyV2: opts.recencyV2 });
       if (!w.ok) { rows.push({ date: t.date, type: avmType(t.type), price: Number(t.price), skipped: w.reason }); continue; }
       // The confidence label members would see comes from the v1 spread (avmApplyV2 keeps it).
-      const v1 = avmValue({ subject: { type: avmType(t.type), sqft: Number(t.sqf), exclude: t.address }, sold, asOf: t.date, growthRate, condition: 3 });
+      const v1 = avmValue({ subject: { type: avmType(t.type), sqft: Number(t.sqf), exclude: t.address }, sold, asOf: t.date, growthRate, condition: 3, maxMonths: opts.maxMonths, recency: opts.recency, dist: opts.dist });
       rows.push({ date: t.date, type: avmType(t.type), sqft: Number(t.sqf), price: Number(t.price), asIs: w.value, address: t.address, bedrooms: Number(t.bedrooms) || null, error: Math.round((w.value / Number(t.price) - 1) * 1000) / 1000, floorAdjusted: w.parts.floorArea.adjusted, source: t.source === "lr" ? "lr" : "pd", confidence: avmConfidenceV2(avmConfFeatures(w, v1), avmType(t.type), { streetConf: opts.streetConf }), oldConfidence: v1.ok ? v1.confidence : "low",
         feat: avmConfFeatures(w, v1), geo: geoUsed, near: geoUsed ? w.parts.nearMiles ?? null : undefined, tier: w.parts.tierMiles });
       continue;
@@ -3644,7 +3644,7 @@ export function parseListingRead(text) {
 async function handleAvmTest(env, url, cors) {
   try {
     const num = (k) => { const x = parseFloat(url.searchParams.get(k)); return isFinite(x) ? x : undefined; };
-    const tuning = { beta: num("beta"), dist: num("dist"), recency: num("recency"), calibration: num("cal"), v2: url.searchParams.get("v2") === "1" || undefined, distScale: num("ds"), streetBonus: num("street"), postcodeBonus: num("pcb"), streetWeight: num("sw"), streetMonths: num("sm"), streetStrongWeight: num("swx"), streetStrongGap: num("sdx"), streetStrongN: num("snx"), streetConf: url.searchParams.get("sc") === "1" || undefined, tierMin: num("tier") };
+    const tuning = { beta: num("beta"), dist: num("dist"), recency: num("recency"), calibration: num("cal"), v2: url.searchParams.get("v2") === "1" || undefined, distScale: num("ds"), streetBonus: num("street"), postcodeBonus: num("pcb"), streetWeight: num("sw"), streetMonths: num("sm"), streetStrongWeight: num("swx"), streetStrongGap: num("sdx"), streetStrongN: num("snx"), streetConf: url.searchParams.get("sc") === "1" || undefined, tierMin: num("tier"), maxMonths: num("maxm"), recencyV2: num("rec2") };
     if (url.pathname === "/avm-test/summary" && Object.values(tuning).some((x) => x !== undefined)) {
       // Re-run every tested area with other settings, from cached data only (no credits).
       const rows = [], areas = [];
