@@ -25,3 +25,16 @@ test("billing reads Stripe snapshots for names, dates and receipts", () => {
   assert.equal(pays[0].card.last4, "4242");
   assert.equal(pays[0].test, false);
 });
+
+test("billing uses GHL's own subscription record for name, interval and next charge", async () => {
+  const { nextFromRule } = await import("../worker.js");
+  const now = Date.parse("2026-12-04T12:00:00Z");
+  assert.equal(nextFromRule({ intervalType: "monthly", interval: 1, startDate: "2026-11-06" }, null, now), "2026-12-06T00:00:00.000Z");
+  assert.equal(nextFromRule({ intervalType: "yearly", interval: 1, startDate: "2026-03-01" }, null, now), "2027-03-01T00:00:00.000Z");
+  assert.equal(nextFromRule({}, "2026-12-10T09:00:00Z", now), "2026-12-10T09:00:00.000Z");
+  const subs = billingSubs({ data: [{ _id: "s2", status: "active", amount: 39, entitySourceName: "Valuation Secrets Membership Checkout",
+    recurringProduct: { name: "Pro monthly" }, schedule: { rrule: { intervalType: "monthly", interval: 1, startDate: "2026-11-06" } } }] });
+  assert.equal(subs[0].name, "Pro monthly");
+  assert.equal(subs[0].interval, "month");
+  assert.ok(subs[0].next);
+});

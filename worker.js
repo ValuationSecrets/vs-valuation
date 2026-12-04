@@ -4872,14 +4872,10 @@ async function handleAuth(request, env, url, cors, ctx) {
     if (s.status === 401 || s.status === 403 || t.status === 401 || t.status === 403) return json({ ok: true, available: false, reason: "permissions" }, 200, cors);
     if (!s.ok || !t.ok) return json({ ok: true, available: false, reason: "error" }, 200, cors);
     const sj = await s.json().catch(() => ({})), tj = await t.json().catch(() => ({}));
-    if (url.searchParams.get("shape") === "1") {
-      // Temporary: field names and types of this member's own records (no values), to map GHL's payment fields.
-      const shape = (v, d) => v == null ? null : Array.isArray(v) ? (d > 5 ? "array" : [shape(v[0], d + 1)]) : typeof v === "object" ? (d > 5 ? "object" : Object.fromEntries(Object.keys(v).slice(0, 60).map((k) => [k, shape(v[k], d + 1)]))) : typeof v;
-      const s0 = (sj.data || [])[0], t0 = (tj.data || [])[0];
-      const one = async (p) => { try { const r = await get(p + "?altId=" + loc + "&altType=location"); return shape(await r.json(), 0); } catch (e) { return "err"; } };
-      return json({ ok: true, listKeys: Object.keys(sj), sub: shape(s0, 0), txn: shape(t0, 0),
-        subOne: s0 && s0._id ? await one("/payments/subscriptions/" + s0._id) : null, txnOne: t0 && t0._id ? await one("/payments/transactions/" + t0._id) : null }, 200, cors);
-    }
+    // The list leaves out the plan name and schedule; each subscription's own record has them (recurringProduct, schedule).
+    const list = (sj.data || []).slice(0, 10);
+    const detail = await Promise.all(list.map((x) => x && x._id ? get(`/payments/subscriptions/${encodeURIComponent(x._id)}?altId=${loc}&altType=location`).then((r) => (r.ok ? r.json() : null)).catch(() => null) : null));
+    list.forEach((x, i) => { const d = detail[i]; const o = d && (d.subscription || d.data || d); if (o && typeof o === "object") { if (o.recurringProduct) x.recurringProduct = o.recurringProduct; if (o.schedule) x.schedule = o.schedule; if (o.canceledAt) x.canceledAt = o.canceledAt; } });
     return json({ ok: true, available: true, subscriptions: billingSubs(sj), payments: billingPayments(tj) }, 200, cors);
   }
 
@@ -4952,6 +4948,15 @@ const when = (v) => { if (v == null || v === "") return null; const n = Number(v
 const httpsUrl = (u) => (typeof u === "string" && /^https:\/\//.test(u) ? u : null);
 // Turns "1 × Valuation Secrets Pro (at £39.00 / month)" into "Valuation Secrets Pro".
 const lineName = (d) => strip(String(d || "").replace(/^\s*\d+\s*[×x]\s*/i, "").replace(/\s*\(at .*\)\s*$/i, ""), 120);
+// Next charge from GHL's schedule: its executeAt when that is still ahead, else the next step of the rule after today.
+export function nextFromRule(rr, executeAt, now = Date.now()) {
+  const ex = when(executeAt); if (ex && Date.parse(ex) > now) return ex;
+  const step = { yearly: 12, monthly: 1 }[rr && rr.intervalType]; if (!step || !rr.startDate) return null;
+  const st = new Date(rr.startDate + "T00:00:00Z"); if (isNaN(st)) return null;
+  const n = Math.max(1, Number(rr.interval) || 1) * step;
+  for (let k = 0; k < 1200; k += n) { const d = new Date(Date.UTC(st.getUTCFullYear(), st.getUTCMonth() + k, st.getUTCDate())); if (d.getTime() > now) return d.toISOString(); }
+  return null;
+}
 export function billingSubs(j) {
   const list = Array.isArray(j && j.data) ? j.data : [];
   return list.slice(0, 20).map((s) => {
@@ -4959,14 +4964,17 @@ export function billingSubs(j) {
     const item = (sn.items && Array.isArray(sn.items.data) && sn.items.data[0]) || {};
     const price = item.price || item.plan || sn.plan || {};
     const prod = typeof price.product === "object" && price.product ? price.product.name : "";
+    const rp = (s.recurringProduct && typeof s.recurringProduct === "object") ? s.recurringProduct : {};
+    const rr = (s.schedule && s.schedule.rrule) || {};
+    const unit = { yearly: "year", monthly: "month", weekly: "week", daily: "day" }[rr.intervalType] || "";
     return {
       id: String(s._id || s.id || ""),
-      name: strip(price.nickname || prod || sn.description || s.entitySourceName || "Subscription", 120),
+      name: strip(price.nickname || prod || rp.name || sn.description || s.entitySourceName || "Subscription", 120),
       status: strip(typeof s.status === "string" ? s.status : sn.status || "", 30),
       amount: money(s.amount), currency: strip(s.currency || "GBP", 5).toUpperCase(),
-      interval: strip((price.recurring && price.recurring.interval) || price.interval || "", 20),
+      interval: strip((price.recurring && price.recurring.interval) || price.interval || unit, 20),
       started: when(sn.start_date || sn.start_time) || when(s.createdAt),
-      next: when(sn.current_period_end) || when(s.nextBillingDate),
+      next: when(sn.current_period_end) || when(s.nextBillingDate) || nextFromRule(rr, s.schedule && s.schedule.executeAt),
       trialEnd: when(sn.trial_end),
       cancelAtEnd: !!sn.cancel_at_period_end,
       cancelled: when(sn.canceled_at) || when(s.cancelledAt || s.canceledAt),
