@@ -4872,6 +4872,14 @@ async function handleAuth(request, env, url, cors, ctx) {
     if (s.status === 401 || s.status === 403 || t.status === 401 || t.status === 403) return json({ ok: true, available: false, reason: "permissions" }, 200, cors);
     if (!s.ok || !t.ok) return json({ ok: true, available: false, reason: "error" }, 200, cors);
     const sj = await s.json().catch(() => ({})), tj = await t.json().catch(() => ({}));
+    if (url.searchParams.get("shape") === "1") {
+      // Temporary: field names and types of this member's own records (no values), to map GHL's payment fields.
+      const shape = (v, d) => v == null ? null : Array.isArray(v) ? (d > 5 ? "array" : [shape(v[0], d + 1)]) : typeof v === "object" ? (d > 5 ? "object" : Object.fromEntries(Object.keys(v).slice(0, 60).map((k) => [k, shape(v[k], d + 1)]))) : typeof v;
+      const s0 = (sj.data || [])[0], t0 = (tj.data || [])[0];
+      const one = async (p) => { try { const r = await get(p + "?altId=" + loc + "&altType=location"); return shape(await r.json(), 0); } catch (e) { return "err"; } };
+      return json({ ok: true, listKeys: Object.keys(sj), sub: shape(s0, 0), txn: shape(t0, 0),
+        subOne: s0 && s0._id ? await one("/payments/subscriptions/" + s0._id) : null, txnOne: t0 && t0._id ? await one("/payments/transactions/" + t0._id) : null }, 200, cors);
+    }
     return json({ ok: true, available: true, subscriptions: billingSubs(sj), payments: billingPayments(tj) }, 200, cors);
   }
 
