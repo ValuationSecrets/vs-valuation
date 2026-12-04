@@ -2180,6 +2180,7 @@ export function avmMergeSold(pdRows, lrRows) {
 }
 
 const EPC_STEP = 45; // about 15 KV writes per area in total (one per step)
+const AVM_LR_CHUNK = 20;
 async function avmDbStep(env, pc) {
   const pcKey = pc.replace(" ", "");
   const done = await env.USAGE.get("avmlr:" + pcKey);
@@ -2194,9 +2195,11 @@ async function avmDbStep(env, pc) {
     st = { postcodes: [...pcs], sales: null, epcTodo: [...pcs], homes: [], certTodo: [], log: [] };
   }
   if (!st.sales) {
-    const sales = [];
-    for (let i = 0; i < st.postcodes.length; i += 60) {
-      const list = st.postcodes.slice(i, i + 60).map((p) => `"${p}"`).join(" ");
+    // A few postcodes per call keeps each request inside the free plan's CPU limit.
+    const sales = st.salesPart || [];
+    const from = st.salesDone || 0;
+    for (let i = from; i < Math.min(st.postcodes.length, from + AVM_LR_CHUNK); i += AVM_LR_CHUNK) {
+      const list = st.postcodes.slice(i, i + AVM_LR_CHUNK).map((p) => `"${p}"`).join(" ");
       const q = `PREFIX lrppi: <http://landregistry.data.gov.uk/def/ppi/>
 PREFIX lrcommon: <http://landregistry.data.gov.uk/def/common/>
 PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
@@ -2213,6 +2216,13 @@ SELECT ?pc ?paon ?saon ?street ?amount ?date ?ptype ?cat WHERE {
       const d = await r.json();
       sales.push(...lrParseBindings(d.results && d.results.bindings));
     }
+    st.salesDone = Math.min(st.postcodes.length, from + AVM_LR_CHUNK);
+    if (st.salesDone < st.postcodes.length) {
+      st.salesPart = sales;
+      await save();
+      return { step: "sales", sales: sales.length, postcodesLeft: st.postcodes.length - st.salesDone };
+    }
+    delete st.salesPart;
     st.sales = sales;
     // Only look up certificates in postcodes that had a sale.
     const withSales = new Set(sales.map((t) => t.postcode));
