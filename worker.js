@@ -1965,6 +1965,7 @@ export function avmValue(input) {
     evidence: {
       comparables: comps.length,
       effective: Math.round(nEff * 10) / 10,
+      spread: Math.round(spread * 1000) / 1000,
       gdvSales12m: gdvEvidence,
       gdvLimited: gdvEvidence < 3,
       mixedTypes: mixed,
@@ -2317,7 +2318,8 @@ export function avmBacktest(sold, area, opts = {}) {
       if (!w.ok) { rows.push({ date: t.date, type: avmType(t.type), price: Number(t.price), skipped: w.reason }); continue; }
       // The confidence label members would see comes from the v1 spread (avmApplyV2 keeps it).
       const v1 = avmValue({ subject: { type: avmType(t.type), sqft: Number(t.sqf), exclude: t.address }, sold, asOf: t.date, growthRate, condition: 3 });
-      rows.push({ date: t.date, type: avmType(t.type), sqft: Number(t.sqf), price: Number(t.price), asIs: w.value, error: Math.round((w.value / Number(t.price) - 1) * 1000) / 1000, floorAdjusted: w.parts.floorArea.adjusted, source: t.source === "lr" ? "lr" : "pd", confidence: v1.ok ? v1.confidence : "low" });
+      rows.push({ date: t.date, type: avmType(t.type), sqft: Number(t.sqf), price: Number(t.price), asIs: w.value, error: Math.round((w.value / Number(t.price) - 1) * 1000) / 1000, floorAdjusted: w.parts.floorArea.adjusted, source: t.source === "lr" ? "lr" : "pd", confidence: v1.ok ? v1.confidence : "low",
+        feat: avmConfFeatures(w, v1) });
       continue;
     }
     const v = avmValue({ subject: { type: avmType(t.type), sqft: Number(t.sqf), exclude: t.address }, sold, asOf: t.date, growthRate, condition: 3, calibration: opts.calibration, beta: opts.beta, dist: opts.dist, recency: opts.recency });
@@ -2334,6 +2336,20 @@ export function avmBacktest(sold, area, opts = {}) {
     });
   }
   return { growthRate, rows, summary: avmSummary(rows) };
+}
+
+// What the confidence label is judged on (tuned against the back-test, 4 Dec 2026).
+export function avmConfFeatures(w, v1) {
+  const p = (w && w.parts) || {};
+  const ev = (v1 && v1.ok && v1.evidence) || {};
+  const r3 = (x) => (x === null || x === undefined || !isFinite(x) ? null : Math.round(x * 1000) / 1000);
+  return {
+    nEff: r3(ev.effective), spread: r3(ev.spread), comps: p.comparables || 0, like: p.likeForLike || 0,
+    psfVsPrice: p.priceValue && p.psfValue ? r3(Math.log(p.psfValue / p.priceValue)) : null,
+    floorAdj: !!(p.floorArea && p.floorArea.adjusted), mixed: !!p.mixedTypes,
+    v1v2: v1 && v1.ok && w && w.value ? r3(Math.log(w.value / v1.asIsValue)) : null,
+    lastWeight: p.lastWeight || 0, lastVsComp: p.lastValue && p.compValue ? r3(Math.log(p.lastValue / p.compValue)) : null,
+  };
 }
 
 export function avmSummary(rows) {
@@ -2979,7 +2995,7 @@ async function handleAvmTest(env, url, cors) {
       for (const r of rows) (byType[r.type] = byType[r.type] || []).push(r);
       const byConf = {};
       for (const r of rows) if (r.confidence) (byConf[r.confidence] = byConf[r.confidence] || []).push(r);
-      return json({ tuning, areas, overall: avmSummary(rows), byConfidence: Object.fromEntries(Object.entries(byConf).map(([k, v]) => [k, avmSummary(v)])), rows: url.searchParams.get("rows") === "1" ? rows.map((r) => ({ type: r.type, error: r.error, confidence: r.confidence, source: r.source })) : undefined, byType: Object.fromEntries(Object.entries(byType).map(([k, v]) => [k, avmSummary(v)])) }, 200, cors);
+      return json({ tuning, areas, overall: avmSummary(rows), byConfidence: Object.fromEntries(Object.entries(byConf).map(([k, v]) => [k, avmSummary(v)])), rows: url.searchParams.get("rows") === "1" ? rows.map((r) => ({ type: r.type, error: r.error, confidence: r.confidence, source: r.source, feat: r.feat })) : undefined, byType: Object.fromEntries(Object.entries(byType).map(([k, v]) => [k, avmSummary(v)])) }, 200, cors);
     }
     if (url.pathname === "/avm-test/live") {
       // Fresh head-to-head on homes sold STC now (4 Dec 2026): today's asking price from PropertyData's
