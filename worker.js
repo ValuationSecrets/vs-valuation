@@ -1281,6 +1281,21 @@ async function handleXray(request, env, url, cors) {
       files.push({ key, name: meta.name, type: meta.type, size: meta.size, kind: meta.kind });
     }
     delete rec.fileIds;
+    // Monthly X-Ray allowance (Investor 3, Partner 8, plus bonus/promo). Over it, an X-Ray top-up is used if the
+    // member has one; otherwise the request is refused with the top-up offer. Tokens with no member record keep the old behaviour.
+    const xrLimit = await planLimit(env, who.id, "xray");
+    const xrKey = `xrm:${new Date().toISOString().slice(0, 7)}:${who.id}`;
+    const xrUsed = parseInt((await env.USAGE.get(xrKey)) || "0", 10);
+    if (xrLimit != null && xrUsed >= xrLimit) {
+      if (!(await spendTopup(env, who.id, "xray"))) {
+        const none = xrLimit === 0;
+        return json({ error: none
+          ? "Equity X-Rays are included on the Investor and Partner plans. Please upgrade to send this request."
+          : `You've used all ${xrLimit} Equity X-Rays in your plan this month. They reset on ${new Date(pdResetDate() + "T00:00:00Z").toLocaleDateString("en-GB", { day: "numeric", month: "long" })}. If you need another one this month, please contact us at info@wealthdragons.co.uk.`,
+          xrayLimitReached: true, used: xrUsed, limit: xrLimit }, 429, cors);
+      }
+    }
+    await env.USAGE.put(xrKey, String(xrUsed + 1), { expirationTtl: 60 * 60 * 24 * 40 });
     const now = Date.now();
     const ref = "XR-" + new Date(now).toISOString().slice(2, 10).replace(/-/g, "") + "-" + xrayId(5).toUpperCase();
     const key = `xray:${String(9999999999999 - now).padStart(13, "0")}:${xrayId(6)}`;
@@ -4927,8 +4942,8 @@ async function handleAuth(request, env, url, cors, ctx) {
     const m = await getMember(env, who.id);
     const p = effectivePlan(m);
     const month = new Date().toISOString().slice(0, 7);
-    const [pdUsed, aiUsed] = await Promise.all([
-      env.USAGE.get(`pdv:${month}:${who.id}`), env.USAGE.get(`month:${month}:${who.id}`),
+    const [pdUsed, aiUsed, xrUsed] = await Promise.all([
+      env.USAGE.get(`pdv:${month}:${who.id}`), env.USAGE.get(`month:${month}:${who.id}`), env.USAGE.get(`xrm:${month}:${who.id}`),
     ]);
     const out = {
       ok: true,
@@ -4937,7 +4952,7 @@ async function handleAuth(request, env, url, cors, ctx) {
       promo: promoView(await promoFor(env, m)),
       topups: await topupBalance(env, who.id),
       upgrade: nextPlan(m),
-      used: { ...(SHARED ? { valuations: parseInt(pdUsed || "0", 10) + parseInt(aiUsed || "0", 10) } : {}), pd: parseInt(pdUsed || "0", 10), ai: parseInt(aiUsed || "0", 10) },
+      used: { ...(SHARED ? { valuations: parseInt(pdUsed || "0", 10) + parseInt(aiUsed || "0", 10) } : {}), pd: parseInt(pdUsed || "0", 10), ai: parseInt(aiUsed || "0", 10), xray: parseInt(xrUsed || "0", 10) },
       resets: pdResetDate(),
     };
     const exp = Number((request.headers.get("X-Member-Token") || "").split(".")[1] || 0);
