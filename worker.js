@@ -106,7 +106,7 @@ export default {
       const req = new Request(url.origin + "/pd/value", { method: "POST", headers: { "content-type": "application/json" }, body });
       return handlePd(req, env, new URL(url.origin + "/pd/value"), cors, ctx, "avmtest-runner");
     }
-    if (request.method === "GET" && (url.pathname === "/avm-test" || url.pathname === "/avm-test/summary" || url.pathname === "/avm-test/repeat" || url.pathname === "/avm-test/vs-pd" || url.pathname === "/avm-test/h2h" || url.pathname === "/avm-test/db" || url.pathname === "/avm-test/national" || url.pathname === "/avm-test/live" || url.pathname === "/avm-test/epcfacts" || url.pathname === "/avm-test/dbprio")) {
+    if (request.method === "GET" && (url.pathname === "/avm-test" || url.pathname === "/avm-test/summary" || url.pathname === "/avm-test/repeat" || url.pathname === "/avm-test/vs-pd" || url.pathname === "/avm-test/h2h" || url.pathname === "/avm-test/db" || url.pathname === "/avm-test/national" || url.pathname === "/avm-test/live" || url.pathname === "/avm-test/epcfacts" || url.pathname === "/avm-test/dump" || url.pathname === "/avm-test/dbprio")) {
       if (env.AVM_TEST_OPEN !== "1" || !env.USAGE) return json({ error: "Not found" }, 404, cors);
       return handleAvmTest(env, url, cors);
     }
@@ -3756,6 +3756,19 @@ async function handleAvmTest(env, url, cors) {
       }
       await env.USAGE.put("avmepcf:" + key, JSON.stringify(ef), { expirationTtl: PD_CACHE_TTL });
       return json(ef.done ? { done: true, sales: Object.keys(ef.bySale).length, eras: ef.eras, failed: ef.failed } : { left: homes.length - ef.i, got: Object.keys(ef.facts).length, failed: ef.failed }, 200, cors);
+    }
+    if (url.pathname === "/avm-test/dump") {
+      // Test only (4 Dec 2026): one tested area's sales, growth and postcode locations as JSON, so model ideas can be
+      // back-tested offline in seconds. Cached data only (no credits); public Land Registry and EPC facts.
+      const pc = pdPostcode(url.searchParams.get("pc") || "");
+      if (!pc) return json({ error: "postcode" }, 400, cors);
+      const area = await pdGrowth(env, pdDistrict(pc), false);
+      let sold = await avmSoldPlus(env, pc, true);
+      const ef = JSON.parse(await env.USAGE.get("avmepcf:" + pc.replace(" ", "")) || "null");
+      const map = (ef && ef.done && ef.bySale) || {};
+      sold = sold.map((r) => { const f = map[avmSaleKey(r.address)]; return f ? { ...r, era: f.era, form: f.form } : r; });
+      const geo = await geoForSales(env, pc, sold);
+      return json({ pc, area, sold, geo }, 200, cors);
     }
     if (url.pathname === "/avm-test/summary" && Object.values(tuning).some((x) => x !== undefined)) {
       // Re-run every tested area with other settings, from cached data only (no credits).
