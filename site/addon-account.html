@@ -110,11 +110,38 @@
 .vac-plan .pr small{font-size:12px;color:var(--ac-mu);font-weight:500}
 .vac-plan ul{margin:8px 0 12px;padding-left:18px;font-size:13px;color:var(--ac-mu)}
 .vac-load{padding:40px;text-align:center;color:var(--ac-mu)}
-.host .avatar.vac-link{cursor:pointer;overflow:hidden}
-.host .avatar.vac-link img{width:100%;height:100%;object-fit:cover;border-radius:50%}
+.avatar.vac-link{cursor:pointer;overflow:hidden;font-size:13px !important}
+.avatar.vac-link::after{content:none !important;display:none !important}
+.avatar.vac-link img{width:100%;height:100%;object-fit:cover;border-radius:50%;display:block}
+.nav a[href="#account"]::after{content:none !important;display:none !important}
 @media (max-width:900px){.vac-grid{grid-template-columns:1fr}.vac-hero{flex-wrap:wrap}.vac-comp{margin-left:0;text-align:left;width:100%}}
 @media (max-width:560px){.vac-f{grid-template-columns:1fr}.vac-hero{padding:20px}.vac-hero h1{font-size:22px}.vac-card{padding:16px}.vac-kv dd{text-align:left}.vac-kv{grid-template-columns:1fr}.vac-photo{flex-wrap:wrap}}
-@media (prefers-reduced-motion:reduce){.vac-pane,.vac-bar i,.vac-badge,.vac-card{animation:none;transition:none}}
+/* Account button, top right (photo + name, opens a menu) */
+.vah{position:fixed;top:12px;right:14px;z-index:9999;font-family:system-ui,-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,'Helvetica Neue',Arial,sans-serif}
+.vah[hidden]{display:none!important}
+.vah-btn{display:flex;align-items:center;gap:10px;height:43px;box-sizing:border-box;background:#fff;border:1px solid #d7e3e8;border-radius:999px;padding:3px 14px 3px 3px;box-shadow:0 4px 14px rgba(6,63,88,.12);cursor:pointer;color:#063F58;font:700 14px/1.15 inherit;text-align:left}
+.vah-btn:hover{border-color:#9FA725}
+.vah-btn:focus-visible,.vah-menu a:focus-visible,.vah-menu button:focus-visible{outline:3px solid #9FA725;outline-offset:2px}
+.vah-av{width:35px;height:35px;flex:none;border-radius:50%;overflow:hidden;border:2px solid #9FA725;box-sizing:border-box;background:#074F6E;color:#fff;display:flex;align-items:center;justify-content:center;font:700 13px/1 inherit}
+.vah-av img{width:100%;height:100%;object-fit:cover;display:block}
+.vah-t small{display:block;font-weight:500;font-size:11px;color:#4D6470;margin-top:1px}
+.vah-t b{display:block;max-width:140px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:700}
+.vah-chev{width:7px;height:7px;border-right:2px solid #074F6E;border-bottom:2px solid #074F6E;transform:rotate(45deg);margin:-4px 0 0 4px;transition:transform .15s}
+.vah.open .vah-chev{transform:rotate(225deg);margin-top:3px}
+.vah-menu{position:absolute;right:0;top:52px;width:270px;max-width:calc(100vw - 24px);background:#fff;border-radius:14px;box-shadow:0 12px 32px rgba(6,63,88,.24);overflow:hidden;border-top:3px solid #9FA725}
+.vah-hd{display:flex;gap:12px;align-items:center;padding:14px 16px;background:#063F58;color:#fff}
+.vah-hd .vah-av{width:46px;height:46px;font-size:16px;background:#074F6E}
+.vah-hd b{display:block;font-size:15px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:180px}
+.vah-hd .vah-pl{display:block;font-size:12px;opacity:.85;margin-top:2px}
+.vah-menu a,.vah-menu button.vah-out{display:flex;align-items:center;gap:10px;width:100%;box-sizing:border-box;padding:10px 16px;color:#063F58;text-decoration:none;font:600 14px/1.2 inherit;background:none;border:0;cursor:pointer;text-align:left}
+.vah-menu a svg,.vah-menu button svg{width:17px;height:17px;flex:none;color:#074F6E}
+.vah-menu a:hover,.vah-menu button.vah-out:hover{background:#F1F3DA}
+.vah-menu a[aria-current="page"]{background:#E3EEF2}
+.vah-menu hr{border:0;border-top:1px solid #D5E1E6;margin:4px 0}
+.vah-menu button.vah-out{color:#4D6470;font-weight:500;margin-bottom:4px}
+body.vah-on .me,body.vah-on .vsli-out{display:none!important}
+@media (max-width:860px){.vah-menu{position:fixed;top:70px;right:12px;left:auto}.vah-btn{padding:3px;width:42px;height:42px;justify-content:center}.vah-btn .vah-t,.vah-btn .vah-chev{display:none}.vah-av{width:34px;height:34px}}
+@media (prefers-reduced-motion:reduce){.vah-chev,.vac-pane,.vac-bar i,.vac-badge,.vac-card{animation:none;transition:none}}
 </style>
 <script>
 (function(){
@@ -164,7 +191,7 @@
   function catalogue(){
     if(catalogue.c)return catalogue.c;
     var txt=[].map.call(document.scripts,function(s){return s.text||''}).join('\n');
-    var i=txt.indexOf('var ITEMS=['),out=[],seen={};
+    var i=txt.search(/var ITEMS=\[\s*\{id:'/),out=[],seen={};
     if(i>=0){var part=txt.slice(i,i+20000),re=/\{id:'([^']+)',k:'(lesson|tutorial)',(?:g:'[^']*',)?t:'((?:[^'\\]|\\.)+)'([^\n]{0,260})/g,m;
       while((m=re.exec(part))){if(seen[m[1]])continue;seen[m[1]]=1;out.push({id:m[1],k:m[2],t:m[3].replace(/\\'/g,"'"),live:/src:/.test(m[4])&&!/soon\s*:\s*(1|true)/.test(m[4])})}}
     return (catalogue.c=out);
@@ -397,14 +424,17 @@
   }
 
   function paintAvatar(){
-    var av=document.querySelector('.host .avatar');if(!av||!A)return;
-    av.classList.add('vac-link');av.setAttribute('role','link');av.setAttribute('tabindex','0');av.setAttribute('title','My Account');
-    av.innerHTML=PHOTO?'<img src="'+esc(PHOTO)+'" alt="">':esc(initials(A));
+    paintHead();
+    if(!A)return;
+    [].forEach.call(document.querySelectorAll('.me .avatar,.host .avatar'),function(av){
+      av.classList.add('vac-link');av.setAttribute('role','link');av.setAttribute('tabindex','0');av.setAttribute('title','My Account');
+      av.innerHTML=PHOTO?'<img src="'+esc(PHOTO)+'" alt="">':esc(initials(A));
+    });
   }
   function load(){
     if(!tok())return;
-    api('/auth/account').then(function(d){setA(d.account);PROG=d.progress||PROG;if(isOn())render()}).catch(function(e){if(isOn()&&root)root.innerHTML='<div class="vac-load">'+esc(e.message)+'</div>'});
-    api('/auth/account/photo').then(function(d){PHOTO=d.photo||null;paintAvatar();if(isOn())render()}).catch(function(){});
+    api('/auth/account').then(function(d){setA(d.account);PROG=d.progress||PROG;paintHead();place();if(isOn())render()}).catch(function(e){if(isOn()&&root)root.innerHTML='<div class="vac-load">'+esc(e.message)+'</div>'});
+    api('/auth/account/photo').then(function(d){PHOTO=d.photo||null;paintAvatar();paintHead();place();if(isOn())render()}).catch(function(){});
     api('/auth/me').then(function(d){ME=d;if(isOn()&&tab==='membership')render()}).catch(function(){});
     api('/pd/status').then(function(d){STAT=d;if(isOn()&&tab==='membership')render()}).catch(function(){});
     if(!BILL)loadBilling();
@@ -434,26 +464,75 @@
     },700);
   }
 
+
+  // Account button, top right of every page: photo, first name and a menu with the four account tabs and Log out.
+  var HB=null;
+  function head(){
+    if(!tok()){if(HB)HB.hidden=true;document.body.classList.remove('vah-on');return}
+    if(!HB){
+      HB=document.createElement('div');HB.className='vah';HB.id='vsAcctHead';
+      HB.innerHTML='<button type="button" class="vah-btn" aria-haspopup="true" aria-expanded="false" aria-controls="vahMenu" title="My Account"><span class="vah-av"></span><span class="vah-t"><b></b><small>My Account</small></span><i class="vah-chev" aria-hidden="true"></i></button>'+
+        '<div class="vah-menu" id="vahMenu" hidden><div class="vah-hd"><span class="vah-av"></span><div><b></b><span class="vah-pl"></span></div></div>'+
+        TABS.map(function(t){return '<a href="#account/'+t[0]+'" data-t="'+t[0]+'">'+ic({profile:'user',membership:'star',settings:'gear',billing:'card'}[t[0]])+esc(t[1])+'</a>'}).join('')+
+        '<hr><button type="button" class="vah-out">'+ic('out')+'Log out</button></div>';
+      document.body.appendChild(HB);
+      var btn=HB.querySelector('.vah-btn'),menu=HB.querySelector('.vah-menu');
+      btn.addEventListener('click',function(e){e.stopPropagation();openMenu(menu.hidden)});
+      menu.addEventListener('click',function(e){var a=e.target.closest('a');if(a)openMenu(false)});
+      HB.querySelector('.vah-out').addEventListener('click',function(){openMenu(false);signOut()});
+      document.addEventListener('click',function(e){if(!HB.contains(e.target))openMenu(false)});
+      document.addEventListener('keydown',function(e){if(e.key==='Escape'&&!menu.hidden){openMenu(false);btn.focus()}});
+      addEventListener('resize',place);
+    }
+    HB.hidden=false;document.body.classList.add('vah-on');paintHead();place();
+  }
+  function openMenu(on){
+    if(!HB)return;var menu=HB.querySelector('.vah-menu');menu.hidden=!on;HB.classList.toggle('open',!!on);
+    HB.querySelector('.vah-btn').setAttribute('aria-expanded',on?'true':'false');
+    if(on){var t=isOn()?(location.hash.split('/')[1]||'profile'):'';[].forEach.call(menu.querySelectorAll('a'),function(a){if(a.getAttribute('data-t')===t)a.setAttribute('aria-current','page');else a.removeAttribute('aria-current')})}
+  }
+  function paintHead(){
+    if(!HB)return;
+    var a=A||{},p=a.profile||{},first=p.first||(a.name||'').split(/\s+/)[0]||'';
+    var av=PHOTO?'<img src="'+esc(PHOTO)+'" alt="">':esc(A?initials(A):'');
+    [].forEach.call(HB.querySelectorAll('.vah-av'),function(x){x.innerHTML=av});
+    HB.querySelector('.vah-t b').textContent=first||'Account';
+    HB.querySelector('.vah-hd b').textContent=A?fullName(A):'';
+    var pl=A&&plan(A),st=A&&status(A);
+    HB.querySelector('.vah-pl').textContent=A?((pl?pl.name:'Member')+(st?' · '+st[1]:'')):'';
+  }
+  // Desktop: beside the plan pill, which moves left to make room. Mobile: in the top bar, just left of Menu.
+  function place(){
+    if(!HB||HB.hidden)return;
+    var pill=document.getElementById('vsuPill'),mob=innerWidth<=860;
+    if(mob){
+      HB.style.right='';HB.style.left='';HB.style.top='';
+      var mb=document.querySelector('.mnav-btn'),r=mb&&mb.getBoundingClientRect();
+      if(r&&r.width){HB.style.top=Math.round(r.top+(r.height-42)/2)+'px';HB.style.left=Math.round(r.left-50)+'px';HB.style.right='auto'}
+      if(pill)pill.style.right='';
+    }else{
+      HB.style.left='';HB.style.top='';HB.style.right='';
+      if(pill)pill.style.right=(14+HB.offsetWidth+10)+'px';
+    }
+  }
   function setup(){
     var dash=document.getElementById('v-dashboard');if(!dash)return false;
     if(!document.getElementById('v-account')){
       sec=document.createElement('section');sec.id='v-account';sec.className='view';sec.setAttribute('aria-label','My Account');
       root=document.createElement('div');sec.appendChild(root);dash.parentNode.appendChild(sec);
     }else{sec=document.getElementById('v-account');root=sec.firstChild}
-    var nav=document.querySelector('.nav');
-    if(nav&&tok()&&!nav.querySelector('a[href="#account"]')){
-      var a=document.createElement('a');a.href='#account';a.setAttribute('data-v','account');
-      a.innerHTML='<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M20 21a8 8 0 0 0-16 0"/><circle cx="12" cy="8" r="4"/></svg><span>My Account</span>';
-      var tr=nav.querySelector('a[href="#levelup"]');if(tr&&tr.nextSibling)nav.insertBefore(a,tr.nextSibling);else nav.appendChild(a);
-    }
-    var av=document.querySelector('.host .avatar');
-    if(av&&tok()&&!av.__vac){av.__vac=1;av.addEventListener('click',function(){location.hash='#account'});av.addEventListener('keydown',function(e){if(e.key==='Enter'){location.hash='#account'}})}
+    head();
+    [].forEach.call(document.querySelectorAll('.me .avatar,.host .avatar'),function(av){
+      if(tok()&&!av.__vac){av.__vac=1;av.addEventListener('click',function(){location.hash='#account'});av.addEventListener('keydown',function(e){if(e.key==='Enter'){location.hash='#account'}})}
+    });
     return true;
   }
   function start(){
     var n=0;(function go(){if(!setup()&&n++<40)return setTimeout(go,250);if(tok())load();show();track()})();
   }
-  addEventListener('hashchange',function(){setTimeout(function(){show();track()},0)});
+  addEventListener('hashchange',function(){openMenu(false);setTimeout(function(){show();track();place()},0)});
+  // The plan pill appears a moment after load, so line the two up again for the first few seconds.
+  var pc=0,pt=setInterval(function(){place();if(++pc>20)clearInterval(pt)},500);
   if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',start);else start();
 })();
 </script>

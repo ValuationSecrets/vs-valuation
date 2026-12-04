@@ -4883,7 +4883,12 @@ async function handleAuth(request, env, url, cors, ctx) {
     if (s.status === 401 || s.status === 403 || t.status === 401 || t.status === 403) return json({ ok: true, available: false, reason: "permissions" }, 200, cors);
     if (!s.ok || !t.ok) return json({ ok: true, available: false, reason: "error" }, 200, cors);
     const sj = await s.json().catch(() => ({})), tj = await t.json().catch(() => ({}));
-    return json({ ok: true, available: true, subscriptions: billingSubs(sj), payments: billingPayments(tj) }, 200, cors);
+    // The list leaves out the plan name and schedule; each subscription's own record has them (recurringProduct, schedule).
+    const list = (sj.data || []).slice(0, 10);
+    const detail = await Promise.all(list.map((x) => x && x._id ? get(`/payments/subscriptions/${encodeURIComponent(x._id)}?altId=${loc}&altType=location`).then((r) => (r.ok ? r.json() : null)).catch(() => null) : null));
+    list.forEach((x, i) => { const d = detail[i]; const o = d && (d.subscription || d.data || d); if (o && typeof o === "object") { if (o.recurringProduct) x.recurringProduct = o.recurringProduct; if (o.schedule) x.schedule = o.schedule; if (o.canceledAt) x.canceledAt = o.canceledAt; } });
+    const subsOut = billingSubs(sj).map((x) => (x.next ? x : { ...x, ...estimateNext(x, m.billing) }));
+    return json({ ok: true, available: true, subscriptions: subsOut, payments: billingPayments(tj) }, 200, cors);
   }
 
   if (request.method === "POST" && url.pathname === "/auth/logout") return json({ ok: true }, 200, cors);
@@ -4950,29 +4955,80 @@ export function accountView(m) {
   };
 }
 const money = (v) => { const n = Number(v); return Number.isFinite(n) ? Math.round(n * 100) / 100 : null; };
+// Stripe times come as seconds; GHL times as ISO strings.
+const when = (v) => { if (v == null || v === "") return null; const n = Number(v); const d = Number.isFinite(n) ? new Date(n < 1e12 ? n * 1000 : n) : new Date(v); return isNaN(d) ? null : d.toISOString(); };
+const httpsUrl = (u) => (typeof u === "string" && /^https:\/\//.test(u) ? u : null);
+// Turns "1 × Valuation Secrets Pro (at £39.00 / month)" into "Valuation Secrets Pro".
+const lineName = (d) => strip(String(d || "").replace(/^\s*\d+\s*[×x]\s*/i, "").replace(/\s*\(at .*\)\s*$/i, ""), 120);
+// Next charge from GHL's schedule: its executeAt when that is still ahead, else the next step of the rule after today.
+export function nextFromRule(rr, executeAt, now = Date.now()) {
+  const ex = when(executeAt); if (ex && Date.parse(ex) > now) return ex;
+  const step = { yearly: 12, monthly: 1 }[rr && rr.intervalType]; if (!step || !rr.startDate) return null;
+  const st = new Date(rr.startDate + "T00:00:00Z"); if (isNaN(st)) return null;
+  const n = Math.max(1, Number(rr.interval) || 1) * step;
+  for (let k = 0; k < 1200; k += n) { const d = new Date(Date.UTC(st.getUTCFullYear(), st.getUTCMonth() + k, st.getUTCDate())); if (d.getTime() > now) return d.toISOString(); }
+  return null;
+}
+// GHL doesn't pass Stripe's next charge date, so work it out: Starter has a 7-day free trial, then the plan
+// charges every month (or year) from the day the trial ended or the member joined.
+export function estimateNext(sub, billing, now = Date.now()) {
+  if (!sub || !/active|trial/i.test(sub.status || "") || sub.cancelAtEnd || sub.cancelled) return {};
+  const start = Date.parse(sub.started || ""); if (!Number.isFinite(start)) return {};
+  const unit = sub.interval || (/year|annual/i.test(sub.name || "") || billing === "annual" ? "year" : "month");
+  const trial = /starter/i.test(sub.name || "") || /trial/i.test(sub.status || "");
+  const first = trial ? start + 7 * 864e5 : start;
+  if (/trial/i.test(sub.status || "") && first > now) return { next: new Date(first).toISOString(), nextEstimated: true, trialEnd: sub.trialEnd || new Date(first).toISOString() };
+  const step = unit === "year" ? 12 : 1, d0 = new Date(first);
+  for (let k = 0; k < 1200; k += step) {
+    const d = new Date(Date.UTC(d0.getUTCFullYear(), d0.getUTCMonth() + k, d0.getUTCDate(), d0.getUTCHours(), d0.getUTCMinutes()));
+    if (d.getTime() > now) return { next: d.toISOString(), nextEstimated: true };
+  }
+  return {};
+}
 export function billingSubs(j) {
   const list = Array.isArray(j && j.data) ? j.data : [];
-  return list.slice(0, 20).map((s) => ({
-    id: String(s._id || s.id || ""),
-    name: strip(s.entitySourceName || (s.entitySource && s.entitySource.name) || s.name || "Subscription", 120),
-    status: strip(s.status || "", 30),
-    amount: money(s.amount), currency: strip(s.currency || "GBP", 5).toUpperCase(),
-    interval: strip((s.recurring && s.recurring.interval) || (s.subscriptionSnapshot && s.subscriptionSnapshot.interval) || s.interval || "", 20),
-    started: s.startDate || s.createdAt || null,
-    next: s.nextBillingDate || (s.subscriptionSnapshot && (s.subscriptionSnapshot.nextBillingDate || s.subscriptionSnapshot.current_period_end)) || null,
-    cancelled: s.cancelledAt || s.canceledAt || null,
-  }));
+  return list.slice(0, 20).map((s) => {
+    const sn = s.subscriptionSnapshot || {};
+    const item = (sn.items && Array.isArray(sn.items.data) && sn.items.data[0]) || {};
+    const price = item.price || item.plan || sn.plan || {};
+    const prod = typeof price.product === "object" && price.product ? price.product.name : "";
+    const rp = (s.recurringProduct && typeof s.recurringProduct === "object") ? s.recurringProduct : {};
+    const rr = (s.schedule && s.schedule.rrule) || {};
+    const unit = { yearly: "year", monthly: "month", weekly: "week", daily: "day" }[rr.intervalType] || "";
+    return {
+      id: String(s._id || s.id || ""),
+      name: strip(price.nickname || prod || rp.name || sn.description || s.entitySourceName || "Subscription", 120),
+      status: strip(typeof s.status === "string" ? s.status : sn.status || "", 30),
+      amount: money(s.amount), currency: strip(s.currency || "GBP", 5).toUpperCase(),
+      interval: strip((price.recurring && price.recurring.interval) || price.interval || unit, 20),
+      started: when(sn.start_date || sn.start_time) || when(s.createdAt),
+      next: when(sn.current_period_end) || when(s.nextBillingDate) || nextFromRule(rr, s.schedule && s.schedule.executeAt),
+      trialEnd: when(sn.trial_end),
+      cancelAtEnd: !!sn.cancel_at_period_end,
+      cancelled: when(sn.canceled_at) || when(s.cancelledAt || s.canceledAt),
+      test: s.liveMode === false,
+    };
+  });
 }
 export function billingPayments(j) {
   const list = Array.isArray(j && j.data) ? j.data : [];
-  return list.slice(0, 50).map((t) => ({
-    id: String(t._id || t.id || ""),
-    name: strip(t.entitySourceName || (t.entitySource && t.entitySource.name) || t.description || "Payment", 120),
-    status: strip(t.status || "", 30),
-    amount: money(t.amount), currency: strip(t.currency || "GBP", 5).toUpperCase(),
-    date: t.createdAt || t.updatedAt || null,
-    receipt: /^https:\/\//.test(t.receiptUrl || "") ? t.receiptUrl : (/^https:\/\//.test(t.invoiceUrl || "") ? t.invoiceUrl : null),
-  }));
+  return list.slice(0, 50).map((t) => {
+    const ch = t.chargeSnapshot || {};
+    const line = ch.lines && Array.isArray(ch.lines.data) && ch.lines.data[0];
+    const pm = (t.paymentMethod && t.paymentMethod.card) || {};
+    return {
+      id: String(t._id || t.id || ""),
+      name: strip((line && lineName(line.description)) || t.entitySourceName || "Payment", 120),
+      status: strip(typeof t.status === "string" ? t.status : "", 30),
+      amount: money(t.amount), currency: strip(t.currency || "GBP", 5).toUpperCase(),
+      refunded: money(t.amountRefunded) || 0,
+      date: when(t.fulfilledAt) || when(t.createdAt),
+      card: pm.last4 ? { brand: strip(pm.brand || "", 20), last4: strip(pm.last4, 4) } : null,
+      receipt: httpsUrl(ch.hosted_invoice_url) || httpsUrl(ch.invoice_pdf) || httpsUrl(t.receiptUrl) || httpsUrl(t.invoiceUrl),
+      pdf: httpsUrl(ch.invoice_pdf),
+      test: t.liveMode === false,
+    };
+  });
 }
 
 export function cleanRecent(a) {
