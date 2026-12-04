@@ -250,3 +250,32 @@ test("admin users: add, set a password from the link, sign in with email, remove
   // other websites can't use the sign-in
   assert.equal((await call(env, "/admin/login", { method: "POST", key: "", origin: "https://evil.example", body: { email: "x@y.co", password: "12345678" } })).status, 403);
 });
+
+test("admin forgot password: emails a 1-hour link via GHL for admins only, same answer for anyone", async () => {
+  const env = envNew();
+  await call(env, "/admin/users", { method: "POST", body: { email: "boss@example.com", name: "Boss Person" } });
+  const real = globalThis.fetch;
+  const calls = [];
+  globalThis.fetch = async (u, init = {}) => {
+    calls.push({ url: String(u), method: init.method, body: init.body ? JSON.parse(init.body) : null });
+    return new Response(String(u).includes("/contacts/upsert") ? JSON.stringify({ contact: { id: "c123" } }) : "{}", { status: 200 });
+  };
+  try {
+    const stranger = await call(env, "/admin/forgot", { method: "POST", key: "", body: { email: "nobody@example.com" } });
+    assert.equal(stranger.status, 200);
+    assert.equal(calls.length, 0, "no email for a non-admin");
+    const r = await call(env, "/admin/forgot", { method: "POST", key: "", body: { email: "Boss@example.com" } });
+    assert.deepEqual(await r.json(), await stranger.json());
+    const up = calls.find((c) => c.url.includes("/contacts/upsert"));
+    assert.equal(up.body.email, "boss@example.com");
+    const put = calls.find((c) => c.method === "PUT" && c.url.includes("/contacts/c123"));
+    const link = put.body.customFields[0].field_value;
+    assert.ok(link.startsWith("https://valuationsecrets.co.uk/admin#set="));
+    assert.ok(calls.some((c) => c.method === "POST" && c.url.includes("/contacts/c123/tags") && c.body.tags[0] === "vs-login-link"));
+    const code = link.split("#set=")[1];
+    const set = await (await call(env, "/admin/setpw", { method: "POST", key: "", body: { code, password: "a fresh password" } })).json();
+    assert.ok(set.token);
+    const login = await call(env, "/admin/login", { method: "POST", key: "", body: { email: "boss@example.com", password: "a fresh password" } });
+    assert.equal(login.status, 200);
+  } finally { globalThis.fetch = real; }
+});
