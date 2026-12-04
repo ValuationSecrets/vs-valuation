@@ -93,6 +93,7 @@ label { display: block; font-size: 13px; color: var(--muted); margin-bottom: 4px
     <button data-tab="valuations">Valuations</button>
     <button data-tab="plans">Plans</button>
     <button data-tab="promos">Promo codes</button>
+    <button data-tab="pap">PAP members</button>
     <button data-tab="content">Site content</button>
     <button data-tab="admins">Admin users</button>
   </nav>
@@ -143,6 +144,7 @@ label { display: block; font-size: 13px; color: var(--muted); margin-bottom: 4px
   <section id="valuations" class="hide"></section>
   <section id="plans" class="hide"></section>
   <section id="promos" class="hide"></section>
+  <section id="pap" class="hide"></section>
   <section id="content" class="hide"></section>
   <section id="admins" class="hide"></section>
 </main>
@@ -164,7 +166,7 @@ document.querySelectorAll('#login input[type=password]').forEach(function(inp){
     var saved = JSON.parse(localStorage.getItem(TOK) || "null");
     if (saved && saved.token && saved.exp > Date.now()) { key = saved.token; meEmail = saved.email || ""; }
   } catch (e) {}
-  var TABS = ["overview", "members", "valuations", "plans", "promos", "content", "admins"];
+  var TABS = ["overview", "members", "valuations", "plans", "promos", "pap", "content", "admins"];
   var cache = {};
   var STATUSES = ["active", "trialing", "past_due", "paused", "cancelled"];
   var PLAN_NAMES = { trial: "Free trial", starter: "Starter", pro: "Pro", investor: "Investor", partner: "Partner" };
@@ -237,7 +239,7 @@ document.querySelectorAll('#login input[type=password]').forEach(function(inp){
     if (cache[tab] && !force) return;
     cache[tab] = true;
     loading(sec);
-    var p = tab === "overview" ? loadOverview(sec) : tab === "members" ? loadMembers(sec) : tab === "valuations" ? loadValuations(sec) : tab === "content" ? loadContent(sec) : tab === "admins" ? loadAdmins(sec) : tab === "promos" ? loadPromos(sec) : loadPlans(sec);
+    var p = tab === "overview" ? loadOverview(sec) : tab === "members" ? loadMembers(sec) : tab === "valuations" ? loadValuations(sec) : tab === "content" ? loadContent(sec) : tab === "admins" ? loadAdmins(sec) : tab === "promos" ? loadPromos(sec) : tab === "pap" ? loadPap(sec) : loadPlans(sec);
     p.then(stamp).catch(function (e) { cache[tab] = false; failed(sec, e); });
   }
 
@@ -847,6 +849,60 @@ document.querySelectorAll('#login input[type=password]').forEach(function(inp){
         el("div", { cls: "bar" }, [code, label, pd, xr]), el("div", { cls: "bar" }, [el("span", { cls: "muted", text: "Ends (optional)" }), until, max, add]), msg,
         table(["Code", "For", "Valuations a month", "X-Rays a month", "Ends", "Used by", "Members", "Status", ""], rows, { empty: "No promo codes yet.", num: [2, 3, 5] })]));
       sec.appendChild(el("div", { cls: "card" }, [el("h3", { text: "Add or remove a code for an existing member" }), el("div", { cls: "bar" }, [em, ac, apply]), amsg]));
+    });
+  }
+
+  // ---------- PAP members (franchise licence: Partner plan free until the licence end date) ----------
+  function loadPap(sec) {
+    return api("/admin/pap").then(function (d) {
+      sec.textContent = "";
+      function dmy(s) { return s ? new Date(s + "T00:00:00Z").toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric", timeZone: "UTC" }) : ""; }
+      function daysLeft(s) { return Math.round((Date.parse(s + "T00:00:00Z") - Date.parse(d.today + "T00:00:00Z")) / 864e5); }
+      function reload() { cache.pap = false; return loadPap(sec); }
+      var rows = d.members.map(function (m) {
+        var msg = el("div", { cls: "msg", style: "font-size:12px" });
+        function say(t, ok) { msg.className = "msg" + (ok ? "" : " err"); msg.textContent = t; }
+        var left = m.until ? daysLeft(m.until) : null;
+        var state = m.status !== "pap" && m.plan ? el("span", { cls: "pill on", text: "now paying (" + (PLAN_NAMES[m.plan] || m.plan) + ")" })
+          : m.on ? el("span", { cls: "pill " + (left <= 30 ? "trial" : "on"), text: left <= 30 ? "ends in " + left + " day" + (left === 1 ? "" : "s") : "active" })
+          : el("span", { cls: "pill off", text: "ended" });
+        var until = el("input", { type: "date", value: m.until || "", min: d.today, style: "width:150px" });
+        var save = el("button", { cls: "btn", text: m.on ? "Save date" : "Renew" });
+        save.addEventListener("click", function () { save.disabled = true; api("/admin/pap/until", { id: m.id, until: until.value }).then(reload).catch(function (e) { say(e.message); save.disabled = false; }); });
+        var email = el("input", { type: "email", value: m.email, style: "min-width:200px" });
+        var saveEmail = el("button", { cls: "btn alt", text: "Change email" });
+        saveEmail.addEventListener("click", function () { saveEmail.disabled = true; api("/admin/pap/email", { id: m.id, email: email.value }).then(function () { say("Email changed. Their login and GHL contact now use " + email.value + ".", true); setTimeout(reload, 1500); }).catch(function (e) { say(e.message); saveEmail.disabled = false; }); });
+        var link = el("button", { cls: "btn alt", text: m.hasPassword ? "Send password reset" : "Resend account email" });
+        link.addEventListener("click", function () { link.disabled = true; api("/admin/member/link", { id: m.id }).then(function (r) { say("Sent the \"" + r.sent + "\" email.", true); }).catch(function (e) { say(e.message); }).then(function () { link.disabled = false; }); });
+        var end = el("button", { cls: "btn alt", text: "End access now" });
+        end.addEventListener("click", function () {
+          if (end.getAttribute("data-sure") !== "1") { end.setAttribute("data-sure", "1"); end.textContent = "Click again to end today"; return; }
+          end.disabled = true; api("/admin/pap/end", { id: m.id }).then(reload).catch(function (e) { say(e.message); end.disabled = false; });
+        });
+        var log = el("details", null, [el("summary", { text: "History" }), el("div", { style: "font-size:12px;margin-top:4px" }, (m.log || []).slice().reverse().map(function (x) { return el("div", { text: when(x.t) + ": " + x.what + (x.until ? " (until " + dmy(x.until) + ")" : "") + ", by " + x.by }); }))]);
+        return el("tr", null, [
+          td(el("div", null, [el("b", { text: m.name || "(no name)" }), el("div", { cls: "muted", style: "font-size:12px", text: m.hasPassword ? "Account set up" : (m.setupSent ? "Account email sent " + when(m.setupSent) : "No account yet") })])),
+          td(el("div", null, [el("div", { cls: "bar", style: "margin:0" }, [email, saveEmail])])),
+          td(el("div", null, [el("div", { cls: "bar", style: "margin:0" }, [until, save]), el("div", { cls: "muted", style: "font-size:12px", text: m.until ? "Free Partner access to the end of " + dmy(m.until) : "" })])),
+          td(state), td(el("div", null, [el("div", { cls: "bar", style: "margin:0" }, [link, m.on ? end : null]), msg, log]))]);
+      });
+      var name = el("input", { placeholder: "Full name", maxlength: "60", style: "min-width:200px" });
+      var email = el("input", { type: "email", placeholder: "Email", style: "min-width:240px" });
+      var until = el("input", { type: "date", min: d.today, title: "Franchise licence end date (last day of access)" });
+      var paid = el("input", { type: "checkbox", id: "papPaid" });
+      var add = el("button", { cls: "btn olive", text: "Add PAP member" });
+      var msg = el("div", { cls: "msg" });
+      add.addEventListener("click", function () {
+        msg.className = "msg"; msg.textContent = ""; add.disabled = true;
+        api("/admin/pap", { name: name.value, email: email.value, until: until.value, confirmPaid: paid.checked })
+          .then(function (r) { msg.className = "msg"; msg.textContent = r.member.email + " added." + (r.sent ? " We've emailed them a link to create their account." : " They already have an account, so they can sign in now."); setTimeout(reload, 2000); })
+          .catch(function (e) { msg.className = "msg err"; msg.textContent = e.message; add.disabled = false; });
+      });
+      sec.appendChild(el("div", { cls: "card" }, [el("h2", { text: "PAP members" }),
+        el("p", { cls: "muted", text: "PAP members get the Partner plan free, with no payment and no trial, until the end of their franchise licence end date. After that they keep their account and saved work, and are asked to choose a paid plan. Only admins can add them here. They're not counted as paying members or revenue." }),
+        el("div", { cls: "bar" }, [name, email, el("span", { cls: "muted", text: "Licence ends" }), until, add]),
+        el("div", { cls: "bar" }, [paid, el("label", { "for": "papPaid", cls: "muted", text: "They're already paying for a plan and I've cancelled that subscription in GHL" })]), msg,
+        table(["Member", "Email", "Licence end date", "Status", ""], rows, { empty: "No PAP members yet.", num: [] })]));
     });
   }
 
