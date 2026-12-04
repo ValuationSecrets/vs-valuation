@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import worker, { papInviteState, papFieldDate } from "../worker.js";
+import worker, { papInviteState, papFieldDate, papStrictDate } from "../worker.js";
 
 function kv() { const m = new Map(); return { _m: m, get: async (k) => (m.has(k) ? m.get(k) : null), put: async (k, v) => { m.set(k, v); }, delete: async (k) => m.delete(k), list: async ({ prefix }) => ({ keys: [...m.keys()].filter((k) => k.startsWith(prefix || "")).map((name) => ({ name })), list_complete: true }) }; }
 const ORIGIN = "https://valuationsecrets.co.uk";
@@ -35,6 +35,8 @@ test("helpers", () => {
   assert.equal(papInviteState({ off: true, expires: "2027-01-01" }, "2026-12-04").reason, "off");
   assert.equal(papFieldDate("2027-06-30"), "2027-06-30");
   assert.equal(papFieldDate(Date.parse("2027-06-30T00:00:00Z")), "2027-06-30");
+  assert.equal(papStrictDate("1930"), ""); assert.equal(papStrictDate("3"), ""); assert.equal(papStrictDate("https://x/#login=abc"), "");
+  assert.equal(papStrictDate("2027-12-31"), "2027-12-31"); assert.equal(papStrictDate(Date.parse("2027-12-31T00:00:00Z")), "2027-12-31");
 });
 
 test("invite link: list member in at once, others pending, approve, reject, expiry, off, new link", async () => {
@@ -116,4 +118,23 @@ test("rate limit per connection", async () => {
   let last;
   for (let i = 0; i < 11; i++) last = await join({ c: d.invite.code, name: "Spam Person", email: `s${i}@x.com` }, "9.9.9.9");
   assert.equal(last.status, 429);
+});
+
+test("list check works without the field list scope (uses the contact's date value)", async () => {
+  const env2 = { ...env, USAGE: kv() };
+  const saved = globalThis.fetch;
+  globalThis.fetch = async (u, init) => {
+    u = String(u);
+    if (u.includes("/customFields")) return new Response("{}", { status: 401 });
+    if (u.includes("/contacts/search/duplicate")) return new Response(JSON.stringify({ contact: { id: "cz1", customFields: [{ id: "a", value: "1930" }, { id: "b", value: "https://x/#login=1" }, { id: "c", value: Date.parse(day(400) + "T00:00:00Z") }] } }));
+    if (u.endsWith("/contacts/upsert")) return new Response(JSON.stringify({ contact: { id: "cz1" } }));
+    return new Response("{}");
+  };
+  const a = await worker.fetch(new Request("https://w/admin/pap/invite", { method: "POST", headers: { ...admin, "content-type": "application/json" }, body: JSON.stringify({ expires: day(5) }) }), env2, {});
+  const code = (await a.json()).invite.code;
+  const r = await worker.fetch(new Request("https://w/pap/join", { method: "POST", headers: { Origin: ORIGIN, "content-type": "application/json", "CF-Connecting-IP": "7.7.7.7" }, body: JSON.stringify({ c: code, name: "No Scope", email: "ns@x.com" }) }), env2, {});
+  const d = await r.json();
+  globalThis.fetch = saved;
+  assert.equal(d.status, "approved", JSON.stringify(d));
+  assert.equal(JSON.parse(env2.USAGE._m.get("member:cz1")).pap.until, day(400));
 });

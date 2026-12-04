@@ -6006,11 +6006,18 @@ async function papFieldId(env) {
   if (env.PAP_FIELD_ID) return env.PAP_FIELD_ID;
   const cached = await env.USAGE.get("papfield");
   if (cached) return cached;
-  const r = await ghl(env, "GET", `/locations/${env.GHL_LOCATION_ID || GHL_LOCATION}/customFields?model=contact`).then((x) => x.json());
+  if (await env.USAGE.get("papfield:none")) return "";
+  const r = await ghl(env, "GET", `/locations/${env.GHL_LOCATION_ID || GHL_LOCATION}/customFields?model=contact`).then((x) => x.json())
+    .catch(async (e) => { await env.USAGE.put("papfield:none", String((e && e.message) || "error"), { expirationTtl: 3600 }); throw e; });
   const f = (r.customFields || []).find((x) => /pap_licence_end_date$/.test(x.fieldKey || "")) || (r.customFields || []).find((x) => /pap licen[cs]e end/i.test(x.name || ""));
   if (!f) throw new Error("PAP licence end date field not found in GHL");
   await env.USAGE.put("papfield", f.id, { expirationTtl: 86400 });
   return f.id;
+}
+export function papStrictDate(v) {
+  if (typeof v === "number" || /^\d{13}$/.test(String(v || ""))) { const t = Number(v); return t > 1.6e12 && t < 4.1e12 ? new Date(t).toISOString().slice(0, 10) : ""; }
+  const m = String(v || "").match(/^(\d{4}-\d{2}-\d{2})(T[\d:.]+Z?)?$/);
+  return m && !isNaN(Date.parse(m[1] + "T00:00:00Z")) ? m[1] : "";
 }
 export function papFieldDate(v) {
   if (v == null || v === "") return "";
@@ -6024,9 +6031,14 @@ async function papListCheck(env, email) {
     const r = await ghl(env, "GET", `/contacts/search/duplicate?locationId=${encodeURIComponent(loc)}&email=${encodeURIComponent(email)}`).then((x) => x.json());
     const c = r && r.contact;
     if (!c || !c.id) return { checked: true, found: false };
-    const fid = await papFieldId(env);
-    const f = (c.customFields || c.customField || []).find((x) => x.id === fid);
-    const until = papFieldDate(f && (f.value != null ? f.value : f.field_value));
+    const fields = c.customFields || c.customField || [];
+    const val = (f) => (f ? (f.value != null ? f.value : f.field_value) : "");
+    const fid = await papFieldId(env).catch((e) => { console.error("PAP field id", e && e.message); return ""; });
+    // The token can't always read the location's field list (scope locations/customFields.readonly). Then use the
+    // contact's only date value: the licence end date is the one Date field on VS contacts, and form fields are
+    // free text, so only a strict YYYY-MM-DD or epoch-milliseconds value counts.
+    const until = fid ? papFieldDate(val(fields.find((x) => x.id === fid)))
+      : (fields.map((f) => papStrictDate(val(f))).filter(Boolean).sort().pop() || "");
     return { checked: true, found: !!until, contactId: c.id, until };
   } catch (e) {
     console.error("PAP list check failed", e && e.message);
