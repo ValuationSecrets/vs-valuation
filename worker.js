@@ -4887,12 +4887,20 @@ async function vsSubscriptions(env, email) {
   if (!email) return [];
   const cs = await stripeCall(env, "GET", "/customers", { email, limit: "10" });
   const out = [];
+  const names = {};
+  // Stripe allows expanding only 4 levels deep, so product names are fetched one by one (few per member).
+  const productName = async (p) => {
+    if (!p) return "";
+    if (typeof p === "object") return p.name || "";
+    if (!(p in names)) names[p] = (await stripeCall(env, "GET", `/products/${encodeURIComponent(p)}`)).name || "";
+    return names[p];
+  };
   for (const c of cs.data || []) {
-    const ss = await stripeCall(env, "GET", "/subscriptions", { customer: c.id, status: "all", limit: "20", "expand[]": "data.items.data.price.product" });
+    const ss = await stripeCall(env, "GET", "/subscriptions", { customer: c.id, status: "all", limit: "20" });
     for (const x of ss.data || []) {
       if (!["active", "trialing", "past_due"].includes(x.status)) continue;
       const pr = x.items && x.items.data && x.items.data[0] && x.items.data[0].price;
-      const name = pr && pr.product && typeof pr.product === "object" ? pr.product.name : "";
+      const name = await productName(pr && pr.product);
       if (VS_PRODUCT.test(name) && planFrom(name)) out.push(x);
     }
   }

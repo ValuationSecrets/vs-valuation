@@ -17,7 +17,8 @@ function fakeStripe(state) {
     calls.push([method, url.pathname, init && init.body ? String(init.body) : url.search]);
     if (url.host !== "api.stripe.com") return new Response("{}", { status: 200 });
     if (url.pathname === "/v1/customers") return Response.json({ data: [{ id: "cus_1" }] });
-    if (url.pathname === "/v1/subscriptions" && method === "GET") return Response.json({ data: state.subs });
+    if (url.pathname === "/v1/subscriptions" && method === "GET") { if (/expand/.test(url.search)) return Response.json({ error: { code: "property_expansion_max_depth" } }, { status: 400 }); return Response.json({ data: state.subs }); }
+    if (url.pathname.startsWith("/v1/products/")) { const id = url.pathname.split("/").pop(); return Response.json({ id, name: PRODUCTS[id] }); }
     if (url.pathname === "/v1/prices") return Response.json({ data: [
       { id: "price_pro_m", recurring: { interval: "month" }, product: { name: "Valuation Secrets Pro" } },
       { id: "price_inv_m", recurring: { interval: "month" }, product: { name: "Valuation Secrets Investor" } },
@@ -30,7 +31,8 @@ function fakeStripe(state) {
   };
   return calls;
 }
-const sub = (id, product, status = "active", price = "price_pro_m") => ({ id, status, created: 1, items: { data: [{ id: "si_" + id, current_period_end: END, price: { id: price, recurring: { interval: "month" }, product: { name: product } } }] } });
+const PRODUCTS = {};
+const sub = (id, product, status = "active", price = "price_pro_m") => { const pid = "prod_" + product.replace(/\W/g, ""); PRODUCTS[pid] = product; return { id, status, created: 1, items: { data: [{ id: "si_" + id, current_period_end: END, price: { id: price, recurring: { interval: "month" }, product: pid } }] } }; };
 
 async function setup(plan = "pro", status = "active") {
   const env = { USAGE: kv(), ALLOWED_ORIGINS: "https://valuationsecrets.co.uk", MEMBER_SECRET: "s".repeat(40), PRICING_V2: "1", STRIPE_KEY: "rk_test_x", STRIPE_PLAN_CHANGE: "1" };
