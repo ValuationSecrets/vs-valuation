@@ -33,6 +33,9 @@
 #ivCmpModal .says h4{margin:0 0 6px;font-size:15px;color:#063F58}
 #ivCmpModal .says ul{margin:6px 0 0;padding-left:18px}
 #ivCmpModal .says li{margin:3px 0}
+.iv-ds-btn,.iv-own button.iv-ds-btn{display:inline-block;text-decoration:none;font:inherit;font-size:13px;font-weight:600;border:0;border-radius:8px;padding:7px 12px;background:#9FA725;color:#fff;cursor:pointer;margin-top:8px;align-self:flex-start}
+.iv-ds-btn:hover,.iv-own button.iv-ds-btn:hover{background:#074F6E}
+.iv-dsflash{outline:3px solid #9FA725;outline-offset:2px;transition:outline-color .3s}
 #ivCmpModal .says.why{background:#fbfcf4;border-left-color:#9FA725}
 #ivCmpModal .says li b{color:#063F58}
 #ivCmpModal .ft{display:flex;flex-wrap:wrap;gap:10px;justify-content:space-between;align-items:center;margin-top:14px;font-size:13px}
@@ -65,7 +68,16 @@ var FINWORD={unmodernised:'needs full modernisation',below_average:'is in below 
 function avgAdj(s){if(!s.avg||!s.value||!FINWORD[s.finish])return null;var p=Math.round((s.value/s.avg-1)*100);return Math.abs(p)>=2?p:null}
 function salesOf(d){return ((d.sales&&d.sales.length?d.sales:d.comparables)||[]).slice(0,8)}
 function subj(){var d=LAST||{},p=d.details||{};return {address:d.address||(REQ&&REQ.body.address)||'Your home',postcode:d.postcode||p.postcode,type:p.property_type,sqft:p.internal_area,beds:p.bedrooms,baths:p.bathrooms,age:p.construction_date,finish:p.finish_quality,value:d.saleValue,gdv:d.refinanceValue,tenure:d.tenure&&typeof d.tenure==='object'?d.tenure.tenure:d.tenure,fromPhotos:d.conditionSource==='photos'||d.conditionSource==='screenshots',avg:d.avm&&d.avm.evidence&&d.avm.evidence.v2&&Number(d.avm.evidence.v2.value)||null,g12:d.avm&&d.avm.evidence&&d.avm.evidence.resaleMarket&&typeof d.avm.evidence.resaleMarket.growth12m==='number'?d.avm.evidence.resaleMarket.growth12m:null}}
+function toDs(v){var g=el('vsds-gdv');if(!g||!(v>0))return;
+  location.hash='deal-stack';
+  setTimeout(function(){g.value=String(Math.round(v));g.dispatchEvent(new Event('input',{bubbles:true}));g.dispatchEvent(new Event('change',{bubbles:true}));
+    g.scrollIntoView({behavior:'smooth',block:'center'});g.classList.add('iv-dsflash');setTimeout(function(){g.classList.remove('iv-dsflash')},2200)},400)}
+function gdvLink(){var d=LAST;if(!d||!d.refinanceConfidence||!(d.refinanceValue>0))return;var vs=document.querySelectorAll('.pd-v');
+  for(var i=0;i<vs.length;i++){var e=vs[i].querySelector('.pd-eye');if(!e||!/^Refinance value/.test(e.textContent))continue;
+    var b=vs[i].querySelector('.iv-ds-btn');if(!b){b=document.createElement('button');b.type='button';b.className='iv-ds-btn';b.textContent='Use this in the Deal Stacker';vs[i].appendChild(b)}
+    b.onclick=function(){toDs(LAST&&LAST.refinanceValue)}}}
 function decorate(){
+  gdvLink();
   var d=LAST,box=el('ivSales');if(!d||!box)return;
   SALES=salesOf(d);var rows=box.querySelectorAll('.iv-row');
   if(!rows.length||!SALES.length)return;
@@ -90,10 +102,12 @@ function sync(){var box=el('ivSales');if(!box)return;var rows=box.querySelectorA
   var html='<h4>Your own estimate from the '+(ps.length===1?'sale':ps.length+' sales')+' you picked</h4><div class="fig">'+gbp(fig)+'</div>'+
    '<div class="sm">Average '+gbp(avg)+' per sq ft across your picks, times your '+Number(s.sqft).toLocaleString('en-GB')+' sq ft. Prices are as sold, not brought up to date, and not adjusted for condition.'+(avgAdj(s)!==null?' If the homes you picked were in better condition than yours, allow for that: we take about '+Math.abs(avgAdj(s))+'% off for your home\'s condition.':'')+
    (diff!==null?' That is '+(diff===0?'in line with':Math.abs(diff)+'% '+(diff>0?'above':'below'))+' our value today of '+gbp(v)+'.':'')+'</div>'+
-   '<div class="sm" style="margin-top:6px">This is your figure from the sales you chose, not our Instant Valuation. <button type="button" id="ivOwnClr">Clear picks</button></div>';
+   '<div class="sm" style="margin-top:6px">This is your figure from the sales you chose, not our Instant Valuation. <button type="button" id="ivOwnClr">Clear picks</button></div>'+
+   '<button type="button" class="iv-ds-btn" id="ivOwnDs">Use '+gbp(fig)+' as the GDV in the Deal Stacker</button>';
   if(own.style.display)own.style.display='';
   if(own.__h===html)return;own.__h=html;own.innerHTML=html;
   el('ivOwnClr').onclick=function(){PICK={};sync()};
+  el('ivOwnDs').onclick=function(){toDs(fig)};
 }
 function pct(a,b){return Math.round((a/b-1)*100)}
 function YR(a){var m=String(a||'').match(/\d{4}/);return /^before/i.test(a)?0:m?+m[0]:0}
