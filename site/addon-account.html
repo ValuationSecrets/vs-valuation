@@ -166,7 +166,7 @@
   function catalogue(){
     if(catalogue.c)return catalogue.c;
     var txt=[].map.call(document.scripts,function(s){return s.text||''}).join('\n');
-    var i=txt.indexOf('var ITEMS=['),out=[],seen={};
+    var i=txt.search(/var ITEMS=\[\s*\{id:'/),out=[],seen={};
     if(i>=0){var part=txt.slice(i,i+20000),re=/\{id:'([^']+)',k:'(lesson|tutorial)',(?:g:'[^']*',)?t:'((?:[^'\\]|\\.)+)'([^\n]{0,260})/g,m;
       while((m=re.exec(part))){if(seen[m[1]])continue;seen[m[1]]=1;out.push({id:m[1],k:m[2],t:m[3].replace(/\\'/g,"'"),live:/src:/.test(m[4])&&!/soon\s*:\s*(1|true)/.test(m[4])})}}
     return (catalogue.c=out);
