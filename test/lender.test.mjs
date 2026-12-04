@@ -16,3 +16,9 @@ test("asking cap: value today not above asking", () => {
   const b = avmAskingCap({ ok: true, asIsValue: 240000, low: 220000, high: 260000, evidence: {} }, 250000);
   assert.equal(b.asIsValue, 240000);
 });
+import { avmAskingBlend } from "../worker.js";
+test("asking blend can touch value today only", () => {
+  const a = { ok: true, asIsValue: 200000, low: 190000, high: 210000, refinanceValue: 220000, refinanceRange: [210000, 230000], resaleValue: 240000, resaleRange: [230000, 250000], confidence: "medium", refinanceConfidence: "medium", resaleConfidence: "low", evidence: {} };
+  const r = avmAskingBlend(a, 240000, { all: false });
+  assert.ok(r.asIsValue > 200000); assert.equal(r.refinanceValue, 220000); assert.equal(r.resaleValue, 240000);
+});
