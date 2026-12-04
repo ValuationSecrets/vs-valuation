@@ -141,6 +141,9 @@
 .vah-menu button.vah-out{color:#4D6470;font-weight:500;margin-bottom:4px}
 body.vah-on .me,body.vah-on .vsli-out{display:none!important}
 @media (max-width:860px){.vah-menu{position:fixed;top:70px;right:12px;left:auto}.vah-btn{padding:3px;width:42px;height:42px;justify-content:center}.vah-btn .vah-t,.vah-btn .vah-chev{display:none}.vah-av{width:34px;height:34px}}
+.vac-papban{display:flex;align-items:center;gap:14px;flex-wrap:wrap;margin:0 0 16px;padding:14px 18px;border-radius:14px;background:#F1F3DA;border:1px solid #9FA725;color:#063F58;font:500 14px/1.45 system-ui,-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,'Helvetica Neue',Arial,sans-serif}
+.vac-papban b{font-weight:700}.vac-papban span{flex:1;min-width:220px}
+.vac-papban button{font:600 13px/1 inherit;border:0;border-radius:999px;padding:9px 16px;cursor:pointer;background:#074F6E;color:#fff}
 @media (prefers-reduced-motion:reduce){.vah-chev,.vac-pane,.vac-bar i,.vac-badge,.vac-card{animation:none;transition:none}}
 </style>
 <script>
@@ -202,6 +205,7 @@ body.vah-on .me,body.vah-on .vsli-out{display:none!important}
 
   function status(a){
     var s=(a.status||'').toLowerCase();
+    if(papOn(a))return ['active','PAP member'];
     if(/trial/.test(s))return ['trial','Free trial'];
     if(a.active)return ['active','Active'];
     if(/pend|incomplete|unpaid|past/.test(s))return ['pending','Payment pending'];
@@ -209,6 +213,9 @@ body.vah-on .me,body.vah-on .vsli-out{display:none!important}
     if(s)return ['expired','Expired'];
     return ['active','Active'];
   }
+  // PAP members (franchise licence): Partner plan free until their licence end date.
+  function papOn(a){return !!(a&&a.pap&&a.pap.on)}
+  function papDate(a){return a&&a.pap&&a.pap.until?fmtDate(a.pap.until+'T12:00:00Z',(a.prefs&&a.prefs.tz)||'Europe/London'):''}
   function plan(a){for(var i=0;i<PL.length;i++)if(PL[i].id===a.plan)return PL[i];return null}
   function completion(a){
     var p=a.profile||{};var items=[!!a.hasPhoto,!!p.first,!!p.last,!!p.phone,!!(p.city&&p.country),(p.bio||'').length>=20,!!p.company,!!p.role,!!(p.website||p.linkedin),p.years!=null,(p.interests||[]).length>0,(p.expertise||[]).length>0];
@@ -294,6 +301,7 @@ body.vah-on .me,body.vah-on .vsli-out{display:none!important}
   function nextPlan(){var i=-1;for(var k=0;k<PL.length;k++)if(PL[k].id===A.plan)i=k;return PL[i+1]||null}
   function nextLessonHref(L){var d=PROG.done||{},n=0,list=L.lessons.concat(L.tutorials);for(var i=0;i<list.length;i++){if(!d[list[i].id]){var k=list[i].k,idx=0;for(var j=0;j<=i;j++)if(list[j].k===k)idx++;return '#levelup/'+k+'-'+idx}}return '#levelup'}
   function renewText(){
+    if(papOn(A))return 'Complimentary until '+esc(papDate(A));
     if(BILL&&BILL.available){var s=(BILL.subscriptions||[]).filter(function(x){return /active|trial/i.test(x.status)})[0];if(s&&s.next)return esc(fmtDate(s.next,A.prefs.tz));if(s)return 'Shown on your receipt';}
     if(/cancel/i.test(A.status||''))return 'Will not renew';
     return 'Shown in Billing once connected';
@@ -331,6 +339,7 @@ body.vah-on .me,body.vah-on .vsli-out{display:none!important}
     var a=A,pl=plan(a),st=status(a);
     var body;
     if(!BILL)body='<div class="vac-load">Loading billing\u2026</div>';
+    else if(papOn(a))body='<div class="vac-note">As a PAP member you don\u2019t pay for Valuation Secrets, so there are no invoices or payments.</div>';
     else if(!BILL.available)body='<div class="vac-note">Your payment history is not shown here yet. If you need a receipt or invoice, reply to any of our emails and our team will send it.</div>';
     else{
       var subs=BILL.subscriptions||[],pays=BILL.payments||[];
@@ -338,10 +347,11 @@ body.vah-on .me,body.vah-on .vsli-out{display:none!important}
         '<h3 style="font-size:14px;margin:18px 0 6px">Payment history</h3>'+(pays.length?'<div class="vac-tw"><table class="vac-table"><thead><tr><th>Date</th><th>Item</th><th>Amount</th><th>Status</th><th></th></tr></thead><tbody>'+pays.map(function(p){return '<tr><td>'+esc(fmtDate(p.date,a.prefs.tz))+'</td><td>'+esc(p.name)+'</td><td>'+esc(gbp(p.amount,p.currency))+'</td><td>'+esc(p.status)+'</td><td>'+(p.receipt?'<a href="'+esc(p.receipt)+'" target="_blank" rel="noopener">Receipt</a>':'')+'</td></tr>'}).join('')+'</tbody></table></div>':'<div class="vac-note">No payments yet.</div>');
     }
     return '<div class="vac-grid">'+
-    '<section class="vac-card"><h2><span class="ic">'+ic('card')+'</span>Subscription</h2><p class="sub">Prices include VAT.</p><dl class="vac-kv"><dt>Plan</dt><dd>'+esc(pl?pl.name:'Free')+'</dd><dt>Price</dt><dd>'+(pl?'&pound;'+pl.price+(a.billing==='annual'?' a month, billed yearly':' a month'):'&pound;0')+'</dd><dt>Status</dt><dd><span class="vac-chip st-'+st[0]+'">'+st[1]+'</span></dd><dt>Renewal</dt><dd>'+renewText()+'</dd></dl></section>'+
-    '<section class="vac-card"><h2><span class="ic">'+ic('lock')+'</span>Payment method</h2><p class="sub">Card payments are handled securely by Stripe. We never see or store your card number.</p><div class="vac-note">To change the card you pay with, reply to any of our emails and our team will help.</div></section>'+
+    '<section class="vac-card"><h2><span class="ic">'+ic('card')+'</span>Subscription</h2><p class="sub">Prices include VAT.</p><dl class="vac-kv"><dt>Plan</dt><dd>'+esc(pl?pl.name:'Free')+'</dd><dt>Price</dt><dd>'+(papOn(a)?'Complimentary (PAP member)':pl?'&pound;'+pl.price+(a.billing==='annual'?' a month, billed yearly':' a month'):'&pound;0')+'</dd><dt>Status</dt><dd><span class="vac-chip st-'+st[0]+'">'+st[1]+'</span></dd><dt>Renewal</dt><dd>'+renewText()+'</dd></dl></section>'+
+    (papOn(a)?'<section class="vac-card"><h2><span class="ic">'+ic('lock')+'</span>Payment method</h2><p class="sub">No payment needed.</p><div class="vac-note">Your Partner plan is included with your franchise licence until '+esc(papDate(a))+'. We\u2019ll remind you before it ends.</div></section>':
+    '<section class="vac-card"><h2><span class="ic">'+ic('lock')+'</span>Payment method</h2><p class="sub">Card payments are handled securely by Stripe. We never see or store your card number.</p><div class="vac-note">To change the card you pay with, reply to any of our emails and our team will help.</div></section>')+
     '<section class="vac-card wide"><h2><span class="ic">'+ic('chart')+'</span>Invoices and payment history</h2>'+body+'</section>'+
-    '<section class="vac-card wide"><h2><span class="ic">'+ic('star')+'</span>Change plan</h2><p class="sub">Upgrades start straight away. Moving to a smaller plan starts at your next renewal.</p><div class="vac-plans">'+PL.map(function(p){var cur=p.id===a.plan;return '<div class="vac-plan'+(cur?' cur':'')+'"><h3>'+p.name+'</h3><div class="pr">&pound;'+p.price+' <small>a month</small></div><ul>'+p.f.map(function(x){return '<li>'+esc(x)+'</li>'}).join('')+'</ul>'+(cur?'<span class="vac-chip st-active">Your plan</span>':(!plan(a)||PL.indexOf(p)>PL.indexOf(plan(a))?'<a class="vac-btn" href="'+LINK[p.id]+'">Choose '+p.name+'</a>':'<div class="hint">To move down to '+p.name+', reply to any of our emails. It starts at your next renewal.</div>'))+'</div>'}).join('')+'</div></section></div>';
+    '<section class="vac-card wide"'+(papOn(a)?' style="display:none"':'')+'><h2><span class="ic">'+ic('star')+'</span>Change plan</h2><p class="sub">Upgrades start straight away. Moving to a smaller plan starts at your next renewal.</p><div class="vac-plans">'+PL.map(function(p){var cur=p.id===a.plan;return '<div class="vac-plan'+(cur?' cur':'')+'"><h3>'+p.name+'</h3><div class="pr">&pound;'+p.price+' <small>a month</small></div><ul>'+p.f.map(function(x){return '<li>'+esc(x)+'</li>'}).join('')+'</ul>'+(cur?'<span class="vac-chip st-active">Your plan</span>':(!plan(a)||PL.indexOf(p)>PL.indexOf(plan(a))?'<a class="vac-btn" href="'+LINK[p.id]+'">Choose '+p.name+'</a>':'<div class="hint">To move down to '+p.name+', reply to any of our emails. It starts at your next renewal.</div>'))+'</div>'}).join('')+'</div></section></div>';
   }
 
   function render(){
@@ -356,7 +366,7 @@ body.vah-on .me,body.vah-on .vsli-out{display:none!important}
   function val(id){var e=document.getElementById('vac-'+id);return e?e.value.trim():''}
   function chk(id){var e=document.getElementById(id);return !!(e&&e.checked)}
   function busy(btn,on){if(btn){btn.disabled=on}}
-  function setA(a){A=a;paintAvatar()}
+  function setA(a){A=a;paintAvatar();papBanner()}
 
   function wire(){
     [].forEach.call(root.querySelectorAll('.vac-tabs button,[data-go]'),function(b){b.addEventListener('click',function(){var t=b.getAttribute('data-tab')||b.getAttribute('data-go');history.replaceState(null,'','#account/'+t);tab=t;render();if(t==='billing'&&!BILL)loadBilling()})});
@@ -514,6 +524,23 @@ body.vah-on .me,body.vah-on .vsli-out{display:none!important}
       HB.style.left='';HB.style.top='';HB.style.right='';
       if(pill)pill.style.right=(14+HB.offsetWidth+10)+'px';
     }
+  }
+  // Dashboard notice for PAP members: 30 days before their licence end date, and once it has ended.
+  function papBanner(){
+    var dash=document.getElementById('v-dashboard');if(!dash)return;
+    var old=document.getElementById('vacPapBan');
+    var p=A&&A.pap,msg='',btn='';
+    if(p&&p.on&&p.until){
+      var left=Math.round((Date.parse(p.until+'T00:00:00Z')-Date.parse(new Date().toISOString().slice(0,10)+'T00:00:00Z'))/864e5);
+      if(left<=30)msg='<b>Your PAP access to the Partner plan ends on '+esc(papDate(A))+'.</b> If your franchise licence is being renewed, we’ll extend it for you. Otherwise you can choose a plan to keep going.',btn='See plans';
+    }else if(p&&p.ended&&p.until){
+      msg='<b>Your PAP access ended on '+esc(papDate(A))+'.</b> Your account and saved work are still here. Choose a plan to keep using Valuation Secrets.',btn='Choose a plan';
+    }
+    if(!msg){if(old)old.remove();return}
+    var b=old||document.createElement('div');b.id='vacPapBan';b.className='vac-papban';b.setAttribute('role','status');
+    b.innerHTML='<span>'+msg+'</span><button type="button">'+btn+'</button>';
+    b.querySelector('button').onclick=function(){var o=document.querySelector('.open-plans');if(o)o.click();else location.hash='#account/billing'};
+    if(!old)dash.insertBefore(b,dash.firstChild);
   }
   function setup(){
     var dash=document.getElementById('v-dashboard');if(!dash)return false;
