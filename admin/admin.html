@@ -57,6 +57,24 @@ label { display: block; font-size: 13px; color: var(--muted); margin-bottom: 4px
 .kv div:nth-child(odd) { color: var(--muted); }
 .actions { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 12px; }
 @media (max-width: 640px) { .kv { grid-template-columns: 1fr; } .kv div:nth-child(odd) { margin-top: 6px; } header .right { margin-left: 0; } }
+.charts { display: grid; grid-template-columns: repeat(auto-fit, minmax(460px, 1fr)); gap: 16px; }
+.chart h3 { font-size: 15px; margin: 0 0 2px; color: var(--deep); }
+.chart .sub { font-size: 13px; color: var(--muted); margin-bottom: 8px; }
+.chart .plot { position: relative; }
+.chart svg { display: block; width: 100%; height: 230px; overflow: visible; }
+.chart svg text { font-size: 11px; fill: var(--muted); }
+.chart .legend { display: flex; gap: 14px; flex-wrap: wrap; font-size: 13px; margin: 6px 0 4px; }
+.chart .legend span::before { content: ""; display: inline-block; width: 10px; height: 10px; border-radius: 2px; background: var(--c); margin-right: 6px; vertical-align: -1px; }
+.chart .tip { position: absolute; pointer-events: none; background: #fff; border: 1px solid var(--line); border-radius: 8px; box-shadow: 0 4px 14px rgba(6,63,88,.12); padding: 8px 10px; font-size: 13px; min-width: 150px; display: none; z-index: 2; }
+.chart .tip b { display: block; margin-bottom: 4px; color: var(--ink); }
+.chart .tip div { display: flex; justify-content: space-between; gap: 14px; }
+.chart .tip i { display: inline-block; width: 8px; height: 8px; border-radius: 2px; margin-right: 6px; }
+.chart details { margin-top: 6px; font-size: 13px; }
+.chart details summary { cursor: pointer; color: var(--teal); }
+.seg { display: inline-flex; border: 1px solid #c4cfd4; border-radius: 8px; overflow: hidden; }
+.seg button { border: 0; background: #fff; padding: 7px 12px; font: inherit; font-size: 14px; cursor: pointer; color: var(--ink); }
+.seg button.on { background: var(--teal); color: #fff; }
+@media (max-width: 640px) { .charts { grid-template-columns: 1fr; } }
 </style>
 </head>
 <body>
@@ -169,6 +187,134 @@ label { display: block; font-size: 13px; color: var(--muted); margin-bottom: 4px
     p.then(stamp).catch(function (e) { cache[tab] = false; failed(sec, e); });
   }
 
+
+  // ---------- Graphs (Overview) ----------
+  var SERIES = ["#257de0", "#f47230", "#00b894"]; // validated categorical order
+  var ONE = "#074F6E"; // brand teal for single-series charts
+  var trendRange = "30d";
+  var SVGNS = "http://www.w3.org/2000/svg";
+  function sv(tag, attrs) { var e = document.createElementNS(SVGNS, tag); Object.keys(attrs || {}).forEach(function (k) { e.setAttribute(k, attrs[k]); }); return e; }
+  function niceMax(v) { if (v <= 0) return 1; var p = Math.pow(10, Math.floor(Math.log10(v))), n = v / p; return (n <= 1 ? 1 : n <= 2 ? 2 : n <= 5 ? 5 : 10) * p; }
+  function bucketLabel(label, range, short) {
+    if (range === "12m") return new Date(label + "-01T00:00:00Z").toLocaleDateString("en-GB", { month: "short", year: short ? undefined : "numeric", timeZone: "UTC" });
+    var d = new Date(label + "T00:00:00Z").toLocaleDateString("en-GB", { day: "numeric", month: "short", timeZone: "UTC" });
+    return range === "12w" && !short ? "Week of " + d : d;
+  }
+  // opts: { title, sub, kind: "line" | "bars" | "stack", series: [{ key, name, color }], fmt }
+  function chart(rows, range, opts) {
+    var fmt = opts.fmt || function (v) { return String(v); };
+    var box = el("div", { cls: "card chart" }, [el("h3", { text: opts.title }), el("div", { cls: "sub", text: opts.sub || "" })]);
+    if (opts.series.length > 1) box.appendChild(el("div", { cls: "legend" }, opts.series.map(function (s) { return el("span", { style: "--c:" + s.color, text: s.name }); })));
+    var plot = el("div", { cls: "plot" }); box.appendChild(plot);
+    var W = 560, H = 230, L = 44, R = 12, T = 10, B = 26, iw = W - L - R, ih = H - T - B;
+    var svg = sv("svg", { viewBox: "0 0 " + W + " " + H, preserveAspectRatio: "none", role: "img", "aria-label": opts.title });
+    var n = rows.length;
+    var totals = rows.map(function (r) { return opts.kind === "stack" ? opts.series.reduce(function (a, s) { return a + (r[s.key] || 0); }, 0) : Math.max.apply(null, opts.series.map(function (s) { return r[s.key] || 0; })); });
+    var max = niceMax(Math.max.apply(null, totals.concat([0])) * 1.1 / 4) * 4;
+    if (opts.integer && max < 4) max = 4;
+    var y = function (v) { return T + ih - (v / max) * ih; };
+    var step = iw / n, x = function (i) { return L + step * (i + 0.5); };
+    for (var g = 0; g <= 4; g++) {
+      var v = (max / 4) * g;
+      svg.appendChild(sv("line", { x1: L, x2: W - R, y1: y(v), y2: y(v), stroke: g ? "#e6ecef" : "#b8c4ca", "stroke-width": 1 }));
+      var tl = sv("text", { x: L - 6, y: y(v) + 4, "text-anchor": "end" }); tl.textContent = opts.integer && v % 1 ? "" : fmt(v); svg.appendChild(tl);
+    }
+    var every = Math.ceil(n / 6);
+    rows.forEach(function (r, i) {
+      if ((n - 1 - i) % every) return;
+      var t = sv("text", { x: x(i), y: H - 8, "text-anchor": "middle" }); t.textContent = bucketLabel(r.label, range, true); svg.appendChild(t);
+    });
+    if (opts.kind === "line") {
+      opts.series.forEach(function (s) {
+        var d = rows.map(function (r, i) { return (i ? "L" : "M") + x(i).toFixed(1) + " " + y(r[s.key] || 0).toFixed(1); }).join(" ");
+        if (opts.series.length === 1) svg.appendChild(sv("path", { d: d + " L" + x(n - 1) + " " + y(0) + " L" + x(0) + " " + y(0) + " Z", fill: s.color, opacity: 0.08 }));
+        svg.appendChild(sv("path", { d: d, fill: "none", stroke: s.color, "stroke-width": 2, "stroke-linejoin": "round", "vector-effect": "non-scaling-stroke" }));
+        var lastV = rows[n - 1][s.key] || 0;
+        svg.appendChild(sv("circle", { cx: x(n - 1), cy: y(lastV), r: 4, fill: s.color, stroke: "#fff", "stroke-width": 2 }));
+      });
+    } else {
+      var gap = 2, bw = Math.max(2, Math.min(28, step * 0.7));
+      rows.forEach(function (r, i) {
+        if (opts.kind === "stack") {
+          var acc = 0;
+          opts.series.forEach(function (s, k) {
+            var v = r[s.key] || 0; if (!v) return;
+            var y0 = y(acc), y1 = y(acc + v); acc += v;
+            var top = opts.series.slice(k + 1).every(function (z) { return !(r[z.key] || 0); });
+            svg.appendChild(sv("rect", { x: x(i) - bw / 2, y: y1, width: bw, height: Math.max(0, y0 - y1 - (acc > v ? gap : 0)), fill: s.color, rx: top ? 3 : 0 }));
+          });
+        } else {
+          var w = (bw - gap * (opts.series.length - 1)) / opts.series.length;
+          opts.series.forEach(function (s, k) {
+            var v = r[s.key] || 0; if (!v) return;
+            svg.appendChild(sv("rect", { x: x(i) - bw / 2 + k * (w + gap), y: y(v), width: w, height: y(0) - y(v), fill: s.color, rx: Math.min(3, w / 2) }));
+          });
+        }
+      });
+    }
+    var hair = sv("line", { y1: T, y2: T + ih, stroke: "#5d6f78", "stroke-width": 1, "stroke-dasharray": "3 3", opacity: 0 });
+    svg.appendChild(hair);
+    var tip = el("div", { cls: "tip" });
+    var hit = sv("rect", { x: L, y: T, width: iw, height: ih, fill: "transparent" });
+    function show(evt) {
+      var rect = svg.getBoundingClientRect(), px = (evt.clientX - rect.left) * (W / rect.width);
+      var i = Math.max(0, Math.min(n - 1, Math.floor((px - L) / step))), r = rows[i];
+      hair.setAttribute("x1", x(i)); hair.setAttribute("x2", x(i)); hair.setAttribute("opacity", 1);
+      tip.textContent = "";
+      tip.appendChild(el("b", { text: bucketLabel(r.label, range) }));
+      opts.series.forEach(function (s) { tip.appendChild(el("div", null, [el("span", null, [el("i", { style: "background:" + s.color }), s.name]), el("span", { text: fmt(r[s.key] || 0) })])); });
+      if (opts.kind === "stack") tip.appendChild(el("div", { style: "border-top:1px solid var(--line);margin-top:4px;padding-top:4px" }, [el("span", { text: "Total" }), el("span", { text: fmt(totals[i]) })]));
+      tip.style.display = "block";
+      var left = (x(i) / W) * rect.width + 12;
+      if (left + 190 > rect.width) left = (x(i) / W) * rect.width - 200;
+      tip.style.left = Math.max(0, left) + "px"; tip.style.top = "8px";
+    }
+    hit.addEventListener("pointermove", show);
+    hit.addEventListener("pointerleave", function () { tip.style.display = "none"; hair.setAttribute("opacity", 0); });
+    svg.appendChild(hit);
+    plot.appendChild(svg); plot.appendChild(tip);
+    var trs = rows.slice().reverse().map(function (r) { return el("tr", null, [td(bucketLabel(r.label, range))].concat(opts.series.map(function (s) { return td(fmt(r[s.key] || 0), "num"); }))); });
+    box.appendChild(el("details", null, [el("summary", { text: "Show as a table" }), table([range === "12m" ? "Month" : range === "12w" ? "Week" : "Day"].concat(opts.series.map(function (s) { return "Count " + s.name; })), trs)]));
+    return box;
+  }
+  function drawTrends(holder) {
+    holder.textContent = "";
+    holder.appendChild(el("div", { cls: "card muted", text: "Loading graphs..." }));
+    return api("/admin/trends?range=" + trendRange).then(function (d) {
+      var rows = d.buckets, per = trendRange === "12m" ? "month" : trendRange === "12w" ? "week" : "day";
+      var int = function (v) { return String(Math.round(v)); };
+      holder.textContent = "";
+      holder.appendChild(el("div", { cls: "charts" }, [
+        chart(rows, trendRange, { title: "Members", sub: "Paying and on free trial, at the end of each " + per, kind: "line", integer: true, fmt: int,
+          series: [{ key: "paying", name: "Paying", color: SERIES[0] }, { key: "trialing", name: "On free trial", color: SERIES[1] }] }),
+        chart(rows, trendRange, { title: "Estimated monthly revenue", sub: "From paying members' plans, at the end of each " + per, kind: "line", fmt: function (v) { return gbp(v); },
+          series: [{ key: "revenue", name: "Monthly revenue", color: ONE }] }),
+        chart(rows, trendRange, { title: "Sign-ups and cancellations", sub: "New members and members who cancelled or lapsed, each " + per, kind: "bars", integer: true, fmt: int,
+          series: [{ key: "signups", name: "Sign-ups", color: SERIES[0] }, { key: "cancels", name: "Cancellations", color: SERIES[1] }] }),
+        chart(rows, trendRange, { title: "Valuations and checks run", sub: "By members, each " + per + " (tests left out)", kind: "stack", integer: true, fmt: int,
+          series: [{ key: "valuations", name: "Instant Valuations", color: SERIES[0] }, { key: "checks", name: "HMO, commercial and renovation checks", color: SERIES[1] }, { key: "xrays", name: "Equity X-Ray requests", color: SERIES[2] }] }),
+        chart(rows, trendRange, { title: "AI check cost", sub: "What the HMO, commercial and renovation checks cost us, each " + per, kind: "bars", fmt: function (v) { return gbp(v, 2); },
+          series: [{ key: "aiCost", name: "Cost", color: ONE }] }),
+      ]));
+      holder.appendChild(el("p", { cls: "muted", text: "Test accounts are left out. Plan and status changes are recorded from 4 December 2026; before that, the graphs work them out from each member's join date and, for cancelled members, the date of their last change. Revenue uses today's plan prices." }));
+    });
+  }
+  function trendsCard() {
+    var holder = el("div");
+    var seg = el("div", { cls: "seg" }, [["30d", "Last 30 days"], ["12w", "Last 12 weeks"], ["12m", "Last 12 months"]].map(function (o) {
+      var b = el("button", { cls: o[0] === trendRange ? "on" : "", text: o[1] });
+      b.addEventListener("click", function () {
+        trendRange = o[0];
+        Array.prototype.forEach.call(seg.children, function (c) { c.classList.toggle("on", c === b); });
+        drawTrends(holder).catch(function (e) { holder.textContent = ""; holder.appendChild(el("div", { cls: "card msg err", text: e.message })); });
+      });
+      return b;
+    }));
+    var wrap = el("div", null, [el("div", { cls: "bar", style: "margin:8px 0 12px" }, [el("h2", { text: "How the business is going", style: "margin:0;font-size:16px;color:var(--deep)" }), seg]), holder]);
+    drawTrends(holder).catch(function (e) { holder.textContent = ""; holder.appendChild(el("div", { cls: "card msg err", text: e.message })); });
+    return wrap;
+  }
+
   // ---------- Overview ----------
   function loadOverview(sec) {
     return api("/admin/overview").then(function (d) {
@@ -184,6 +330,7 @@ label { display: block; font-size: 13px; color: var(--muted); margin-bottom: 4px
         tile(t.valuations, "Instant Valuations in " + monthName), tile(t.aiChecks, "HMO, commercial and renovation checks in " + monthName),
         tile(gbp(t.aiCostGbp, 2), "AI check cost in " + monthName), tile(t.xrays, "Equity X-Ray requests in " + monthName),
       ]));
+      sec.appendChild(trendsCard());
       var rows = Object.keys(m.byPlan).map(function (k) {
         var b = m.byPlan[k];
         return el("tr", null, [td(PLAN_NAMES[k] || k), td(String(b.active), "num"), td(String(b.trialing), "num"), td(String(b.off), "num")]);
@@ -402,52 +549,103 @@ label { display: block; font-size: 13px; color: var(--muted); margin-bottom: 4px
   }
 
   // ---------- Valuations ----------
+  var vState = { q: "", month: "", kind: "", member: "", from: "", to: "", tests: false, sort: "t", dir: -1 };
   function loadValuations(sec) {
     return Promise.all([api("/admin/valuations"), api("/admin/history"), api("/admin/xray"), members.length ? Promise.resolve({ members: members }) : api("/admin/members")]).then(function (r) {
       var vals = r[0].items, checks = r[1].items, xrays = r[2].items;
       members = r[3].members;
-      var names = {};
-      members.forEach(function (m) { names[m.id] = m.name || m.email || m.id; });
+      var names = {}, testIds = {};
+      members.forEach(function (m) { names[m.id] = m.name || m.email || m.id; if (m.test) testIds[m.id] = 1; });
       var all = vals.map(function (v) {
-        return { t: v.t, kind: "Instant Valuation", member: v.member, place: [v.address, v.postcode].filter(Boolean).join(", "),
+        return { t: v.t, kind: "Instant Valuation", member: v.member, place: [v.address, v.postcode].filter(Boolean).join(", "), postcode: v.postcode || "",
           detail: [v.type ? v.type.replace(/_/g, " ") : "", v.beds != null ? v.beds + " bed" : "", v.sqft ? Number(v.sqft).toLocaleString("en-GB") + " sq ft" : ""].filter(Boolean).join(", "),
           result: gbp(v.saleValue) + (v.low && v.high ? " (" + gbp(v.low) + " to " + gbp(v.high) + ")" : "") + (v.refinanceValue ? ", refinance " + gbp(v.refinanceValue) : "") + (v.resaleValue ? ", resale " + gbp(v.resaleValue) : ""),
-          test: false };
+          value: v.saleValue || null, low: v.low, high: v.high, refinance: v.refinanceValue, resale: v.resaleValue, confidence: v.confidence || "",
+          test: !!testIds[v.member] };
       }).concat(checks.map(function (c) {
-        return { t: c.t, kind: TOOL_NAMES[c.tool] || c.tool, member: c.member || "", place: c.place, detail: c.detail, result: c.result, cost: c.cost && c.cost.gbp, test: !!c.test };
+        return { t: c.t, kind: TOOL_NAMES[c.tool] || c.tool, check: true, member: c.member || "", place: c.place, detail: c.detail, result: c.result, cost: c.cost && c.cost.gbp, confidence: c.confidence || "", test: !!c.test || !!testIds[c.member] };
       })).concat(xrays.map(function (x) {
-        return { t: x.t, kind: "Equity X-Ray request", member: x.member || "", place: [(x.property || {}).address, (x.property || {}).postcode].filter(Boolean).join(", ") || x.ref, detail: x.ref || "", result: "Request received", test: !!x.test };
-      })).sort(function (a, b) { return String(b.t).localeCompare(String(a.t)); });
+        return { t: x.t, kind: "Equity X-Ray request", member: x.member || "", place: [(x.property || {}).address, (x.property || {}).postcode].filter(Boolean).join(", ") || x.ref, detail: x.ref || "", result: "Request received", test: !!x.test || !!testIds[x.member] };
+      }));
 
       sec.textContent = "";
+      function bind(e, k) { if (e.type === "checkbox") e.checked = vState[k]; else e.value = vState[k]; e.addEventListener("input", function () { vState[k] = e.type === "checkbox" ? e.checked : e.value; draw(); }); return e; }
+      function opts(list) { return list.map(function (o) { return el("option", { value: o[0], text: o[1] }); }); }
       var months = {};
       all.forEach(function (x) { months[String(x.t).slice(0, 7)] = 1; });
-      var monthSel = el("select", null, [el("option", { value: "", text: "All months" })].concat(Object.keys(months).sort().reverse().map(function (k) {
-        return el("option", { value: k, text: new Date(k + "-01T00:00:00Z").toLocaleDateString("en-GB", { month: "long", year: "numeric", timeZone: "UTC" }) });
-      })));
-      var kindSel = el("select", null, [["", "Everything"], ["Instant Valuation", "Instant Valuations"], ["ai", "AI checks"], ["Equity X-Ray request", "Equity X-Ray requests"]].map(function (o) { return el("option", { value: o[0], text: o[1] }); }));
-      var memSel = el("select", null, [el("option", { value: "", text: "All members" })].concat(Object.keys(names).sort(function (a, b) { return names[a].localeCompare(names[b]); }).map(function (id) { return el("option", { value: id, text: names[id] }); })));
-      var testIn = el("input", { type: "checkbox" });
+      var q = bind(el("input", { type: "search", placeholder: "Search property, postcode, details or result", style: "min-width:280px" }), "q");
+      var monthSel = bind(el("select", null, opts([["", "All months"]].concat(Object.keys(months).sort().reverse().map(function (k) {
+        return [k, new Date(k + "-01T00:00:00Z").toLocaleDateString("en-GB", { month: "long", year: "numeric", timeZone: "UTC" })];
+      })))), "month");
+      var kindSel = bind(el("select", null, opts([["", "Everything"], ["Instant Valuation", "Instant Valuations"], ["checks", "HMO, commercial and renovation checks"], ["Equity X-Ray request", "Equity X-Ray requests"]])), "kind");
+      var memSel = bind(el("select", null, opts([["", "All members"]].concat(Object.keys(names).sort(function (a, b) { return names[a].localeCompare(names[b]); }).map(function (id) { return [id, names[id]]; })))), "member");
+      var from = bind(el("input", { type: "date", title: "From" }), "from");
+      var to = bind(el("input", { type: "date", title: "To" }), "to");
+      var testIn = bind(el("input", { type: "checkbox" }), "tests");
+      var sortSel = el("select", null, opts([["t:-1", "Sort: newest first"], ["t:1", "Sort: oldest first"], ["value:-1", "Sort: highest value"], ["value:1", "Sort: lowest value"], ["cost:-1", "Sort: highest cost"], ["member:1", "Sort: member A to Z"], ["kind:1", "Sort: type"]]));
+      sortSel.addEventListener("input", function () { var p = sortSel.value.split(":"); vState.sort = p[0]; vState.dir = Number(p[1]); draw(); });
+      var clear = el("button", { cls: "btn alt", text: "Clear filters", onclick: function () {
+        ["q", "month", "kind", "member", "from", "to"].forEach(function (k) { vState[k] = ""; }); vState.tests = false; loadValuations(sec);
+      } });
+      var exportBtn = el("button", { cls: "btn alt", text: "Export CSV" });
       var count = el("span", { cls: "muted" });
       var list = el("div");
-      function draw() {
+      var KEYS = {
+        t: function (x) { return x.t || ""; }, kind: function (x) { return x.kind; }, member: function (x) { return String(names[x.member] || x.member || "").toLowerCase(); },
+        place: function (x) { return String(x.place || "").toLowerCase(); }, value: function (x) { return x.value == null ? -1 : x.value; }, cost: function (x) { return x.cost == null ? -1 : x.cost; },
+      };
+      var cols = [["When", "t"], ["Type", "kind"], ["Member", "member"], ["Property", "place"], ["Details"], ["Result", "value"], ["Cost", "cost", "num"]];
+      function filtered() {
+        var s = vState.q.trim().toLowerCase();
         var rows = all.filter(function (x) {
-          if (monthSel.value && String(x.t).slice(0, 7) !== monthSel.value) return false;
-          if (kindSel.value === "ai" ? x.kind === "Instant Valuation" || x.kind === "Equity X-Ray request" : kindSel.value && x.kind !== kindSel.value) return false;
-          if (memSel.value && x.member !== memSel.value) return false;
-          if (!testIn.checked && x.test) return false;
+          if (s && [x.place, x.detail, x.result, x.postcode].join(" ").toLowerCase().indexOf(s) < 0) return false;
+          if (vState.month && String(x.t).slice(0, 7) !== vState.month) return false;
+          if (vState.kind === "checks" ? !x.check : vState.kind && x.kind !== vState.kind) return false;
+          if (vState.member && x.member !== vState.member) return false;
+          var d = String(x.t).slice(0, 10);
+          if (vState.from && d < vState.from) return false;
+          if (vState.to && d > vState.to) return false;
+          if (!vState.tests && x.test) return false;
           return true;
         });
-        count.textContent = rows.length + " shown";
-        list.textContent = "";
-        list.appendChild(table(["When", "Type", "Member", "Property", "Details", "Result", "Cost"], rows.slice(0, 500).map(function (x) {
-          return el("tr", null, [td(when(x.t)), td(el("span", null, [x.kind, x.test ? " " : null, x.test ? el("span", { cls: "pill test", text: "test" }) : null])), td(names[x.member] || x.member || ""), td(x.place || ""), td(x.detail || ""), td(x.result || ""), td(x.cost != null ? gbp(x.cost, 2) : "", "num")]);
-        }), { empty: "Nothing matches." }));
+        var key = KEYS[vState.sort] || KEYS.t, dir = vState.dir;
+        return rows.sort(function (a, b) { var p = key(a), q2 = key(b); return (p < q2 ? -1 : p > q2 ? 1 : 0) * dir || String(b.t).localeCompare(String(a.t)); });
       }
-      [monthSel, kindSel, memSel, testIn].forEach(function (x) { x.addEventListener("input", draw); });
+      function exportRows(rows) {
+        var head = ["Date and time (UK)", "Type", "Member", "Member id", "Property", "Details", "Value (GBP)", "Low (GBP)", "High (GBP)", "Refinance (GBP)", "Resale (GBP)", "Confidence", "Result", "AI cost (GBP)", "Test"];
+        var lines = [head.map(csvCell).join(",")].concat(rows.map(function (x) {
+          var t = new Date(x.t).toLocaleString("en-GB", { timeZone: "Europe/London", day: "2-digit", month: "2-digit", year: "numeric", hour: "2-digit", minute: "2-digit" }).replace(",", "");
+          return [t, x.kind, names[x.member] || "", x.member, x.place, x.detail, x.value, x.low, x.high, x.refinance, x.resale, x.confidence, x.result, x.cost, x.test ? "yes" : "no"].map(csvCell).join(",");
+        }));
+        var blob = new Blob(["﻿" + lines.join("\r\n")], { type: "text/csv;charset=utf-8" });
+        var a = el("a", { href: URL.createObjectURL(blob), download: "vs-valuations-" + new Date().toISOString().slice(0, 10) + ".csv" });
+        document.body.appendChild(a); a.click(); setTimeout(function () { URL.revokeObjectURL(a.href); a.remove(); }, 1000);
+      }
+      function draw() {
+        var rows = filtered();
+        sortSel.value = vState.sort + ":" + vState.dir; if (sortSel.selectedIndex < 0) sortSel.value = "";
+        count.textContent = "Showing " + rows.length + " of " + all.length + (rows.length > 500 ? " (first 500 on screen, all in the export)" : "");
+        exportBtn.onclick = function () { exportRows(rows); };
+        var thead = el("tr", null, cols.map(function (c) {
+          if (!c[1]) return el("th", { text: c[0] });
+          var on = vState.sort === c[1];
+          return el("th", { cls: c[2] || "", title: "Sort by " + c[0].toLowerCase(), style: "cursor:pointer;user-select:none", onclick: function () {
+            if (vState.sort === c[1]) vState.dir = -vState.dir; else { vState.sort = c[1]; vState.dir = c[1] === "member" || c[1] === "kind" || c[1] === "place" ? 1 : -1; }
+            draw();
+          } }, [c[0] + (on ? (vState.dir > 0 ? " ▲" : " ▼") : "")]);
+        }));
+        var body = rows.slice(0, 500).map(function (x) {
+          return el("tr", null, [td(when(x.t)), td(el("span", null, [x.kind, x.test ? " " : null, x.test ? el("span", { cls: "pill test", text: "test" }) : null])), td(names[x.member] || x.member || ""), td(x.place || ""), td(x.detail || ""), td(x.result || ""), td(x.cost != null ? gbp(x.cost, 2) : "", "num")]);
+        });
+        if (!body.length) body = [el("tr", null, [el("td", { colspan: String(cols.length), cls: "muted", text: "Nothing matches." })])];
+        list.textContent = "";
+        list.appendChild(el("div", { cls: "wrap" }, [el("table", null, [el("thead", null, [thead]), el("tbody", null, body)])]));
+      }
       sec.appendChild(el("div", { cls: "card" }, [el("h2", { text: "Valuations and checks run" }),
-        el("div", { cls: "bar" }, [monthSel, kindSel, memSel, el("label", { style: "margin:0;color:inherit" }, [testIn, " Show tests"]), count]), list,
-        el("p", { cls: "muted", text: "Instant Valuations are listed in full from today. Earlier ones come from each member's last 50. Cost is the AI cost of each check. X-Ray files and the full request are on the X-Ray requests page." })]));
+        el("div", { cls: "bar" }, [q, kindSel, memSel, monthSel]),
+        el("div", { cls: "bar" }, [el("label", { style: "margin:0" }, ["From"]), from, el("label", { style: "margin:0" }, ["to"]), to, el("label", { style: "margin:0;color:inherit" }, [testIn, " Show tests"]), clear]),
+        el("div", { cls: "bar" }, [sortSel, exportBtn, count]), list,
+        el("p", { cls: "muted", text: "Click a column heading to sort by it, click again to reverse. Export CSV downloads everything shown, with your filters applied. Instant Valuations are listed in full from 3 December; earlier ones come from each member's last 50. Cost is the AI cost of each check. Valuations by test accounts are marked test." })]));
       draw();
     });
   }

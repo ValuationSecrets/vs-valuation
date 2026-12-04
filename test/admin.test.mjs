@@ -146,3 +146,48 @@ test("old plans stay until PRICING_V2=1 is set", async () => {
   const on = await (await call(envNew(), "/admin/plans")).json();
   assert.equal(on.shared, true);
 });
+
+test("trends: members, revenue, sign-ups, cancellations and usage over time", async () => {
+  const { memberTrends, memberStateAt, trendBuckets } = await import("../worker.js");
+  const now = new Date("2026-12-04T05:00:00Z");
+  assert.equal(trendBuckets("30d", now).length, 30);
+  assert.equal(trendBuckets("12w", now)[11].label, "2026-11-30", "weeks start on Monday");
+  assert.equal(trendBuckets("12m", now)[0].label, "2026-01");
+  const all = [
+    { id: "a", plan: "pro", status: "active", active: true, joined: "2026-11-20T10:00:00Z", billing: "monthly" },
+    { id: "b", plan: "starter", status: "cancelled", active: false, joined: "2026-11-25T10:00:00Z", updated: "2026-12-02T10:00:00Z" },
+    { id: "c", plan: "investor", status: "active", active: true, joined: "2026-12-01T09:00:00Z", billing: "annual",
+      history: [{ t: "2026-12-01T09:00:00Z", plan: "investor", status: "trialing" }, { t: "2026-12-03T09:00:00Z", plan: "investor", status: "active", billing: "annual" }] },
+    { id: "t", plan: "partner", status: "active", active: true, joined: "2026-11-01T00:00:00Z", test: true },
+  ];
+  assert.equal(memberStateAt(all[2], new Date("2026-12-02T00:00:00Z")).status, "trialing");
+  assert.equal(memberStateAt(all[1], new Date("2026-11-30T00:00:00Z")).status, "active");
+  assert.equal(memberStateAt(all[1], new Date("2026-12-03T00:00:00Z")).status, "cancelled");
+  const vals = [{ t: "2026-12-03T12:00:00Z", member: "a" }, { t: "2026-12-03T13:00:00Z", member: "t" }];
+  const checks = [{ t: "2026-12-03T12:00:00Z", cost: { gbp: 0.2 } }, { t: "2026-12-03T14:00:00Z", test: true, cost: { gbp: 0.1 } }];
+  const r = memberTrends(all, vals, checks, [], "30d", now).buckets;
+  const day = (l) => r.find((x) => x.label === l);
+  assert.deepEqual([day("2026-11-30").paying, day("2026-11-30").trialing], [2, 0]);
+  assert.deepEqual([day("2026-12-01").paying, day("2026-12-01").trialing, day("2026-12-01").signups], [2, 1, 1]);
+  assert.equal(day("2026-12-02").cancels, 1);
+  assert.deepEqual([day("2026-12-03").paying, day("2026-12-03").trialing], [2, 0]);
+  const P = (await import("../worker.js")).PLAN_PRICES;
+  assert.equal(day("2026-12-04").revenue, Math.round((P.pro + P.investor * 10 / 12) * 100) / 100);
+  assert.equal(day("2026-12-03").valuations, 1, "test member's valuation left out");
+  assert.equal(day("2026-12-03").checks, 1);
+  assert.equal(day("2026-12-03").aiCost, 0.3, "cost includes tests (real money)");
+  const m = memberTrends(all, vals, checks, [], "12m", now).buckets;
+  assert.equal(m[11].signups, 1); assert.equal(m[10].signups, 2);
+});
+
+test("member history is recorded when plan or status changes", async () => {
+  const env = envNew();
+  await hook(env, { contact_id: "hist11aaa", email: "h@x.co", plan: "Pro", status: "trialing" });
+  await hook(env, { contact_id: "hist11aaa", plan: "Pro", status: "trialing" });
+  await hook(env, { contact_id: "hist11aaa", plan: "Pro", status: "active" });
+  const m = JSON.parse(env.USAGE._m.get("member:hist11aaa"));
+  assert.deepEqual(m.history.map((h) => h.status), ["trialing", "active"]);
+  const d = await (await call(env, "/admin/trends?range=12w")).json();
+  assert.equal(d.buckets.length, 12);
+  assert.equal(d.buckets[11].paying, 1);
+});
