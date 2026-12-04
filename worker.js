@@ -1558,6 +1558,7 @@ function epcFacts(doc) {
     found: true,
     floorAreaSqft: area > 0 ? Math.round(area * 10.7639) : null,
     propertyType: epcType(type, form),
+    builtForm: /end/i.test(form) ? "end" : /mid/i.test(form) ? "mid" : null,
     constructionDate: epcAge(ageBand),
     rooms: rooms > 0 ? rooms : null,
   };
@@ -1619,7 +1620,7 @@ async function handlePd(request, env, url, cors, ctx) {
     if (request.method === "GET" && url.pathname === "/pd/epc/home") {
       const cert = String(url.searchParams.get("cert") || "").replace(/[^0-9-]/g, "");
       if (!/^\d{4}-?\d{4}-?\d{4}-?\d{4}-?\d{4}$/.test(cert)) return json({ error: "Invalid certificate." }, 400, cors);
-      const ck = "pdcert:" + cert;
+      const ck = "pdcert2:" + cert;
       const hit = await env.USAGE.get(ck);
       if (hit) return json(JSON.parse(hit), 200, cors);
       if (!(env.EPC_API_TOKEN || env.EPC_API_KEY)) return json({ found: false }, 200, cors);
@@ -1765,6 +1766,16 @@ async function handlePd(request, env, url, cors, ctx) {
           }
         } catch (e) { console.error("avm failed", e && e.message); }
       }
+      // Tenure and terrace position (4 Dec 2026). "unknown" tenure: the home's own Land Registry sales, else flats leasehold.
+      try {
+        let tenure = pick(String(b.tenure || ""), ["freehold", "leasehold"]) || null, tenureSource = tenure ? "member" : null;
+        if (!tenure && address) {
+          const own = (await lrHistory(env, pc)).filter((t) => t.tenure && avmMatchLrAddress(address + ", " + pc, t)).sort((x, y) => y.date.localeCompare(x.date))[0];
+          if (own) { tenure = own.tenure; tenureSource = "land_registry"; }
+        }
+        if (!tenure) { tenure = p.property_type === "flat" ? "leasehold" : "freehold"; tenureSource = "typical"; }
+        applyTenure(out, { tenure, tenureSource, leaseYears: int(b.leaseYears, 1, 999), groundRent: int(b.groundRent, 0, 100000), endTerrace: b.endTerrace === true || b.endTerrace === "1" || b.builtForm === "end", type: p.property_type });
+      } catch (e) { console.error("tenure failed", e && e.message); }
       avmGdvFloor(out);
       if (!repeat) {
         const item = { key: cacheKey, at: new Date().toISOString(), postcode: pc, address, saleValue: out.saleValue, refinanceValue: out.refinanceValue, low, high };
@@ -2221,15 +2232,16 @@ export function avmMatchLrAddress(address, tx) {
 async function lrHistory(env, postcode) {
   const pc = pdPostcode(postcode);
   if (!pc) return [];
-  const key = "lrpp:" + pc.replace(" ", "");
+  const key = "lrpp2:" + pc.replace(" ", "");
   const hit = env.USAGE && await env.USAGE.get(key);
   if (hit) { try { return JSON.parse(hit); } catch (e) {} }
   const q = `PREFIX lrppi: <http://landregistry.data.gov.uk/def/ppi/>
 PREFIX lrcommon: <http://landregistry.data.gov.uk/def/common/>
-SELECT ?paon ?saon ?street ?amount ?date ?cat WHERE {
+SELECT ?paon ?saon ?street ?amount ?date ?cat ?est WHERE {
   ?addr lrcommon:postcode "${pc}" .
   ?tx lrppi:propertyAddress ?addr ; lrppi:pricePaid ?amount ; lrppi:transactionDate ?date .
   OPTIONAL { ?tx lrppi:transactionCategory ?cat }
+  OPTIONAL { ?tx lrppi:estateType ?est }
   OPTIONAL { ?addr lrcommon:paon ?paon } OPTIONAL { ?addr lrcommon:saon ?saon } OPTIONAL { ?addr lrcommon:street ?street }
 }`;
   try {
@@ -2237,7 +2249,7 @@ SELECT ?paon ?saon ?street ?amount ?date ?cat WHERE {
     if (!r.ok) throw new Error("LR " + r.status);
     const d = await r.json();
     const v = (b, k) => (b[k] && b[k].value) || "";
-    const rows = (d.results && d.results.bindings || []).map((b) => ({ paon: v(b, "paon"), saon: v(b, "saon"), street: v(b, "street"), price: Number(v(b, "amount")), date: v(b, "date").slice(0, 10), cat: /additional/i.test(v(b, "cat")) ? "B" : "A" }));
+    const rows = (d.results && d.results.bindings || []).map((b) => ({ paon: v(b, "paon"), saon: v(b, "saon"), street: v(b, "street"), price: Number(v(b, "amount")), date: v(b, "date").slice(0, 10), cat: /additional/i.test(v(b, "cat")) ? "B" : "A" , tenure: /leasehold/i.test(v(b, "est")) ? "leasehold" : /freehold/i.test(v(b, "est")) ? "freehold" : null }));
     if (env.USAGE) await env.USAGE.put(key, JSON.stringify(rows), { expirationTtl: PD_CACHE_TTL });
     return rows;
   } catch (e) { console.error("land registry lookup failed", pc, e && e.message); return []; }
@@ -2674,6 +2686,76 @@ async function avmDbCron(env) {
 // Disagreement check: when our as-is figure is more than 20% from the home's own last sale (brought up to
 // today) or from PropertyData's figure, something is probably off (floor area, an extension, the wrong
 // comparables), so every figure drops to Low confidence and the comparables are shown.
+// ---------------------------------------------------------------------------
+// Tenure, lease length and terrace position (Vincent, 4 Dec 2026).
+// Our sales evidence is mostly freehold houses and long-lease flats, so the AVM figure is read as the
+// long-lease (or freehold) value. A short lease lowers the value today by a relativity (short lease value
+// as a share of the freehold value with vacant possession). GDV and resale assume the lease has been
+// extended, and we estimate the statutory lease extension premium (Leasehold Reform, Housing and Urban
+// Development Act 1993, Schedule 13, as at December 2026; the 2024 Act's new valuation method is not in force):
+//   premium = loss to the freeholder (ground rent for the rest of the term + the reversion, deferred)
+//           + half the marriage value when 80 years or fewer are left.
+// Deferment 5% flats / 4.75% houses (Sportelli), ground rent capitalised at 6%. Relativity: an approximate
+// curve in line with the published graphs (Savills 2015, Gerald Eve) the Upper Tribunal relied on in
+// Sloane Stanley v Mundy (2018). A guide only: the member can put in their own figure.
+export const LEASE_RELATIVITY = [[0, 0], [5, 14], [10, 25], [15, 34], [20, 42], [25, 49], [30, 55], [35, 60.5], [40, 65.5], [45, 70], [50, 74], [55, 77.5], [60, 81], [65, 84], [70, 87], [75, 90], [80, 92.5], [85, 94.5], [90, 96], [100, 98], [125, 100]];
+export const END_TERRACE_PREMIUM = 0.03;
+export function leaseRelativity(years) {
+  const y = Math.max(0, Number(years) || 0);
+  const t = LEASE_RELATIVITY;
+  if (y >= t[t.length - 1][0]) return 1;
+  for (let i = 1; i < t.length; i++) {
+    if (y <= t[i][0]) { const [x0, r0] = t[i - 1], [x1, r1] = t[i]; return (r0 + (r1 - r0) * (y - x0) / (x1 - x0)) / 100; }
+  }
+  return 1;
+}
+// longValue: value with a long lease (our AVM figure). Returns the value today with this lease and the premium.
+export function leaseExtension({ longValue, years, groundRent = 0, flat = true, extraYears = 90 }) {
+  const n = Math.max(0, Number(years) || 0);
+  if (!(longValue > 0) || n >= 125) return null;
+  const fh = longValue / 0.99; // a long lease is worth about 99% of the freehold with vacant possession
+  const rel = leaseRelativity(n);
+  const shortValue = fh * rel;
+  const def = flat ? 0.05 : 0.0475, cap = 0.06;
+  const gr = Math.max(0, Number(groundRent) || 0);
+  const capRent = gr > 0 && n > 0 ? gr * (1 - Math.pow(1 + cap, -n)) / cap : 0;
+  const revBefore = fh * Math.pow(1 + def, -n);
+  const revAfter = fh * Math.pow(1 + def, -(n + extraYears));
+  const diminution = capRent + revBefore - revAfter;
+  const extendedValue = fh * 0.99;
+  const marriage = n <= 80 ? Math.max(0, 0.5 * ((extendedValue + revAfter) - (shortValue + capRent + revBefore))) : 0;
+  const r = (x) => Math.round(x / 100) * 100;
+  return {
+    years: n, relativity: Math.round(rel * 1000) / 1000, valueWithLease: avmRound(Math.min(longValue, shortValue)),
+    premium: r(diminution + marriage), parts: { groundRent: r(capRent), reversion: r(revBefore - revAfter), marriageValue: r(marriage) },
+    basis: { deferment: def, capitalisation: cap, groundRent: gr, extraYears, marriageValueApplies: n <= 80 },
+  };
+}
+// Applied to the /pd/value answer after the AVM. t: { tenure, leaseYears, groundRent, endTerrace, type }.
+export function applyTenure(out, t) {
+  if (!out || !(out.saleValue > 0)) return out;
+  const notes = [];
+  if (t.endTerrace && t.type === "terraced_house") {
+    const k = 1 + END_TERRACE_PREMIUM, r = (x) => (x > 0 ? avmRound(x * k) : x);
+    out.saleValue = r(out.saleValue); out.low = r(out.low); out.high = r(out.high);
+    out.refinanceValue = r(out.refinanceValue); out.resaleValue = r(out.resaleValue);
+    notes.push("End terrace: valued 3% above a mid terrace, as end terraces usually sell for a little more.");
+  }
+  out.tenure = { tenure: t.tenure || null, source: t.tenureSource || null, endTerrace: !!t.endTerrace };
+  if (t.tenure === "leasehold" && t.leaseYears > 0) {
+    const L = leaseExtension({ longValue: out.saleValue, years: t.leaseYears, groundRent: t.groundRent, flat: t.type === "flat" });
+    if (L) {
+      const k = L.valueWithLease / out.saleValue;
+      out.longLeaseValue = out.saleValue;
+      out.saleValue = L.valueWithLease; out.low = avmRound(out.low * k); out.high = avmRound(out.high * k);
+      out.tenure.lease = L;
+      notes.push(`Leasehold with ${L.years} years left: value today is ${Math.round(L.relativity * 100)}% of the same home with a long lease. The refinance and resale values assume the lease is extended, at an estimated cost of £${L.premium.toLocaleString("en-GB")} plus fees.`);
+      if (L.years <= 80) notes.push("With 80 years or fewer left, marriage value makes the extension cost more, and many lenders will not lend until the lease is extended.");
+    } else notes.push(`Leasehold with ${Math.round(t.leaseYears)} years left: long enough that it doesn't change the value.`);
+  } else if (t.tenure === "leasehold") notes.push("Leasehold: add the years left on the lease to see its effect on the value and the cost of extending it.");
+  out.tenure.notes = notes;
+  return out;
+}
 // Plain reasons behind every confidence level, for the member (Vincent, 4 Dec 2026): a short line on the evidence,
 // then what (if anything) held the confidence back.
 export function avmLowReasons(a, asOf) {
