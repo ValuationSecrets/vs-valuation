@@ -1,0 +1,42 @@
+<!-- ===== Front page redirect (4 Dec 2026). Append to the END of the Home custom code, after the other add-ons. =====
+     The front page itself is its own GHL page at /welcome (site/front-page.html).
+     Visitors who are not signed in are sent there. These links stay on this page: #signin, #login=..., #t=..., #promo=... -->
+<script>
+(function(){
+  if(window.__vsFrontR) return; window.__vsFrontR=1;
+  var FRONT='/welcome', TRIAL='https://checkout.valuationsecrets.co.uk/starter-checkout-page';
+  function ls(k){try{return localStorage.getItem(k)}catch(e){return null}}
+  var h=location.hash||'';
+  var keep=/^#(signin|promo)/.test(h)||/[#&](login|t)=/.test(h);
+  if(!ls('vsTok')&&!keep){location.replace(FRONT);return}
+  if(/^#signin/.test(h)){try{history.replaceState(null,'',location.pathname+location.search)}catch(e){}}
+
+  // A "Back to the home page" link on the sign-in pop-up.
+  function backLink(){
+    var b=document.querySelector('#vsli-gate .vsli-box'); if(!b||b.querySelector('.vsfp-back')||ls('vsTok')) return;
+    var x=document.createElement('a'); x.href=FRONT; x.className='vsli-link vsfp-back'; x.textContent='Back to the home page'; x.style.display='block';
+    b.appendChild(x);
+  }
+  // Old signed-out notices ("Sign in with your member link ...") get real Sign in and free trial buttons.
+  function fixNotices(){
+    if(ls('vsTok')) return;
+    var all=document.querySelectorAll('body *:not(script):not(style)');
+    for(var i=0;i<all.length;i++){
+      var el=all[i]; if(el.closest('#vsli-gate')||el.getAttribute('data-vsfp-fixed')) continue;
+      var own=[].filter.call(el.childNodes,function(n){return n.nodeType===3}).map(function(n){return n.textContent}).join('');
+      if(!/member link/i.test(own)) continue;
+      el.setAttribute('data-vsfp-fixed','1');
+      el.innerHTML='Sign in to use this tool. <span style="display:inline-flex;gap:8px;flex-wrap:wrap;margin-left:6px;vertical-align:middle">'+
+        '<a href="/#signin" onclick="location.hash='signin';location.reload();return false" style="font:inherit;font-size:14px;font-weight:650;border-radius:8px;padding:7px 14px;background:#074F6E;color:#fff;text-decoration:none">Sign in</a>'+
+        '<a href="'+TRIAL+'" style="font:inherit;font-size:14px;font-weight:650;border-radius:8px;padding:7px 14px;background:#9FA725;color:#0B2530;text-decoration:none">Start free trial</a></span>';
+    }
+    // The round avatar shows placeholder initials; hide them until someone signs in.
+    [].forEach.call(document.querySelectorAll('.rail *'),function(x){if(x.children.length===0&&/^[A-Z]{2}$/.test(x.textContent.trim()))x.textContent=''});
+  }
+  function tick(){backLink();fixNotices()}
+  var t=0, mo=new MutationObserver(function(){clearTimeout(t);t=setTimeout(tick,150)});
+  mo.observe(document.body,{childList:true,subtree:true});
+  tick(); setTimeout(tick,400);
+})();
+</script>
+<!-- ===== end front page redirect ===== -->
