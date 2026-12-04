@@ -1941,10 +1941,14 @@ export function avmValue(input) {
   const lv = ["low", "medium", "high"];
   const byWidth = (lo, hi, mid) => { const hw = (hi - lo) / 2 / mid; return hw <= 0.05 ? "high" : hw <= 0.1 ? "medium" : "low"; };
   const cap = (c) => lv[Math.min(lv.indexOf(c), lv.indexOf(confidence))];
+  const down = (c) => lv[Math.max(0, lv.indexOf(c) - 1)];
+  let refiOwn = byWidth(gdvLow, gdvHigh, gdv);
+  if (gdvEvidence < 3) refiOwn = down(refiOwn);
+  const resaleOwn = mkt.listings >= 5 ? refiOwn : down(refiOwn);
   let refinanceConfidence = cap(byWidth(gdvLow, gdvHigh, gdv));
-  if (gdvEvidence < 3) refinanceConfidence = lv[Math.max(0, lv.indexOf(refinanceConfidence) - 1)];
+  if (gdvEvidence < 3) refinanceConfidence = down(refinanceConfidence);
   // Same evidence as the GDV, one level lower when there are too few similar homes for sale to read demand.
-  const resaleConfidence = mkt.listings >= 5 ? refinanceConfidence : lv[Math.max(0, lv.indexOf(refinanceConfidence) - 1)];
+  const resaleConfidence = mkt.listings >= 5 ? refinanceConfidence : down(refinanceConfidence);
   const topComps = [...comps].sort((a, b) => b.w - a.w).slice(0, 8)
     .map((c) => ({ address: c.address || null, date: c.date, price: c.price, sqft: c.sqf, type: c.t, miles: c.miles }));
 
@@ -1966,6 +1970,7 @@ export function avmValue(input) {
       comparables: comps.length,
       effective: Math.round(nEff * 10) / 10,
       spread: Math.round(spread * 1000) / 1000,
+      refiOwn, resaleOwn,
       gdvSales12m: gdvEvidence,
       gdvLimited: gdvEvidence < 3,
       mixedTypes: mixed,
@@ -2318,7 +2323,7 @@ export function avmBacktest(sold, area, opts = {}) {
       if (!w.ok) { rows.push({ date: t.date, type: avmType(t.type), price: Number(t.price), skipped: w.reason }); continue; }
       // The confidence label members would see comes from the v1 spread (avmApplyV2 keeps it).
       const v1 = avmValue({ subject: { type: avmType(t.type), sqft: Number(t.sqf), exclude: t.address }, sold, asOf: t.date, growthRate, condition: 3 });
-      rows.push({ date: t.date, type: avmType(t.type), sqft: Number(t.sqf), price: Number(t.price), asIs: w.value, error: Math.round((w.value / Number(t.price) - 1) * 1000) / 1000, floorAdjusted: w.parts.floorArea.adjusted, source: t.source === "lr" ? "lr" : "pd", confidence: v1.ok ? v1.confidence : "low",
+      rows.push({ date: t.date, type: avmType(t.type), sqft: Number(t.sqf), price: Number(t.price), asIs: w.value, error: Math.round((w.value / Number(t.price) - 1) * 1000) / 1000, floorAdjusted: w.parts.floorArea.adjusted, source: t.source === "lr" ? "lr" : "pd", confidence: avmConfidenceV2(avmConfFeatures(w, v1), avmType(t.type)), oldConfidence: v1.ok ? v1.confidence : "low",
         feat: avmConfFeatures(w, v1) });
       continue;
     }
@@ -2336,6 +2341,18 @@ export function avmBacktest(sold, area, opts = {}) {
     });
   }
   return { growthRate, rows, summary: avmSummary(rows) };
+}
+
+// Confidence label (retuned 4 Dec 2026 on 3,686 back-test sales in 25 areas, value today):
+// High (34% of sales): typical error 8.6%, 56% within 10%, 73% within 15%.
+// Medium (48%): 11.4%, 45% within 10%. Low (17%): 15.3%, 36% within 10%.
+// Same ordering in both halves of the areas. Comparable price spread is the strongest sign;
+// a corrected floor area, mixed property types and detached houses with a wide spread are weakest.
+export function avmConfidenceV2(f, type) {
+  if (!f) return "low";
+  if (f.floorAdj || f.mixed || !(f.spread >= 0) || f.spread > 0.35 || (type === "detached_house" && f.spread > 0.25)) return "low";
+  if (f.spread <= 0.22 && f.nEff >= 30 && type !== "detached_house") return "high";
+  return "medium";
 }
 
 // What the confidence label is judged on (tuned against the back-test, 4 Dec 2026).
@@ -2835,16 +2852,25 @@ async function avmForPropertyLevel(env, pc, p, base, address, v2On, sold, area) 
     } catch (e) {}
   }
   const mid = avmValue({ ...base, condition: 3 });
-  return avmApplyV2(a, mid.ok ? mid.asIsValue : null, w);
+  return avmApplyV2(a, mid.ok ? mid.asIsValue : null, w, avmType(p.property_type));
 }
 
 // Scale every v1 figure so its average-condition value matches v2's (factor limited to 0.7 to 1.4).
-export function avmApplyV2(a, v1Mid, w) {
+export function avmApplyV2(a, v1Mid, w, type) {
   if (!a || !a.ok || !w || !w.ok || !(v1Mid > 0)) return a;
   const k = Math.min(1.4, Math.max(0.7, w.value / v1Mid));
   const r = (x) => avmRound(x * k);
+  // Retuned confidence (avmConfidenceV2), one level lower when PropertyData is over 15% away.
+  const lv = ["low", "medium", "high"];
+  let conf = avmConfidenceV2(avmConfFeatures(w, { ok: true, evidence: a.evidence, asIsValue: v1Mid }), type);
+  const cd = a.evidence && a.evidence.crossCheckDiff;
+  if (cd !== null && cd !== undefined && Math.abs(cd) > 0.15) conf = lv[Math.max(0, lv.indexOf(conf) - 1)];
+  const cap = (c) => lv[Math.min(lv.indexOf(c || "low"), lv.indexOf(conf))];
+  const ev = a.evidence || {};
   return {
     ...a,
+    confidence: conf,
+    refinanceConfidence: cap(ev.refiOwn || a.refinanceConfidence), resaleConfidence: cap(ev.resaleOwn || a.resaleConfidence),
     asIsValue: r(a.asIsValue), low: r(a.low), high: r(a.high),
     refinanceValue: r(a.refinanceValue), refinanceRange: a.refinanceRange.map(r),
     resaleValue: r(a.resaleValue), resaleRange: a.resaleRange.map(r),
