@@ -110,8 +110,10 @@
 .vac-plan .pr small{font-size:12px;color:var(--ac-mu);font-weight:500}
 .vac-plan ul{margin:8px 0 12px;padding-left:18px;font-size:13px;color:var(--ac-mu)}
 .vac-load{padding:40px;text-align:center;color:var(--ac-mu)}
-.host .avatar.vac-link{cursor:pointer;overflow:hidden}
-.host .avatar.vac-link img{width:100%;height:100%;object-fit:cover;border-radius:50%}
+.avatar.vac-link{cursor:pointer;overflow:hidden;font-size:13px !important}
+.avatar.vac-link::after{content:none !important;display:none !important}
+.avatar.vac-link img{width:100%;height:100%;object-fit:cover;border-radius:50%;display:block}
+.nav a[href="#account"]::after{content:none !important;display:none !important}
 @media (max-width:900px){.vac-grid{grid-template-columns:1fr}.vac-hero{flex-wrap:wrap}.vac-comp{margin-left:0;text-align:left;width:100%}}
 @media (max-width:560px){.vac-f{grid-template-columns:1fr}.vac-hero{padding:20px}.vac-hero h1{font-size:22px}.vac-card{padding:16px}.vac-kv dd{text-align:left}.vac-kv{grid-template-columns:1fr}.vac-photo{flex-wrap:wrap}}
 @media (prefers-reduced-motion:reduce){.vac-pane,.vac-bar i,.vac-badge,.vac-card{animation:none;transition:none}}
@@ -397,9 +399,11 @@
   }
 
   function paintAvatar(){
-    var av=document.querySelector('.host .avatar');if(!av||!A)return;
-    av.classList.add('vac-link');av.setAttribute('role','link');av.setAttribute('tabindex','0');av.setAttribute('title','My Account');
-    av.innerHTML=PHOTO?'<img src="'+esc(PHOTO)+'" alt="">':esc(initials(A));
+    if(!A)return;
+    [].forEach.call(document.querySelectorAll('.me .avatar,.host .avatar'),function(av){
+      av.classList.add('vac-link');av.setAttribute('role','link');av.setAttribute('tabindex','0');av.setAttribute('title','My Account');
+      av.innerHTML=PHOTO?'<img src="'+esc(PHOTO)+'" alt="">':esc(initials(A));
+    });
   }
   function load(){
     if(!tok())return;
@@ -442,12 +446,13 @@
     }else{sec=document.getElementById('v-account');root=sec.firstChild}
     var nav=document.querySelector('.nav');
     if(nav&&tok()&&!nav.querySelector('a[href="#account"]')){
-      var a=document.createElement('a');a.href='#account';a.setAttribute('data-v','account');
+      var a=document.createElement('a');a.href='#account';
       a.innerHTML='<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M20 21a8 8 0 0 0-16 0"/><circle cx="12" cy="8" r="4"/></svg><span>My Account</span>';
       var tr=nav.querySelector('a[href="#levelup"]');if(tr&&tr.nextSibling)nav.insertBefore(a,tr.nextSibling);else nav.appendChild(a);
     }
-    var av=document.querySelector('.host .avatar');
-    if(av&&tok()&&!av.__vac){av.__vac=1;av.addEventListener('click',function(){location.hash='#account'});av.addEventListener('keydown',function(e){if(e.key==='Enter'){location.hash='#account'}})}
+    [].forEach.call(document.querySelectorAll('.me .avatar,.host .avatar'),function(av){
+      if(tok()&&!av.__vac){av.__vac=1;av.addEventListener('click',function(){location.hash='#account'});av.addEventListener('keydown',function(e){if(e.key==='Enter'){location.hash='#account'}})}
+    });
     return true;
   }
   function start(){
