@@ -1,0 +1,27 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { billingSubs, billingPayments } from "../worker.js";
+
+test("billing reads Stripe snapshots for names, dates and receipts", () => {
+  const subs = billingSubs({ data: [{
+    _id: "s1", status: "trialing", amount: 19, currency: "GBP", liveMode: false, entitySourceName: "Valuation Secrets Membership Checkout",
+    createdAt: "2026-12-03T16:50:00.000Z",
+    subscriptionSnapshot: { start_date: 1764780600, current_period_end: 1765385400, trial_end: 1765385400, cancel_at_period_end: false,
+      items: { data: [{ price: { nickname: "Starter monthly", recurring: { interval: "month" }, product: { name: "Starter" } } }] } },
+  }] });
+  assert.equal(subs[0].name, "Starter monthly");
+  assert.equal(subs[0].interval, "month");
+  assert.equal(subs[0].next, new Date(1765385400 * 1000).toISOString());
+  assert.equal(subs[0].trialEnd, new Date(1765385400 * 1000).toISOString());
+  assert.equal(subs[0].test, true);
+  const pays = billingPayments({ data: [{
+    _id: "t1", status: "succeeded", amount: 5, currency: "GBP", liveMode: true, entitySourceName: "Funnel",
+    fulfilledAt: "2026-12-04T10:00:00.000Z", paymentMethod: { card: { brand: "visa", last4: "4242" } },
+    chargeSnapshot: { lines: { data: [{ description: "1 × Valuation top-up (at £5.00 / month)" }] }, hosted_invoice_url: "https://invoice.stripe.com/i/x", invoice_pdf: "https://pay.stripe.com/x.pdf" },
+  }] });
+  assert.equal(pays[0].name, "Valuation top-up");
+  assert.equal(pays[0].receipt, "https://invoice.stripe.com/i/x");
+  assert.equal(pays[0].pdf, "https://pay.stripe.com/x.pdf");
+  assert.equal(pays[0].card.last4, "4242");
+  assert.equal(pays[0].test, false);
+});

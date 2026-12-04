@@ -4939,29 +4939,52 @@ export function accountView(m) {
   };
 }
 const money = (v) => { const n = Number(v); return Number.isFinite(n) ? Math.round(n * 100) / 100 : null; };
+// Stripe times come as seconds; GHL times as ISO strings.
+const when = (v) => { if (v == null || v === "") return null; const n = Number(v); const d = Number.isFinite(n) ? new Date(n < 1e12 ? n * 1000 : n) : new Date(v); return isNaN(d) ? null : d.toISOString(); };
+const httpsUrl = (u) => (typeof u === "string" && /^https:\/\//.test(u) ? u : null);
+// Turns "1 × Valuation Secrets Pro (at £39.00 / month)" into "Valuation Secrets Pro".
+const lineName = (d) => strip(String(d || "").replace(/^\s*\d+\s*[×x]\s*/i, "").replace(/\s*\(at .*\)\s*$/i, ""), 120);
 export function billingSubs(j) {
   const list = Array.isArray(j && j.data) ? j.data : [];
-  return list.slice(0, 20).map((s) => ({
-    id: String(s._id || s.id || ""),
-    name: strip(s.entitySourceName || (s.entitySource && s.entitySource.name) || s.name || "Subscription", 120),
-    status: strip(s.status || "", 30),
-    amount: money(s.amount), currency: strip(s.currency || "GBP", 5).toUpperCase(),
-    interval: strip((s.recurring && s.recurring.interval) || (s.subscriptionSnapshot && s.subscriptionSnapshot.interval) || s.interval || "", 20),
-    started: s.startDate || s.createdAt || null,
-    next: s.nextBillingDate || (s.subscriptionSnapshot && (s.subscriptionSnapshot.nextBillingDate || s.subscriptionSnapshot.current_period_end)) || null,
-    cancelled: s.cancelledAt || s.canceledAt || null,
-  }));
+  return list.slice(0, 20).map((s) => {
+    const sn = s.subscriptionSnapshot || {};
+    const item = (sn.items && Array.isArray(sn.items.data) && sn.items.data[0]) || {};
+    const price = item.price || item.plan || sn.plan || {};
+    const prod = typeof price.product === "object" && price.product ? price.product.name : "";
+    return {
+      id: String(s._id || s.id || ""),
+      name: strip(price.nickname || prod || sn.description || s.entitySourceName || "Subscription", 120),
+      status: strip(typeof s.status === "string" ? s.status : sn.status || "", 30),
+      amount: money(s.amount), currency: strip(s.currency || "GBP", 5).toUpperCase(),
+      interval: strip((price.recurring && price.recurring.interval) || price.interval || "", 20),
+      started: when(sn.start_date || sn.start_time) || when(s.createdAt),
+      next: when(sn.current_period_end) || when(s.nextBillingDate),
+      trialEnd: when(sn.trial_end),
+      cancelAtEnd: !!sn.cancel_at_period_end,
+      cancelled: when(sn.canceled_at) || when(s.cancelledAt || s.canceledAt),
+      test: s.liveMode === false,
+    };
+  });
 }
 export function billingPayments(j) {
   const list = Array.isArray(j && j.data) ? j.data : [];
-  return list.slice(0, 50).map((t) => ({
-    id: String(t._id || t.id || ""),
-    name: strip(t.entitySourceName || (t.entitySource && t.entitySource.name) || t.description || "Payment", 120),
-    status: strip(t.status || "", 30),
-    amount: money(t.amount), currency: strip(t.currency || "GBP", 5).toUpperCase(),
-    date: t.createdAt || t.updatedAt || null,
-    receipt: /^https:\/\//.test(t.receiptUrl || "") ? t.receiptUrl : (/^https:\/\//.test(t.invoiceUrl || "") ? t.invoiceUrl : null),
-  }));
+  return list.slice(0, 50).map((t) => {
+    const ch = t.chargeSnapshot || {};
+    const line = ch.lines && Array.isArray(ch.lines.data) && ch.lines.data[0];
+    const pm = (t.paymentMethod && t.paymentMethod.card) || {};
+    return {
+      id: String(t._id || t.id || ""),
+      name: strip((line && lineName(line.description)) || t.entitySourceName || "Payment", 120),
+      status: strip(typeof t.status === "string" ? t.status : "", 30),
+      amount: money(t.amount), currency: strip(t.currency || "GBP", 5).toUpperCase(),
+      refunded: money(t.amountRefunded) || 0,
+      date: when(t.fulfilledAt) || when(t.createdAt),
+      card: pm.last4 ? { brand: strip(pm.brand || "", 20), last4: strip(pm.last4, 4) } : null,
+      receipt: httpsUrl(ch.hosted_invoice_url) || httpsUrl(ch.invoice_pdf) || httpsUrl(t.receiptUrl) || httpsUrl(t.invoiceUrl),
+      pdf: httpsUrl(ch.invoice_pdf),
+      test: t.liveMode === false,
+    };
+  });
 }
 
 export function cleanRecent(a) {
