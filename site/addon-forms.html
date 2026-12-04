@@ -1,0 +1,56 @@
+<!-- ===== Form styling for every member form (4 Dec 2026). Styling only: no ids, names or scripts are changed.
+     Append at the END of the Home custom code. Remove this block to undo. ===== -->
+<style id="vs-forms">
+:root{--vf-o:#9FA725;--vf-o2:#B4BC3A;--vf-od:#8E9520;--vf-t:#074F6E;--vf-td:#063F58;--vf-ink:#0B2530;--vf-mut:#4D6470;
+  --vf-line:#CFDDE2;--vf-line2:#A9C2CB;--vf-field:#FFFFFF;--vf-err:#B42318;--vf-ring:rgba(7,79,110,.16)}
+/* panels that hold a form */
+.view form.stack,.vspd form,.panel form{gap:16px}
+.view .panel,#vscom .panel,#vsmort .panel{border-radius:18px;box-shadow:0 1px 0 rgba(6,63,88,.04),0 10px 30px rgba(6,63,88,.06)}
+/* labels */
+label.f{font-size:13.5px;font-weight:650;color:var(--vf-td);letter-spacing:0}
+/* text boxes, drop-downs, text areas */
+label.f input:not([type=checkbox]):not([type=radio]):not([type=range]):not([type=file]),label.f select,label.f textarea,
+.vspd input:not([type=checkbox]):not([type=radio]):not([type=range]):not([type=file]),.vspd select,.vspd textarea,
+.vsli-box input,#vsQuick input,.view input[type=text],.view input[type=email],.view input[type=number],.view input[type=tel],.view input[type=password]{
+  min-height:46px;padding:11px 14px;font-size:15.5px;line-height:1.3;color:var(--vf-ink);background:var(--vf-field);
+  border:1.5px solid var(--vf-line);border-radius:12px;box-shadow:inset 0 1px 2px rgba(6,63,88,.04);outline:0;
+  transition:border-color .18s ease,box-shadow .18s ease,background-color .18s ease}
+label.f textarea,.vspd textarea{min-height:92px;resize:vertical}
+label.f input:hover,label.f select:hover,label.f textarea:hover,.vspd input:hover,.vspd select:hover,.vsli-box input:hover,.view input[type=text]:hover{border-color:var(--vf-line2)}
+label.f input:focus,label.f select:focus,label.f textarea:focus,.vspd input:focus,.vspd select:focus,.vspd textarea:focus,.vsli-box input:focus,.view input:focus,.view select:focus,.view textarea:focus{
+  border-color:var(--vf-t);box-shadow:0 0 0 4px var(--vf-ring);background:#fff}
+label.f input::placeholder,label.f textarea::placeholder,.vspd input::placeholder,.vsli-box input::placeholder,.view input::placeholder{color:#93A7B0;opacity:1}
+/* drop-downs get a clear arrow */
+label.f select,.vspd select{-webkit-appearance:none;appearance:none;padding-right:40px;cursor:pointer;
+  background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='14' height='14' viewBox='0 0 24 24' fill='none' stroke='%23074F6E' stroke-width='2.6' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+  background-repeat:no-repeat;background-position:right 14px center;background-size:14px}
+/* invalid entries (only after the member has typed) */
+label.f input:user-invalid,label.f select:user-invalid,.vspd input:user-invalid,.vsli-box input:user-invalid{border-color:var(--vf-err);box-shadow:0 0 0 4px rgba(180,35,24,.10);background:#FFF8F7}
+.vsli-msg.err,.pd-err,.err-msg{color:var(--vf-err);font-weight:600}
+/* tick boxes and radio buttons */
+.view input[type=checkbox],.view input[type=radio],.vspd input[type=checkbox],.vsli-box input[type=checkbox]{accent-color:var(--vf-t);width:18px;height:18px;cursor:pointer;vertical-align:-3px}
+.view input[type=range]{accent-color:var(--vf-o)}
+/* buttons: keep each colour, add depth and motion */
+.view .btn,.vspd .pd-btn,.vsli-btn,.vs-btn{transition:transform .18s ease,box-shadow .18s ease,background-color .18s ease,filter .18s ease}
+.view .btn:not(.ghost):not(.dark):not(.brass):not(.sm),.vspd .pd-btn,.vsli-btn:not(.alt){
+  background:linear-gradient(135deg,var(--vf-o2) 0%,var(--vf-o) 55%,var(--vf-od) 100%);color:var(--vf-ink);border-color:transparent;
+  box-shadow:0 6px 16px rgba(159,167,37,.30),inset 0 1px 0 rgba(255,255,255,.35);font-weight:700}
+.view .btn:hover,.vspd .pd-btn:hover,.vsli-btn:hover,.vs-btn:hover{transform:translateY(-1px)}
+.view .btn:not(.ghost):not(.dark):not(.brass):not(.sm):hover,.vspd .pd-btn:hover,.vsli-btn:not(.alt):hover{box-shadow:0 10px 24px rgba(159,167,37,.40),inset 0 1px 0 rgba(255,255,255,.35);filter:saturate(1.08)}
+.view .btn.brass:hover,.vsli-btn.alt:hover{box-shadow:0 8px 20px rgba(7,79,110,.28)}
+.view .btn.ghost:hover,.vs-btn:hover{border-color:var(--vf-t);color:var(--vf-t);background:#fff}
+.view .btn:active,.vspd .pd-btn:active,.vsli-btn:active{transform:translateY(0)}
+.view .btn:focus-visible,.vspd .pd-btn:focus-visible,.vsli-btn:focus-visible,.vs-btn:focus-visible,.view button.on:focus-visible{outline:3px solid var(--vf-o);outline-offset:2px}
+.view .btn[disabled],.vspd .pd-btn[disabled],.vsli-btn[disabled]{opacity:.55;cursor:progress;transform:none;box-shadow:none}
+/* sign-in box */
+.vsli-box{border-radius:20px;border-top-width:5px;padding:32px 28px}
+.vsli-box h2{letter-spacing:-.01em}
+.vsli-btn{min-height:46px;border-radius:12px}
+/* phones and tablets: one column, thumb-sized targets */
+@media(max-width:720px){
+  .view .fgrid,#vscom .fgrid,#vsmort .fgrid{grid-template-columns:minmax(0,1fr)!important}
+  label.f input,label.f select,label.f textarea,.vspd input,.vspd select{font-size:16px}
+  .view form .btn,.vspd .pd-btn{min-height:46px}
+}
+@media(prefers-reduced-motion:reduce){.view .btn,.vspd .pd-btn,.vsli-btn,.vs-btn,label.f input,label.f select{transition:none}}
+</style>

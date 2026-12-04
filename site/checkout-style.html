@@ -1,0 +1,103 @@
+<!-- VS checkout style. Paste into each GHL checkout page (Starter, Pro, Investor, Partner, top-ups)
+     as a Custom Code element ABOVE the order form, or into Page settings > Custom CSS (CSS only, without the style tags).
+     Styling only: no field, name, product or script is changed. Brand colours live in the variables below. -->
+<style id="vs-checkout-style">
+:root{
+  --vs-o:#9FA725;--vs-o2:#B4BC3A;--vs-ot:#0B2530;      /* button colour, lighter tone, text on button */
+  --vs-t:#074F6E;--vs-td:#063F58;--vs-ink:#0B2530;--vs-mut:#4D6470;
+  --vs-line:#CFDDE2;--vs-mist:#EEF4F6;--vs-field:#F7FAFB;--vs-err:#B42318;--vs-ok:#2F6B2F;
+  --vs-font:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif;
+}
+/* GHL's own order form colour settings (the red came from here) */
+.c-order-form .order-form__surface{--of-accent:var(--vs-t)!important;--of-step-active:var(--vs-t)!important;--of-step-active-bg:var(--vs-t)!important;
+  --of-step-active-text:var(--vs-t)!important;--of-input-border-focus:var(--vs-t)!important;--of-text:var(--vs-ink)!important;--of-sub:var(--vs-mut)!important;
+  --of-input-border:var(--vs-line)!important;--of-input-border-hover:#A9C2CB!important;--of-prod-border:var(--vs-line)!important;--of-summary-border:var(--vs-line)!important;
+  --of-radio-border:#A9C2CB!important;--of-danger:var(--vs-err)!important;--of-success:var(--vs-ok)!important;--of-input-radius:12px!important;--of-prod-radius:14px!important;
+  --of-input-bg:var(--vs-field)!important;--of-input-padding:12px 14px!important}
+.order-form__prod-radio:checked{background-color:var(--vs-t)!important;border-color:var(--vs-t)!important}
+.order-form__prod-radio{border-radius:6px!important}
+body,.hl_page-preview--content{background:linear-gradient(180deg,var(--vs-td) 0,var(--vs-td) 260px,#F2F6F7 260px)!important}
+.c-order-form,.c-order-form *{font-family:var(--vs-font)!important}
+.c-order-form{max-width:760px!important;margin:0 auto!important}
+.order-form__surface{background:#fff!important;border:0!important;border-radius:20px!important;
+  box-shadow:0 24px 60px rgba(6,63,88,.18),0 0 0 1px rgba(6,63,88,.06)!important;padding:clamp(22px,4vw,40px)!important;
+  border-top:5px solid var(--vs-o)!important;color:var(--vs-ink)!important}
+/* heading */
+.order-form__headline{font-size:clamp(24px,3vw,30px)!important;line-height:1.15!important;font-weight:750!important;color:var(--vs-td)!important;letter-spacing:-.01em}
+.order-form__subheadline{font-size:15.5px!important;line-height:1.55!important;color:var(--vs-mut)!important;margin:8px 0 22px!important}
+/* fields */
+.order-form__field-grid{gap:16px 18px!important}
+.order-form__label{font-size:14px!important;font-weight:650!important;color:var(--vs-td)!important;margin-bottom:6px!important;letter-spacing:0!important}
+.order-form__input,.c-order-form select,.c-order-form textarea{
+  width:100%!important;box-sizing:border-box!important;min-height:48px!important;padding:12px 14px!important;
+  font-size:16px!important;color:var(--vs-ink)!important;background:var(--vs-field)!important;
+  border:1.5px solid var(--vs-line)!important;border-radius:12px!important;box-shadow:none!important;outline:0!important;
+  transition:border-color .2s ease,box-shadow .2s ease,background-color .2s ease!important}
+.order-form__input::placeholder{color:#8AA0AA!important;opacity:1}
+.order-form__input:hover{border-color:#A9C2CB!important}
+.order-form__input:focus{background:#fff!important;border-color:var(--vs-t)!important;box-shadow:0 0 0 4px rgba(7,79,110,.14)!important}
+/* errors: GHL marks bad fields in a few ways, cover them all */
+.order-form__input[aria-invalid="true"],.order-form__input.is-invalid,.order-form__input.error,.order-form__field--error .order-form__input,.c-order-form .has-error input{
+  border-color:var(--vs-err)!important;background:#FEF6F5!important;box-shadow:0 0 0 4px rgba(180,35,24,.10)!important}
+.c-order-form .error,.c-order-form .error-message,.c-order-form [class*="error-text"],.c-order-form [class*="__error"]{color:var(--vs-err)!important;font-size:13.5px!important;font-weight:600!important;margin-top:6px!important}
+.order-form__field-error{display:flex;align-items:center;gap:6px;color:var(--vs-err)!important;font-size:13.5px!important;font-weight:600!important;margin-top:7px!important}
+.order-form__field-error::before{content:"!";flex:none;display:inline-grid;place-items:center;width:17px;height:17px;border-radius:50%;background:var(--vs-err);color:#fff;font-size:11px;font-weight:800}
+.order-form__input:not(.is-invalid):not(:placeholder-shown):valid{border-color:#B9CFA0!important}
+/* your plan */
+.order-form__offer{margin-top:28px!important}
+.order-form__offer-head,.order-form__pay-head{font-size:18px!important;font-weight:750!important;color:var(--vs-td)!important;margin-bottom:12px!important}
+.order-form__product-table-head{font-size:12px!important;font-weight:700!important;text-transform:uppercase;letter-spacing:.06em;color:var(--vs-mut)!important;border-bottom:0!important;padding:0 16px 8px!important}
+.order-form__prod{border:1.5px solid var(--vs-line)!important;border-radius:14px!important;padding:16px!important;background:#fff!important;
+  transition:border-color .2s ease,box-shadow .2s ease!important;cursor:pointer}
+.order-form__prod--selected{border-color:var(--vs-o)!important;background:linear-gradient(0deg,rgba(159,167,37,.07),rgba(159,167,37,.07)),#fff!important;box-shadow:0 8px 22px rgba(159,167,37,.16)!important}
+.order-form__prod-radio{accent-color:var(--vs-t)!important;width:20px!important;height:20px!important}
+.order-form__prod-name{font-size:16px!important;font-weight:700!important;color:var(--vs-ink)!important}
+.order-form__prod-desc{font-size:13.5px!important;color:var(--vs-mut)!important;margin-top:3px!important}
+.order-form__prod-price,.order-form__qty-static{color:var(--vs-td)!important;font-weight:750!important;font-size:15.5px!important}
+.order-form__coupon-link{color:var(--vs-t)!important;font-weight:650!important;font-size:14.5px!important;text-decoration:underline!important;text-underline-offset:3px;margin:14px 0 4px!important;background:none!important;border:0!important}
+.order-form__coupon-link:hover{color:var(--vs-td)!important}
+.c-order-form .order-form__offer button:not(.order-form__coupon-link){border-radius:10px!important}
+.order-form__coupon{display:flex!important;gap:10px!important;align-items:stretch!important;margin:14px 0 4px!important}
+.order-form__coupon-input{flex:1 1 auto!important;max-width:none!important;width:auto!important;min-height:46px!important;padding:10px 14px!important;font-size:15px!important;background:var(--vs-field)!important;
+  border:1.5px dashed #A9C2CB!important;border-radius:12px!important;text-transform:uppercase;letter-spacing:.04em;color:var(--vs-ink)!important;outline:0!important}
+.order-form__coupon-input:focus{border-style:solid!important;border-color:var(--vs-t)!important;background:#fff!important;box-shadow:0 0 0 4px rgba(7,79,110,.14)!important}
+.order-form__coupon-input::placeholder{text-transform:none;letter-spacing:0;color:#8AA0AA}
+.order-form__coupon-btn{min-height:46px!important;padding:0 20px!important;border:0!important;border-radius:12px!important;background:var(--vs-t)!important;color:#fff!important;
+  font-weight:700!important;font-size:15px!important;cursor:pointer;transition:background-color .2s ease,transform .2s ease!important}
+.order-form__coupon-btn:hover{background:var(--vs-td)!important;transform:translateY(-1px)}
+.order-form__summary{background:var(--vs-mist)!important;border-radius:14px!important;padding:6px 16px!important;margin-top:14px!important}
+.order-form__summary-row{border:0!important;padding:10px 0!important;color:var(--vs-mut)!important;font-size:15px!important}
+.order-form__summary-row+.order-form__summary-row{border-top:1px solid var(--vs-line)!important}
+.order-form__summary-row--total{color:var(--vs-td)!important;font-weight:750!important;font-size:17px!important}
+/* payment */
+.order-form__payment{margin-top:28px!important;padding-top:24px!important;border-top:1px solid var(--vs-line)!important}
+.order-form__pay-head::after{content:"\1F512  Secure, encrypted payment";display:block;font-size:13px;font-weight:600;color:var(--vs-mut);margin-top:4px;letter-spacing:0}
+/* the button */
+.order-form__cta{position:relative;overflow:hidden;width:100%!important;min-height:62px!important;margin-top:22px!important;border:0!important;border-radius:14px!important;
+  background:linear-gradient(135deg,var(--vs-o2) 0%,var(--vs-o) 55%,#8E9520 100%)!important;color:var(--vs-ot)!important;
+  box-shadow:0 12px 28px rgba(159,167,37,.38),inset 0 1px 0 rgba(255,255,255,.35)!important;
+  transition:transform .2s ease,box-shadow .2s ease,filter .2s ease!important;cursor:pointer}
+.order-form__cta::after{content:"";position:absolute;top:0;left:-60%;width:40%;height:100%;background:linear-gradient(100deg,transparent,rgba(255,255,255,.35),transparent);transform:skewX(-20deg);transition:left .6s ease}
+.order-form__cta:hover{transform:translateY(-2px);box-shadow:0 18px 36px rgba(159,167,37,.45),inset 0 1px 0 rgba(255,255,255,.35)!important;filter:saturate(1.08)}
+.order-form__cta:hover::after{left:120%}
+.order-form__cta:active{transform:translateY(0)}
+.order-form__cta:focus-visible{outline:3px solid var(--vs-t)!important;outline-offset:3px}
+.order-form__cta[disabled],.order-form__cta.disabled{opacity:.6;cursor:progress;transform:none}
+.order-form__cta-text{font-size:18px!important;font-weight:800!important;color:var(--vs-ot)!important;letter-spacing:-.005em}
+.order-form__cta-sub{font-size:13px!important;font-weight:600!important;color:rgba(11,37,48,.78)!important;margin-top:2px}
+.order-form__cta-icon,.order-form__cta-icon *{color:var(--vs-ot)!important;fill:currentColor}
+.order-form__footer{color:var(--vs-mut)!important;font-size:13px!important;margin-top:14px!important}
+.c-order-form a{color:var(--vs-t)!important}
+/* checkboxes anywhere on the form */
+.c-order-form input[type=checkbox],.c-order-form input[type=radio]{accent-color:var(--vs-t)}
+/* phones and tablets */
+@media(max-width:640px){
+  body,.hl_page-preview--content{background:linear-gradient(180deg,var(--vs-td) 0,var(--vs-td) 160px,#F2F6F7 160px)!important}
+  .order-form__surface{border-radius:16px!important}
+  .order-form__field-grid{grid-template-columns:1fr!important}
+  .order-form__field{grid-column:1/-1!important;width:100%!important}
+  .order-form__product-table-head{display:none!important}
+  .order-form__cta{min-height:58px!important}
+}
+@media(prefers-reduced-motion:reduce){.c-order-form *{transition:none!important}.order-form__cta::after{display:none}}
+</style>
