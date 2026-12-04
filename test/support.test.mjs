@@ -113,3 +113,11 @@ test("supportClean keeps bullet lists", () => {
   assert.equal(supportClean("Try this:\n- floor area\n- condition").reply, "Try this:\n- floor area\n- condition");
   assert.equal(supportClean("Area - check it").reply, "Area, check it");
 });
+
+test("a cut-off reply keeps whole lines and offers the team", async () => {
+  const { supportTrimCut } = await import("../worker.js");
+  const r = supportClean(supportTrimCut("Check these:\n1. Floor area first.\n2. Condition.\n3. **Com"));
+  assert.equal(r.handoff, true);
+  assert.ok(!r.reply.includes("**Com"));
+  assert.match(r.reply, /2\. Condition\./);
+});
