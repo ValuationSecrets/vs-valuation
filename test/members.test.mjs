@@ -320,3 +320,24 @@ test("promo codes: admin makes one, a new person joins with it, a member adds it
   r = await adm("/admin/promos/apply", { email: "q@example.com", code: "FRANCHISE20" });
   assert.equal(r.status, 400, "max reached (2 already used it)");
 });
+
+test("training progress is saved per member and follows them", async () => {
+  const env = envNew();
+  const sign = async (id) => (await (await call(env, "/admin/sign", { headers: { Authorization: "Bearer " + "a".repeat(40) }, body: { id } })).json()).token;
+  const a = await sign("trainaaa1"), b = await sign("trainbbb2");
+  assert.equal((await call(env, "/auth/progress", { method: "GET" })).status, 401, "needs a sign-in");
+  let d = await (await call(env, "/auth/progress", { method: "GET", headers: { "X-Member-Token": a } })).json();
+  assert.deepEqual(d.done, {}); assert.equal(d.at, null);
+  d = await (await call(env, "/auth/progress", { headers: { "X-Member-Token": a }, body: { done: { "start-2": true, "start-1": 1, "bad key!": 1, "off-3": 0 } } })).json();
+  assert.deepEqual(d.done, { "start-1": 1, "start-2": 1 }, "bad keys and unticked lessons are dropped");
+  const at = d.at; assert.ok(at);
+  const writes = env.USAGE._m.size;
+  d = await (await call(env, "/auth/progress", { headers: { "X-Member-Token": a }, body: { done: { "start-1": 1, "start-2": 1 } } })).json();
+  assert.equal(d.unchanged, true); assert.equal(d.at, at);
+  assert.equal(env.USAGE._m.size, writes);
+  d = await (await call(env, "/auth/progress", { method: "GET", headers: { "X-Member-Token": a } })).json();
+  assert.deepEqual(d.done, { "start-1": 1, "start-2": 1 }, "loads on another device");
+  d = await (await call(env, "/auth/progress", { method: "GET", headers: { "X-Member-Token": b } })).json();
+  assert.deepEqual(d.done, {}, "another member has their own ticks");
+  assert.equal((await call(env, "/auth/progress", { headers: { "X-Member-Token": a }, body: { done: [1] } })).status, 400);
+});

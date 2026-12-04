@@ -4116,6 +4116,7 @@ async function handleAvmTest(env, url, cors) {
 //   POST /auth/redeem   { code } Checks a link without using it: { setup, member: { name, email } }.
 //   POST /auth/password { code, password } Sets the password (PBKDF2), uses the link up: { token, member }.
 //   POST /auth/login    { email, password } Answers { token, member }. 10 wrong tries per email per hour.
+//   GET|POST /auth/progress  With X-Member-Token. The member's training ticks { done: { key: 1 } }; POST replaces them.
 //   GET  /auth/me       With X-Member-Token. Answers the member's name, plan, allowances and use this
 //                       month, plus a fresh token when the current one has under 10 days left.
 //   POST /admin/member  (ADMIN_KEY) Add or change a member by hand: { id, email, name, plan, status }.
@@ -4649,8 +4650,31 @@ async function handleAuth(request, env, url, cors, ctx) {
     return json({ ok: true, message: `Your code ${p.code} is on your account. We've emailed you a link to ${m.pw ? "sign in" : "set your password"}. It works once, for 1 hour.` }, 200, cors);
   }
 
+  // Training progress (lesson ticks) kept per member, so it follows them to any device.
+  if (url.pathname === "/auth/progress" && (request.method === "GET" || request.method === "POST")) {
+    const who = await verifyMember(request, env);
+    if (!who.ok) return json({ error: who.error }, who.status, cors);
+    const key = "progress:" + who.id;
+    let old = null; try { old = JSON.parse((await env.USAGE.get(key)) || "null"); } catch (e) { old = null; }
+    if (request.method === "GET") return json({ ok: true, done: (old && old.done) || {}, at: (old && old.at) || null }, 200, cors);
+    const b = await body();
+    if (!b || typeof b.done !== "object" || !b.done || Array.isArray(b.done)) return json({ error: "Invalid request." }, 400, cors);
+    const done = cleanProgress(b.done);
+    if (old && JSON.stringify(old.done || {}) === JSON.stringify(done)) return json({ ok: true, done, at: old.at, unchanged: true }, 200, cors);
+    const at = new Date().toISOString();
+    await env.USAGE.put(key, JSON.stringify({ done, at }));
+    return json({ ok: true, done, at }, 200, cors);
+  }
+
   if (request.method === "POST" && url.pathname === "/auth/logout") return json({ ok: true }, 200, cors);
   return json({ error: "Not found" }, 404, cors);
+}
+
+// Lesson ticks from the site: { "lesson-1": true, ... }. Keeps up to 200 short keys, sorted, values 1.
+export function cleanProgress(o) {
+  const out = {};
+  Object.keys(o || {}).filter((k) => /^[A-Za-z0-9_.:-]{1,60}$/.test(k) && o[k]).sort().slice(0, 200).forEach((k) => { out[k] = 1; });
+  return out;
 }
 
 async function handleAdminMember(request, env, url, cors) {
