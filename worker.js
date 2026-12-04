@@ -4640,6 +4640,12 @@ async function reportRoute(env, url) {
   });
 }
 
+// A Google Maps search link for a comparable (a plain link, so no map or Street View image is copied into the PDF).
+export function rpMapUrl(address, postcode) {
+  const a = String(address || "");
+  const q = /[A-Z]{1,2}\d[A-Z\d]? ?\d[A-Z]{2}/i.test(a) ? a : a + ", " + (postcode ? String(postcode).split(" ")[0] : "");
+  return "https://www.google.com/maps/search/?api=1&query=" + encodeURIComponent(q.trim());
+}
 function rpMoney(x) { return x > 0 ? "£" + Math.round(x).toLocaleString("en-GB") : "-"; }
 function rpDate(iso, long) {
   const d = new Date(iso);
@@ -4727,8 +4733,10 @@ function rpHex(h) { const n = parseInt(h.slice(1), 16); return [(n >> 16) / 255,
 const RP_C = { olive: "#9FA725", teal: "#074F6E", deep: "#063F58", ink: "#1F2D33", grey: "#5B6B72", light: "#8A979C", line: "#D9E1E4", tint: "#F2F6F7", white: "#FFFFFF" };
 
 class RpDoc {
-  constructor() { this.pages = []; this.page(); }
-  page() { this.ops = []; this.pages.push(this.ops); this.y = 0; }
+  constructor() { this.pages = []; this.links = []; this.page(); }
+  page() { this.ops = []; this.pages.push(this.ops); this.links.push([]); this.y = 0; }
+  // A clickable area (top-left x, y, width, height) opening a web address.
+  link(x, y, w, h, url) { this.links[this.links.length - 1].push({ x, y, w, h, url: String(url).replace(/[^\x21-\x7E]/g, encodeURIComponent).replace(/[()\\]/g, (c) => "%" + c.charCodeAt(0).toString(16).toUpperCase()) }); }
   fill(x, y, w, h, col) { this.ops.push(`${rpHex(col)} rg ${x.toFixed(2)} ${(842 - y - h).toFixed(2)} ${w.toFixed(2)} ${h.toFixed(2)} re f`); }
   stroke(x, y, w, h, col, lw = 0.75) { this.ops.push(`${rpHex(col)} RG ${lw} w ${x.toFixed(2)} ${(842 - y - h).toFixed(2)} ${w.toFixed(2)} ${h.toFixed(2)} re S`); }
   line(x1, y1, x2, y2, col, lw = 0.75) { this.ops.push(`${rpHex(col)} RG ${lw} w ${x1.toFixed(2)} ${(842 - y1).toFixed(2)} m ${x2.toFixed(2)} ${(842 - y2).toFixed(2)} l S`); }
@@ -4754,11 +4762,13 @@ class RpDoc {
     const f1 = add("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>");
     const f2 = add("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>");
     const kids = [];
-    for (const ops of this.pages) {
+    this.pages.forEach((ops, i) => {
       const stream = ops.join("\n");
       const c = add(`<< /Length ${stream.length} >>\nstream\n${stream}\nendstream`);
-      kids.push(add(`<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 ${f1} 0 R /F2 ${f2} 0 R >> >> /Contents ${c} 0 R >>`));
-    }
+      const annots = (this.links[i] || []).map((l) => add(`<< /Type /Annot /Subtype /Link /Rect [${l.x.toFixed(2)} ${(842 - l.y - l.h).toFixed(2)} ${(l.x + l.w).toFixed(2)} ${(842 - l.y).toFixed(2)}] /Border [0 0 0] /A << /S /URI /URI (${l.url}) >> >>`));
+      const an = annots.length ? ` /Annots [${annots.map((a) => a + " 0 R").join(" ")}]` : "";
+      kids.push(add(`<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 ${f1} 0 R /F2 ${f2} 0 R >> >> /Contents ${c} 0 R${an} >>`));
+    });
     objs[1] = `<< /Type /Pages /Kids [${kids.map((k) => k + " 0 R").join(" ")}] /Count ${kids.length} >>`;
     let out = "%PDF-1.4\n%\xE2\xE3\xCF\xD3\n";
     const offs = [];
@@ -4853,7 +4863,7 @@ export function reportPdf(r) {
 
   // Comparable sales
   heading("Comparable sales used");
-  d.y = d.para("Completed sales from HM Land Registry, matched to floor areas from energy certificates. The sales that count most are listed first: similar homes, nearby and recent. The condition band shows where each sale sits among local sales by price per sq ft.", L, d.y, W, { size: 8.8, col: RP_C.grey, lh: 12 }) + 8;
+  d.y = d.para("Completed sales from HM Land Registry, matched to floor areas from energy certificates. The sales that count most are listed first: similar homes, nearby and recent. The condition band shows where each sale sits among local sales by price per sq ft. Click an address to see the home on Google Maps.", L, d.y, W, { size: 8.8, col: RP_C.grey, lh: 12 }) + 8;
   const cols = [
     { t: "Address", w: 158 }, { t: "Floor area", w: 58, r: 1 }, { t: "£ per sq ft", w: 56, r: 1 }, { t: "Distance", w: 54, r: 1 },
     { t: "Price", w: 64, r: 1 }, { t: "Sold", w: 50, l: 10 }, { t: "Condition band", w: 69, l: 4 },
@@ -4880,7 +4890,8 @@ export function reportPdf(r) {
       cells.forEach((v, j) => {
         const c2 = cols[j];
         const s = j === 0 ? rpFit(v, "F1", 8.3, c2.w - 8) : String(v);
-        d.text(s, c2.r ? x + c2.w - 6 : x + (c2.l || 0), d.y + 11.8, { size: 8.3, col: RP_C.ink, align: c2.r ? "right" : "left" });
+        d.text(s, c2.r ? x + c2.w - 6 : x + (c2.l || 0), d.y + 11.8, { size: 8.3, col: j === 0 && c.address ? RP_C.teal : RP_C.ink, align: c2.r ? "right" : "left" });
+        if (j === 0 && c.address) d.link(x - 4, d.y, c2.w, 17, rpMapUrl(c.address, r.postcode));
         x += c2.w;
       });
       d.y += 17;

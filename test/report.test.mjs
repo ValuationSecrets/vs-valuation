@@ -34,6 +34,7 @@ test("report PDF is a valid PDF with a correct cross-reference table", () => {
     assert.equal(s.slice(start + Number(m[1]), start + Number(m[1]) + 10), "\nendstream");
   }
   assert.ok(s.includes("\\(Smith's\\)"), "brackets escaped");
+  assert.match(s, /\/Subtype \/Link [^>]*\/URI \(https:\/\/www\.google\.com\/maps\/search\/\?api=1&query=14%20Bennett%20Road%20%28Smith's%29/);
   assert.ok(s.includes("\xA3395,000"), "pound sign in WinAnsi");
   assert.ok(s.includes("not a RICS valuation"));
   assert.ok(s.includes("Why this confidence") && s.includes("22 similar sales nearby"));
