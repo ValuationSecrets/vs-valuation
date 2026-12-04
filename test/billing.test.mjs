@@ -38,3 +38,13 @@ test("billing uses GHL's own subscription record for name, interval and next cha
   assert.equal(subs[0].interval, "month");
   assert.ok(subs[0].next);
 });
+
+test("next payment is worked out when GHL leaves it out", async () => {
+  const { estimateNext } = await import("../worker.js");
+  const now = Date.parse("2026-12-04T15:00:00Z");
+  assert.equal(estimateNext({ status: "trialing", name: "Valuation Secrets Starter", started: "2026-12-03T16:53:16.000Z" }, "monthly", now).next, "2026-12-10T16:53:16.000Z");
+  assert.equal(estimateNext({ status: "active", name: "Valuation Secrets Starter", started: "2026-11-06T14:59:00.000Z" }, "monthly", now).next, "2026-12-13T14:59:00.000Z");
+  assert.equal(estimateNext({ status: "active", name: "Valuation Secrets Pro", started: "2026-11-06T14:59:00.000Z" }, "monthly", now).next, "2026-12-06T14:59:00.000Z");
+  assert.equal(estimateNext({ status: "active", name: "Valuation Secrets Pro", started: "2026-03-01T10:00:00.000Z" }, "annual", now).next, "2027-03-01T10:00:00.000Z");
+  assert.deepEqual(estimateNext({ status: "canceled", name: "Pro", started: "2026-11-06T14:59:00.000Z" }, "monthly", now), {});
+});

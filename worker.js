@@ -4876,7 +4876,8 @@ async function handleAuth(request, env, url, cors, ctx) {
     const list = (sj.data || []).slice(0, 10);
     const detail = await Promise.all(list.map((x) => x && x._id ? get(`/payments/subscriptions/${encodeURIComponent(x._id)}?altId=${loc}&altType=location`).then((r) => (r.ok ? r.json() : null)).catch(() => null) : null));
     list.forEach((x, i) => { const d = detail[i]; const o = d && (d.subscription || d.data || d); if (o && typeof o === "object") { if (o.recurringProduct) x.recurringProduct = o.recurringProduct; if (o.schedule) x.schedule = o.schedule; if (o.canceledAt) x.canceledAt = o.canceledAt; } });
-    return json({ ok: true, available: true, subscriptions: billingSubs(sj), payments: billingPayments(tj) }, 200, cors);
+    const subsOut = billingSubs(sj).map((x) => (x.next ? x : { ...x, ...estimateNext(x, m.billing) }));
+    return json({ ok: true, available: true, subscriptions: subsOut, payments: billingPayments(tj) }, 200, cors);
   }
 
   if (request.method === "POST" && url.pathname === "/auth/logout") return json({ ok: true }, 200, cors);
@@ -4956,6 +4957,22 @@ export function nextFromRule(rr, executeAt, now = Date.now()) {
   const n = Math.max(1, Number(rr.interval) || 1) * step;
   for (let k = 0; k < 1200; k += n) { const d = new Date(Date.UTC(st.getUTCFullYear(), st.getUTCMonth() + k, st.getUTCDate())); if (d.getTime() > now) return d.toISOString(); }
   return null;
+}
+// GHL doesn't pass Stripe's next charge date, so work it out: Starter has a 7-day free trial, then the plan
+// charges every month (or year) from the day the trial ended or the member joined.
+export function estimateNext(sub, billing, now = Date.now()) {
+  if (!sub || !/active|trial/i.test(sub.status || "") || sub.cancelAtEnd || sub.cancelled) return {};
+  const start = Date.parse(sub.started || ""); if (!Number.isFinite(start)) return {};
+  const unit = sub.interval || (/year|annual/i.test(sub.name || "") || billing === "annual" ? "year" : "month");
+  const trial = /starter/i.test(sub.name || "") || /trial/i.test(sub.status || "");
+  const first = trial ? start + 7 * 864e5 : start;
+  if (/trial/i.test(sub.status || "") && first > now) return { next: new Date(first).toISOString(), nextEstimated: true, trialEnd: sub.trialEnd || new Date(first).toISOString() };
+  const step = unit === "year" ? 12 : 1, d0 = new Date(first);
+  for (let k = 0; k < 1200; k += step) {
+    const d = new Date(Date.UTC(d0.getUTCFullYear(), d0.getUTCMonth() + k, d0.getUTCDate(), d0.getUTCHours(), d0.getUTCMinutes()));
+    if (d.getTime() > now) return { next: d.toISOString(), nextEstimated: true };
+  }
+  return {};
 }
 export function billingSubs(j) {
   const list = Array.isArray(j && j.data) ? j.data : [];
