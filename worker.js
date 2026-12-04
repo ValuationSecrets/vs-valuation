@@ -125,7 +125,7 @@ export default {
       const req = new Request(url.origin + "/pd/value", { method: "POST", headers: { "content-type": "application/json" }, body });
       return handlePd(req, env, new URL(url.origin + "/pd/value"), cors, ctx, "avmtest-runner");
     }
-    if (request.method === "GET" && (url.pathname === "/avm-test" || url.pathname === "/avm-test/summary" || url.pathname === "/avm-test/repeat" || url.pathname === "/avm-test/vs-pd" || url.pathname === "/avm-test/h2h" || url.pathname === "/avm-test/db" || url.pathname === "/avm-test/national" || url.pathname === "/avm-test/live" || url.pathname === "/avm-test/epcfacts" || url.pathname === "/avm-test/dump" || url.pathname === "/avm-test/dbprio")) {
+    if (request.method === "GET" && (url.pathname === "/avm-test" || url.pathname === "/avm-test/summary" || url.pathname === "/avm-test/repeat" || url.pathname === "/avm-test/vs-pd" || url.pathname === "/avm-test/h2h" || url.pathname === "/avm-test/db" || url.pathname === "/avm-test/national" || url.pathname === "/avm-test/live" || url.pathname === "/avm-test/epcfacts" || url.pathname === "/avm-test/dump" || url.pathname === "/avm-test/epcx" || url.pathname === "/avm-test/dbprio")) {
       if (env.AVM_TEST_OPEN !== "1" || !env.USAGE) return json({ error: "Not found" }, 404, cors);
       return handleAvmTest(env, url, cors);
     }
@@ -2441,7 +2441,7 @@ export function avmComparables(sold, subject, asOf, growthRate) {
     const t = avmType(r.type);
     if (!t || (t === "flat") !== isFlat) continue; // never mix flats and houses
     const idx = Math.pow(1 + (growthRate || 0), months / 12);
-    base.push({ price, sqf, months, t, miles: avmMiles(r.distance), psf: (price * idx) / sqf, date: r.date, address: r.address, bedrooms: r.bedrooms, era: r.era ?? null, form: r.form ?? null });
+    base.push({ price, sqf, months, t, miles: avmMiles(r.distance), psf: (price * idx) / sqf, date: r.date, address: r.address, bedrooms: r.bedrooms, era: r.era ?? null, form: r.form ?? null, tenure: r.tenure ?? null, epcx: r.epcx });
   }
   const pick = (sameTypeOnly, sizeLo, sizeHi) => base.filter((c) => (!sameTypeOnly || c.t === type) && c.sqf >= subject.sqft * sizeLo && c.sqf <= subject.sqft * sizeHi);
   let comps = pick(true, 0.6, 1.6);
@@ -2762,6 +2762,9 @@ export function avmValueV2(input) {
     c.w = recency * dist * size * (c.t === subject.type ? 1 : 0.5) * sameStreet * samePc;
     // Test only (4 Dec 2026): build era and form from energy certificates (input.eraWeight, back-test ?eraw=).
     if (input.eraWeight > 0 && avmSameBuild(c, s0) === false) c.w *= input.eraWeight;
+    // Test only (4 Dec 2026, offline back-tests of valuer steps): a function may reweight a comparable (c.w) or
+    // adjust its price to the subject (c.adj, e.g. for condition or tenure). Never set by live valuations.
+    if (typeof input.compAdjust === "function") { input.compAdjust(c, s0); if (c.adj > 0) c.v *= c.adj; }
   }
   const cal = input.calibration > 0 ? input.calibration : AVM_V2_CALIBRATION;
   // Test only (4 Dec 2026, ?trim=): drop comparables whose price per sq ft is far from the weighted median
@@ -2781,7 +2784,7 @@ export function avmValueV2(input) {
   const likeSet = beds && like.filter((c) => c.bedsMatch).length >= 4 ? like.filter((c) => c.bedsMatch) : like;
   let priceValue = null;
   if (likeSet.length >= 4) {
-    const items = likeSet.map((c) => ({ v: c.price * Math.pow(1 + (growthRate || 0), c.months / 12), w: c.w }));
+    const items = likeSet.map((c) => ({ v: c.price * (c.adj > 0 ? c.adj : 1) * Math.pow(1 + (growthRate || 0), c.months / 12), w: c.w }));
     priceValue = avmWeightedQuantile(items, 0.5) * cal;
   }
 
@@ -3102,7 +3105,7 @@ export function avmBacktest(sold, area, opts = {}) {
         const prev = sold.filter((r) => r !== t && avmSaleKey(r.address) === key && String(r.date) < String(t.date) && Number(r.price) > 20000).sort((a, b) => String(b.date).localeCompare(String(a.date)))[0];
         if (prev) lastSale = { price: Number(prev.price), date: prev.date };
       }
-      const w = avmValueV2({ subject: { type: avmType(t.type), sqft: Number(t.sqf), bedrooms: Number(t.bedrooms) || null, address: t.address, exclude: t.address, era: t.era ?? null, form: t.form ?? null, areaTrusted: !!opts.areaTrusted }, sold: soldT, lastSale, eraWeight: opts.eraWeight, trimPsf: opts.trimPsf, sizeBeta: opts.sizeBeta, asOf: t.date, growthRate, subjectMiles: subjMiles, calibration: opts.calibration, distScale: opts.distScale, streetBonus: opts.streetBonus, postcodeBonus: opts.postcodeBonus, streetWeight: opts.streetWeight, streetMonths: opts.streetMonths, streetStrongWeight: opts.streetStrongWeight, streetStrongGap: opts.streetStrongGap, streetStrongN: opts.streetStrongN, tierMin: opts.tierMin, maxMonths: opts.maxMonths, recencyV2: opts.recencyV2 });
+      const w = avmValueV2({ subject: { type: avmType(t.type), sqft: Number(t.sqf), bedrooms: Number(t.bedrooms) || null, address: t.address, exclude: t.address, era: t.era ?? null, form: t.form ?? null, tenure: t.tenure ?? null, epcx: t.epcx, areaTrusted: !!opts.areaTrusted }, sold: soldT, lastSale, eraWeight: opts.eraWeight, compAdjust: opts.compAdjust, trimPsf: opts.trimPsf, sizeBeta: opts.sizeBeta, asOf: t.date, growthRate, subjectMiles: subjMiles, calibration: opts.calibration, distScale: opts.distScale, streetBonus: opts.streetBonus, postcodeBonus: opts.postcodeBonus, streetWeight: opts.streetWeight, streetMonths: opts.streetMonths, streetStrongWeight: opts.streetStrongWeight, streetStrongGap: opts.streetStrongGap, streetStrongN: opts.streetStrongN, tierMin: opts.tierMin, maxMonths: opts.maxMonths, recencyV2: opts.recencyV2 });
       if (!w.ok) { rows.push({ date: t.date, type: avmType(t.type), price: Number(t.price), skipped: w.reason }); continue; }
       // The confidence label members would see comes from the v1 spread (avmApplyV2 keeps it).
       const v1 = avmValue({ subject: { type: avmType(t.type), sqft: Number(t.sqf), exclude: t.address }, sold, asOf: t.date, growthRate, condition: 3, maxMonths: opts.maxMonths, recency: opts.recency, dist: opts.dist });
