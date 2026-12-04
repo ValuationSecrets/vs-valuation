@@ -1760,10 +1760,34 @@ function epcFacts(doc) {
     constructionDate: epcAge(ageBand),
     rooms: rooms > 0 ? rooms : null,
     // For the comparable side-by-side (4 Dec 2026): build era as words, built form, energy rating.
-    ageBand: epcAgeText(ageBand),
+    ageBand: epcAgeText(letter ? EPC_AGE_LETTERS[letter] : band),
     form: /end/i.test(form) ? "End terrace" : /mid/i.test(form) ? "Mid terrace" : /semi/i.test(form) ? "Semi-detached" : /^detached/i.test(form) ? "Detached" : null,
-    rating: (() => { const r = String(epcFind(doc, ["current_energy_rating", "currentEnergyRating", "energy_rating_current", "currentEnergyEfficiencyBand", "current_energy_efficiency_band"]) ?? "").trim().toUpperCase(); return /^[A-G]$/.test(r) ? r : null; })(),
+    rating: epcRating(doc),
   };
+}
+const EPC_AGE_LETTERS = { A: "before 1900", B: "1900-1929", C: "1930-1949", D: "1950-1966", E: "1967-1975", F: "1976-1982", G: "1983-1990", H: "1991-1995", I: "1996-2002", J: "2003-2006", K: "2007-2011", L: "2012-2022", M: "2023 onwards" };
+// Current energy rating letter from a certificate whose field names aren't published: a letter field whose name says
+// current energy rating or band, else the current SAP score (1 to 100) turned into its band.
+export function epcRating(doc) {
+  let letter = null, score = null;
+  const seen = new Set();
+  const walk = (o, depth) => {
+    if (!o || typeof o !== "object" || depth > 6 || seen.has(o)) return;
+    seen.add(o);
+    for (const [k, v] of Object.entries(o)) {
+      const n = k.toLowerCase().replace(/[^a-z]/g, "");
+      if (v !== null && typeof v !== "object" && /current/.test(n) && /(energy|efficiency|sap)/.test(n) && !/(potential|environment|co2|emission|cost|consumption|impact)/.test(n)) {
+        const sv = String(v).trim().toUpperCase();
+        if (!letter && /^[A-G]$/.test(sv) && /(rating|band)/.test(n)) letter = sv;
+        else if (score === null && /^\d{1,3}$/.test(sv) && Number(sv) >= 1 && Number(sv) <= 130) score = Number(sv);
+      }
+    }
+    for (const v of Object.values(o)) walk(v, depth + 1);
+  };
+  walk(doc, 0);
+  if (letter) return letter;
+  if (score === null) return null;
+  return score >= 92 ? "A" : score >= 81 ? "B" : score >= 69 ? "C" : score >= 55 ? "D" : score >= 39 ? "E" : score >= 21 ? "F" : "G";
 }
 // "1950-1966", "England and Wales: 1967-1975", "before 1900", "2007 onwards" -> "1967 to 1975" style words, else null.
 export function epcAgeText(band) {
@@ -1860,7 +1884,7 @@ async function compFacts(env, address, postcodeHint) {
   }
   const h = epcMatchComp(homes, address);
   if (!h) return out;
-  const ck = "pdcert3:" + h.cert;
+  const ck = "pdcert4:" + h.cert;
   let facts = JSON.parse(await env.USAGE.get(ck) || "null");
   if (!facts) {
     try {

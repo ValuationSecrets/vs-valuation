@@ -55,3 +55,9 @@ test("comparable sale address matches its certificate", () => {
   assert.equal(epcAgeText("before 1900"), "Before 1900");
   assert.equal(epcAgeText("2012 onwards"), "2012 onwards");
 });
+import { epcRating } from "../worker.js";
+test("energy rating from a certificate", () => {
+  assert.equal(epcRating({ data: { currentEnergyEfficiencyBand: "d" } }), "D");
+  assert.equal(epcRating({ energy_rating_current: 72, energy_rating_potential: 85 }), "C");
+  assert.equal(epcRating({ potentialEnergyRating: "B" }), null);
+});
