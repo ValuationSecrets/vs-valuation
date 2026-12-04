@@ -90,6 +90,11 @@ export default {
       if (!originOk) return json({ error: "This website is not allowed to send X-Ray requests." }, 403, cors);
       return handleXray(request, env, url, cors);
     }
+    if (request.method === "GET" && url.pathname === "/avm-stats") {
+      // Read-only aggregate numbers for the daily report (no member data). Stays on after AVM_TEST_OPEN goes.
+      if (!env.USAGE) return json({ error: "Not found" }, 404, cors);
+      return json(await avmStats(env, url.searchParams.get("fresh") === "1"), 200, cors);
+    }
     if (request.method === "GET" && (url.pathname === "/avm-test" || url.pathname === "/avm-test/summary" || url.pathname === "/avm-test/repeat" || url.pathname === "/avm-test/vs-pd" || url.pathname === "/avm-test/h2h" || url.pathname === "/avm-test/db" || url.pathname === "/avm-test/national" || url.pathname === "/avm-test/live")) {
       if (env.AVM_TEST_OPEN !== "1" || !env.USAGE) return json({ error: "Not found" }, 404, cors);
       return handleAvmTest(env, url, cors);
@@ -1393,6 +1398,55 @@ async function sha(s) {
   return [...new Uint8Array(h)].map((b) => b.toString(16).padStart(2, "0")).join("").slice(0, 32);
 }
 
+// PropertyData credits used, counted per successful call (most endpoints cost 1 credit; a few cost more).
+// Approximate under heavy parallel use (read then write), fine for the daily report.
+const PD_CREDITS = { "valuation-sale": 1, "prices-per-sqf": 1, "sold-prices": 1, "sold-prices-per-sqf": 1, "growth": 1, "demand": 1, "sourced-properties": 1, "property": 20, "title": 6 };
+async function pdCount(env, path) {
+  try {
+    const now = new Date().toISOString(), n = PD_CREDITS[path] || 1;
+    for (const [k, ttl] of [["pdcred:day:" + now.slice(0, 10), 60 * 60 * 24 * 40], ["pdcred:month:" + now.slice(0, 7), 60 * 60 * 24 * 400]]) {
+      const v = parseInt((await env.USAGE.get(k)) || "0", 10);
+      await env.USAGE.put(k, String(v + n), { expirationTtl: ttl });
+    }
+  } catch (e) {}
+}
+export function avmForwardStats(rows) {
+  const med = (xs) => { const a = xs.filter((x) => typeof x === "number").map(Math.abs).sort((p, q) => p - q); return a.length ? { n: a.length, medianAbsError: Math.round(a[Math.floor(a.length / 2)] * 1000) / 10 } : { n: 0, medianAbsError: null }; };
+  const done = rows.filter((r) => Number(r.soldPrice) > 0);
+  const err = (k) => done.map((r) => (Number(r[k]) > 0 ? Number(r[k]) / Number(r.soldPrice) - 1 : null));
+  return { tracked: rows.length, completedMatched: done.length, ours: med(err("ours")), oursWithAsking: med(err("oursWithAsking")), propertyData: med(err("propertyData")), hometrack: med(err("hometrack")) };
+}
+async function avmStats(env, fresh) {
+  if (!fresh) { const hit = await env.USAGE.get("avmstats:cache"); if (hit) { try { return { ...JSON.parse(hit), cached: true }; } catch (e) {} } }
+  const all = async (prefix) => {
+    const out = []; let cursor;
+    do {
+      const page = await env.USAGE.list({ prefix, cursor, limit: 1000 });
+      const vals = await Promise.all(page.keys.map((k) => env.USAGE.get(k.name)));
+      for (const v of vals) { try { out.push(JSON.parse(v)); } catch (e) {} }
+      cursor = page.list_complete ? null : page.cursor;
+    } while (cursor);
+    return out;
+  };
+  const len = (v) => (Array.isArray(v) ? v.length : v && Array.isArray(v.rows) ? v.rows.length : v && Array.isArray(v.list) ? v.list.length : 0);
+  const sumOf = (vals) => ({ areas: vals.length, rows: vals.reduce((t, v) => t + len(v), 0) });
+  const [lr, train, fwd, live] = await Promise.all(["avmlr:", "avmtrain:", "avmfwd:", "avmlive:"].map(all));
+  const q = JSON.parse((await env.USAGE.get(AVM_DBQ)) || "null");
+  const model = JSON.parse((await env.USAGE.get("avmnat:model")) || "null");
+  const now = new Date().toISOString();
+  const out = {
+    at: now,
+    counts: { sales: sumOf(lr), training: sumOf(train), soldStcTracked: sumOf(fwd), liveTest: live.length },
+    status: { queue: q ? { left: q.list.length, day: q.day, doneToday: q.doneToday } : null, trainedAreas: train.length, forwardAreas: fwd.length, model: model ? { savedAt: model.savedAt || null, cv: model.cv || null } : null },
+    backtest: JSON.parse((await env.USAGE.get("avmstats:backtest")) || "null"),
+    fit: JSON.parse((await env.USAGE.get("avmstats:fit")) || "null"),
+    forwardTest: avmForwardStats(live),
+    propertyDataCredits: { today: parseInt((await env.USAGE.get("pdcred:day:" + now.slice(0, 10))) || "0", 10), thisMonth: parseInt((await env.USAGE.get("pdcred:month:" + now.slice(0, 7))) || "0", 10), countedSince: "2026-12-04" },
+  };
+  await env.USAGE.put("avmstats:cache", JSON.stringify(out), { expirationTtl: 1800 });
+  return out;
+}
+
 // One PropertyData call. Waits once on a short throttle, otherwise gives a plain message.
 async function pdGet(env, path, params) {
   if (!env.PROPERTYDATA_API_KEY) throw new PdError("Valuations are not set up yet.", 503);
@@ -1401,7 +1455,7 @@ async function pdGet(env, path, params) {
     const res = await fetch(`${PD_BASE}/${path}?${q}`, { headers: { "X-API-Key": env.PROPERTYDATA_API_KEY, Accept: "application/json" } });
     let data = null;
     try { data = await res.json(); } catch (e) {}
-    if (res.ok && data && data.status === "success") return data;
+    if (res.ok && data && data.status === "success") { await pdCount(env, path); return data; }
     const code = (data && data.code) || String(res.status);
     console.error("propertydata error", path, res.status, code, data && data.message);
     if ((code === "X14" || code === "X20" || res.status === 429) && attempt === 0) {
@@ -3047,6 +3101,8 @@ async function handleAvmTest(env, url, cors) {
       for (const r of rows) (byType[r.type] = byType[r.type] || []).push(r);
       const byConf = {};
       for (const r of rows) if (r.confidence) (byConf[r.confidence] = byConf[r.confidence] || []).push(r);
+      const btOut = { at: new Date().toISOString(), tuning, areas: areas.length, overall: avmSummary(rows), byConfidence: Object.fromEntries(Object.entries(byConf).map(([k, v]) => [k, avmSummary(v)])) };
+      if (!url.searchParams.get("pc")) { try { await env.USAGE.put("avmstats:backtest", JSON.stringify(btOut)); } catch (e) {} }
       return json({ tuning, areas, overall: avmSummary(rows), byConfidence: Object.fromEntries(Object.entries(byConf).map(([k, v]) => [k, avmSummary(v)])), rows: url.searchParams.get("rows") === "1" ? rows.map((r) => ({ type: r.type, error: r.error, confidence: r.confidence, source: r.source, feat: r.feat })) : undefined, byType: Object.fromEntries(Object.entries(byType).map(([k, v]) => [k, avmSummary(v)])) }, 200, cors);
     }
     if (url.pathname === "/avm-test/live") {
@@ -3268,6 +3324,7 @@ async function handleAvmTest(env, url, cors) {
           if (rs.length > 30) byType[t] = avmNatCrossValidate(rs, opts);
         }
         if (g("save") === "1") { model.cv = cv; model.savedAt = new Date().toISOString(); await env.USAGE.put("avmnat:model", JSON.stringify(model)); }
+        try { await env.USAGE.put("avmstats:fit", JSON.stringify({ at: new Date().toISOString(), rows: rows.length, cv, byType, saved: g("save") === "1" })); } catch (e) {}
         return json({ rows: rows.length, cv, byType, model }, 200, cors);
       }
       return json({ error: "seed, train, status or fit" }, 400, cors);
