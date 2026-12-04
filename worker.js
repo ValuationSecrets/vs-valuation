@@ -4963,7 +4963,7 @@ async function stripeCall(env, method, path, params) {
 }
 const VS_PRODUCT = /valuation secrets/i;
 // The member's live Valuation Secrets subscriptions (the Stripe account also holds other businesses' products).
-async function vsSubscriptions(env, email) {
+async function vsSubscriptions(env, email, all) {
   if (!email) return [];
   const cs = await stripeCall(env, "GET", "/customers", { email, limit: "10" });
   const out = [];
@@ -4978,7 +4978,7 @@ async function vsSubscriptions(env, email) {
   for (const c of cs.data || []) {
     const ss = await stripeCall(env, "GET", "/subscriptions", { customer: c.id, status: "all", limit: "20" });
     for (const x of ss.data || []) {
-      if (!["active", "trialing", "past_due"].includes(x.status)) continue;
+      if (!all && !["active", "trialing", "past_due"].includes(x.status)) continue;
       const pr = x.items && x.items.data && x.items.data[0] && x.items.data[0].price;
       const name = await productName(pr && pr.product);
       if (VS_PRODUCT.test(name) && planFrom(name)) out.push(x);
@@ -4991,6 +4991,24 @@ async function vsPrices(env) {
   const ps = await stripeCall(env, "GET", "/prices", { active: "true", type: "recurring", limit: "100", "expand[]": "data.product" });
   return (ps.data || []).map((x) => ({ id: x.id, name: x.product && x.product.name, interval: x.recurring && x.recurring.interval }))
     .filter((x) => VS_PRODUCT.test(x.name || "") && planFrom(x.name)).map((x) => ({ id: x.id, plan: planFrom(x.name), interval: x.interval }));
+}
+// One free trial per email. When a member starts a trial and Stripe shows an earlier Valuation Secrets
+// subscription that also had a trial (any status), the new trial is either ended now, so the first payment is
+// taken straight away (TRIAL_REPEAT=charge), or the new subscription is cancelled (TRIAL_REPEAT=cancel).
+export async function repeatTrial(env, email) {
+  const mode = String(env.TRIAL_REPEAT || "").toLowerCase();
+  if (!env.STRIPE_KEY || !email || !["charge", "cancel"].includes(mode)) return null;
+  const subs = (await vsSubscriptions(env, email, true)).filter((x) => x.trial_start);
+  const live = subs.filter((x) => x.status === "trialing").sort((a, b) => (b.created || 0) - (a.created || 0));
+  if (subs.length < 2 || !live.length) return null;
+  const newest = live[0];
+  // Only a trial that has just started (older ones were let through before this check existed).
+  if (!(newest.created > Date.now() / 1000 - 86400)) return null;
+  const earlier = subs.filter((x) => x.id !== newest.id && (x.created || 0) <= (newest.created || 0));
+  if (!earlier.length) return null;
+  if (mode === "charge") await stripeCall(env, "POST", `/subscriptions/${encodeURIComponent(newest.id)}`, { trial_end: "now" });
+  else await stripeCall(env, "DELETE", `/subscriptions/${encodeURIComponent(newest.id)}`);
+  return { at: new Date().toISOString(), action: mode, sub: newest.id, earlier: earlier.map((x) => x.id).slice(0, 5) };
 }
 // End of what has been paid for (or of the trial), in seconds. Newer Stripe API versions keep it on the item.
 export function subPeriodEnd(sub) {
@@ -5106,6 +5124,18 @@ async function handleGhlHook(request, env, cors) {
     name: String(b.first_name || b.name || "").slice(0, 60) || undefined,
     ...(upgraded ? { upgradedAt: new Date().toISOString(), previousPlan: old.plan } : {}),
   });
+  // One free trial per email (see repeatTrial).
+  let m2 = m;
+  if (/trial/.test(status) && m.email && !(old && old.trialRepeat && /trial/.test(old.status || ""))) {
+    try {
+      const rep = await repeatTrial(env, m.email);
+      if (rep) {
+        m2 = await saveMember(env, { id, trialRepeat: rep, ...(rep.action === "cancel" ? { status: "cancelled" } : { status: "active" }) });
+        console.log("repeat trial", id, rep.action, rep.sub);
+      }
+    } catch (e) { console.error("repeat trial check failed", e && e.message); }
+  }
+  if (m2 !== m) return json({ ok: true, member: memberView(m2), trialRepeat: m2.trialRepeat }, 200, cors);
   // First time we see an active member with no password: email the "Create your account" link (once).
   let setupSent = false;
   if (m.active && !m.pw && !m.setupSent && m.email && env.GHL_API_TOKEN) {
