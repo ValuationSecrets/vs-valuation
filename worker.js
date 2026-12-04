@@ -2419,8 +2419,29 @@ async function avmSold(env, pc) {
   if (hit) { try { return JSON.parse(hit); } catch (e) {} }
   const d = await pdGet(env, "sold-prices-per-sqf", { postcode: pc, points: env.AVM_POINTS || "100" });
   const rows = ((d.data && d.data.raw_data) || []).map((r) => ({ date: r.date, address: r.address, price: r.price, sqf: r.sqf, type: r.type, distance: r.distance, bedrooms: r.bedrooms, class: r.class, tenure: r.tenure }));
-  await env.USAGE.put(key, JSON.stringify(rows), { expirationTtl: PD_CACHE_TTL });
+  await env.USAGE.put(key, JSON.stringify(rows), { expirationTtl: 60 * 60 * 24 * 7 });
   return rows;
+}
+
+// Is the member's home on the market now? Listings carry the street and postcode but no house number,
+// so a listing counts as this home only when it is the same type, on the same street (and postcode,
+// when the listing shows one) and its floor area is within 6 sq ft of the home's (both usually come
+// from the same energy certificate). Exactly one such listing, or none is used.
+export function avmFindListing(rows, subject) {
+  const type = avmType(subject && subject.type), sqft = Number(subject && subject.sqft);
+  const street = avmStreetKey(subject && subject.address), pc = avmPostcodeOf(subject && subject.address) || (subject && subject.postcode) || null;
+  if (!type || !(sqft > 0) || !street || !Array.isArray(rows)) return null;
+  const hits = rows.filter((r) => {
+    if (avmType(r.type) !== type || !(Number(r.price) > 0) || !(Number(r.sqf) > 0)) return false;
+    if (Math.abs(Number(r.sqf) - sqft) > 6) return false;
+    const lpc = avmPostcodeOf(r.address);
+    if (lpc && pc && lpc.replace(" ", "") !== String(pc).toUpperCase().replace(" ", "")) return false;
+    const ls = avmStreetKey(String(r.address || "").split(",")[0]);
+    return !!ls && (ls === street || ls.includes(street) || street.includes(ls));
+  });
+  if (hits.length !== 1) return null;
+  const h = hits[0];
+  return { price: Number(h.price), address: h.address, sqft: Number(h.sqf), sstc: !!h.sstc, daysOnMarket: h.dom || null, portal: h.portal || null };
 }
 // Forward test: sold STC listings with their asking price, kept for a year. When the sale reaches
 // Land Registry (2 to 6 months later) we compare our figure, with and without the asking price, to
@@ -2444,14 +2465,16 @@ async function avmForwardKeep(env, pc, raw) {
   if (next) await env.USAGE.put(key, JSON.stringify(next), { expirationTtl: 60 * 60 * 24 * 400 });
 }
 async function avmAsking(env, pc) {
-  const key = "avmask2:" + pc.replace(" ", "");
+  // avmask3 keeps the address, price and bedrooms too (to find the member's own home on the market)
+  // and lasts 7 days, so a listing is at most a week old: about 1 credit per valued area per week.
+  const key = "avmask3:" + pc.replace(" ", "");
   const hit = await env.USAGE.get(key);
   if (hit) { try { return JSON.parse(hit); } catch (e) {} }
   let rows = [];
   try {
     const d = await pdGet(env, "prices-per-sqf", { postcode: pc, points: "60" });
     const raw = (d.data && d.data.raw_data) || [];
-    rows = raw.map((r) => ({ type: r.type, price_per_sqf: r.price_per_sqf, sqf: r.sqf, dom: Number(r.days_on_market) || null, sstc: Number(r.sstc) === 1, miles: parseFloat(r.distance) || null }));
+    rows = raw.map((r) => ({ type: r.type, price_per_sqf: r.price_per_sqf, sqf: r.sqf, dom: Number(r.days_on_market) || null, sstc: Number(r.sstc) === 1, miles: parseFloat(r.distance) || null, address: r.address || null, price: Number(r.price) || null, bedrooms: Number(r.bedrooms) || null, portal: r.portal || null }));
     try { await avmForwardKeep(env, pc, raw); } catch (e) {}
   } catch (e) { console.error("asking prices failed", pc, e && e.message); return []; }
   await env.USAGE.put(key, JSON.stringify(rows), { expirationTtl: PD_CACHE_TTL });
@@ -2755,7 +2778,14 @@ async function avmForProperty(env, pc, p, crossCheck, address, askingPrice) {
   // AVM_ASKING=1: blend in the home's own asking price (what the market is saying about this exact home).
   // With no asking price for the home (off market), AVM_AREA_ASK=1 leans part of the way towards what
   // like-for-like homes nearby are listed at today (sold prices lag the market by months).
-  const a1 = env.AVM_ASKING === "1" && askingPrice ? avmAskingBlend(a0, askingPrice, { ratio: parseFloat(env.AVM_ASK_RATIO) || undefined })
+  // Asking price, best first (Vincent, 4 Dec): the home's own listing on the market now (the agent's
+  // recommended price), else the price the seller told the member (optional field). Off-market sellers
+  // often ask more than the market, so a seller's price counts for less (AVM_SELLER_ASK_SHARE, default half).
+  let listing = null;
+  if (env.AVM_LISTING === "1" && address) { try { listing = avmFindListing(asking, { type: p.property_type, sqft: p.internal_area, address: address + ", " + pc, postcode: pc }); } catch (e) {} }
+  const askSource = listing ? "listing" : askingPrice ? "seller" : null;
+  const askUse = listing ? listing.price : askingPrice;
+  const a1 = env.AVM_ASKING === "1" && askUse ? avmAskingBlend(a0, askUse, { ratio: parseFloat(env.AVM_ASK_RATIO) || undefined, source: askSource, listing, sellerPrice: askingPrice || null, share: askSource === "seller" ? (parseFloat(env.AVM_SELLER_ASK_SHARE) || 0.5) : 1 })
     : env.AVM_AREA_ASK === "1" ? avmAreaAskingBlend(a0, avmAreaAsking(asking, { type: p.property_type, sqft: p.internal_area }, { ratio: parseFloat(env.AVM_ASK_RATIO) || undefined }), parseFloat(env.AVM_AREA_ASK_WEIGHT) || undefined)
     : a0;
   if (v2On) { try { await avmDbEnqueue(env, pc); } catch (e) {} }
@@ -2810,14 +2840,14 @@ export function avmAskingBlend(a, askingPrice, opts = {}) {
   const ratio = opts.ratio || AVM_ASK_RATIO;
   const target = askingPrice * ratio;
   const gap = target / a.asIsValue - 1;
-  const info = { price: Math.round(askingPrice), ratio, gap: Math.round(gap * 1000) / 1000 };
+  const info = { price: Math.round(askingPrice), ratio, gap: Math.round(gap * 1000) / 1000, source: opts.source || null, listing: opts.listing || null, sellerPrice: opts.sellerPrice || null };
   if (Math.abs(gap) > 0.35) return { ...a, evidence: { ...a.evidence, asking: { ...info, used: false, note: "far from our figure" } } };
-  const w = AVM_ASK_WEIGHT[a.confidence] != null ? AVM_ASK_WEIGHT[a.confidence] : 0.5;
+  const w = (AVM_ASK_WEIGHT[a.confidence] != null ? AVM_ASK_WEIGHT[a.confidence] : 0.5) * (opts.share > 0 && opts.share <= 1 ? opts.share : 1);
   const k = (w * target + (1 - w) * a.asIsValue) / a.asIsValue;
   const r = (x) => avmRound(x * k);
   // Two independent signals agreeing within 5% makes the figure more trustworthy.
   const up = { low: "medium", medium: "high", high: "high" };
-  const conf = (c) => (Math.abs(gap) <= 0.05 && up[c] ? up[c] : c);
+  const conf = (c) => (opts.source !== "seller" && Math.abs(gap) <= 0.05 && up[c] ? up[c] : c);
   return {
     ...a,
     asIsValue: r(a.asIsValue), low: r(a.low), high: r(a.high),
@@ -2959,6 +2989,38 @@ async function handleAvmTest(env, url, cors) {
         } while (cursor);
         return json({ rows: out }, 200, cors);
       }
+      if (url.searchParams.get("match") === "1") {
+        // Listing-match test. Found: kept homes (known address, sold STC today) looked up in their area's
+        // listings. False: sold homes from our sales database (not for sale now, bar a few) that wrongly match.
+        const found = [], wrong = [];
+        let cursor, homes = 0, areas = new Set();
+        do {
+          const page = await env.USAGE.list({ prefix: "avmlive:", cursor, limit: 1000 });
+          for (const k of page.keys) {
+            const v = JSON.parse(await env.USAGE.get(k.name) || "null");
+            if (!v) continue;
+            const lpc = avmPostcodeOf(v.address);
+            if (!lpc) continue;
+            const rows = await avmAsking(env, lpc);
+            const m = avmFindListing(rows, { type: v.type, sqft: v.sqft, address: v.address });
+            found.push({ address: v.address, asking: v.asking, matched: m ? m.price : null, right: !!m && m.price === v.asking });
+            if (!areas.has(lpc)) {
+              areas.add(lpc);
+              const lr = JSON.parse(await env.USAGE.get("avmlr:" + lpc.replace(" ", "")) || "[]");
+              const seenAddr = new Set();
+              for (const r of lr) {
+                const key = normAddr(r.address);
+                if (seenAddr.has(key)) continue;
+                seenAddr.add(key); homes++;
+                const mm = avmFindListing(rows, { type: r.type, sqft: r.sqf, address: r.address });
+                if (mm && normAddr(r.address) !== normAddr(v.address)) wrong.push({ home: r.address, sqft: r.sqf, listing: mm.address, price: mm.price });
+              }
+            }
+          }
+          cursor = page.list_complete ? null : page.cursor;
+        } while (cursor);
+        return json({ kept: found.length, foundRight: found.filter((x) => x.right).length, foundAny: found.filter((x) => x.matched).length, soldHomesChecked: homes, falseMatches: wrong.length, found, wrong: wrong.slice(0, 40) }, 200, cors);
+      }
       if (url.searchParams.get("areaask") === "1") {
         // Test: blend area asking prices (home itself excluded) into our figure for each kept home.
         const ws = [0.15, 0.25, 0.35, 0.5], out = [];
@@ -2969,7 +3031,7 @@ async function handleAvmTest(env, url, cors) {
             const v = JSON.parse(await env.USAGE.get(k.name) || "null");
             if (!v || !v.ours) continue;
             const lpc = avmPostcodeOf(v.address);
-            const rows = lpc ? JSON.parse(await env.USAGE.get("avmask2:" + lpc.replace(" ", "")) || "null") : null;
+            const rows = lpc ? JSON.parse(await env.USAGE.get("avmask3:" + lpc.replace(" ", "")) || await env.USAGE.get("avmask2:" + lpc.replace(" ", "")) || "null") : null;
             const aa = rows ? avmAreaAsking(rows, { type: v.type, sqft: v.sqft }, { exclude: true }) : null;
             out.push({ address: v.address, asking: v.asking, ours: v.ours, conf: v.oursConfidence, propertyData: v.propertyData, areaAsking: aa,
               blends: aa ? Object.fromEntries(ws.map((w) => [w, avmRound(w * aa.value + (1 - w) * v.ours)])) : null });
