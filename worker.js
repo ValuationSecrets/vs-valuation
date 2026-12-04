@@ -2028,11 +2028,14 @@ export function avmValue(input) {
   if (gdvEvidence < 3) refinanceConfidence = down(refinanceConfidence);
   // Same evidence as the GDV, one level lower when there are too few similar homes for sale to read demand.
   const resaleConfidence = mkt.listings >= 5 ? refinanceConfidence : down(refinanceConfidence);
+  // band (for the report): where the sale's own £ per sq ft sits among all the comparables: lowest quarter
+  // = needs work, middle half = refreshed, top quarter = high-end. On plain £ per sq ft, as the report shows it.
+  const rawPsf = comps.map((c) => c.price / c.sqf).sort((a, b) => a - b);
+  const rq = (p) => rawPsf[Math.min(rawPsf.length - 1, Math.floor(p * rawPsf.length))];
+  const r25 = rq(0.25), r75 = rq(0.75);
   const topComps = [...comps].sort((a, b) => b.w - a.w).slice(0, 12)
-    // band: where the sale sits among local sales (size-adjusted £ per sq ft): below the lower quarter
-    // = needs work, middle half = refreshed, top quarter = high-end (the same bands as the three values).
-    .map((c) => ({ address: c.address || null, date: c.date, price: c.price, sqft: c.sqf, type: c.t, miles: c.miles,
-      psf: Math.round(c.price / c.sqf), band: c.v < q25 ? "needs_work" : c.v > q75 ? "high_end" : "refreshed" }));
+    .map((c) => { const psf = c.price / c.sqf; return { address: c.address || null, date: c.date, price: c.price, sqft: c.sqf, type: c.t, miles: c.miles,
+      psf: Math.round(psf), band: psf < r25 ? "needs_work" : psf > r75 ? "high_end" : "refreshed" }; });
 
   return {
     ok: true,
@@ -2057,6 +2060,7 @@ export function avmValue(input) {
       gdvLimited: gdvEvidence < 3,
       mixedTypes: mixed,
       bandsPsf: { needsWork: Math.round(q(0.125)), cosmetic: Math.round(q(0.5)), highEnd: Math.round(q(AVM_FLIP_PCT)) },
+      psfQuartiles: [Math.round(r25), Math.round(r75)],
       growthRate: Math.round(growthRate * 1000) / 1000,
       askingPsf,
       marketAdj: Math.round(marketAdj * 1000) / 1000,
@@ -4545,7 +4549,7 @@ export function reportRecord(out, rid, member, at) {
     refinanceValue: out.refinanceConfidence ? out.refinanceValue : null, refinanceConfidence: out.refinanceConfidence || null,
     resaleValue: out.resaleValue || null, resaleConfidence: out.resaleConfidence || null,
     comps, asking,
-    bands: ev.bandsPsf || null, sales: ev.comparables || comps.length,
+    psfQuartiles: ev.psfQuartiles || null, sales: ev.comparables || comps.length,
     growth12m: ev.resaleMarket && ev.resaleMarket.growth12m !== undefined ? ev.resaleMarket.growth12m : null,
   };
 }
@@ -4834,10 +4838,10 @@ export function reportPdf(r) {
     d.line(L, d.y, R, d.y, RP_C.line);
     d.y += 12;
   }
-  const b = r.bands;
-  if (b && b.needsWork && b.cosmetic && b.highEnd) {
+  const b = r.psfQuartiles;
+  if (b && b[0] > 0 && b[1] > 0) {
     need(30);
-    d.y = d.para(`Typical price per sq ft for similar homes nearby, brought up to date: needs work ${rpMoney(b.needsWork)}, refreshed ${rpMoney(b.cosmetic)}, high-end ${rpMoney(b.highEnd)}.` + (r.sales ? ` Based on ${r.sales} sales.` : ""), L, d.y + 4, W, { size: 8.8, col: RP_C.grey, lh: 12 }) + 10;
+    d.y = d.para(`Condition bands from ${r.sales || "the"} similar sales nearby: needs work under ${rpMoney(b[0])} per sq ft, refreshed ${rpMoney(b[0])} to ${rpMoney(b[1])}, high-end over ${rpMoney(b[1])}.`, L, d.y + 4, W, { size: 8.8, col: RP_C.grey, lh: 12 }) + 10;
   }
 
   // Method
