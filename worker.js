@@ -1757,8 +1757,10 @@ async function handlePd(request, env, url, cors, ctx) {
             out.resaleValue = a.resaleValue;
             out.refinanceConfidence = a.refinanceConfidence;
             out.resaleConfidence = a.resaleConfidence;
-            // Low confidence: show the sales behind the figure so the member can judge.
+            // Low confidence: the old card lists the sales behind the figure. sales: every valuation, for the rows view (Vincent 4 Dec 2026).
             if (a.refinanceConfidence === "low" || a.resaleConfidence === "low") out.comparables = a.comparables;
+            out.sales = a.comparables;
+            out.confidenceReasons = a.reasons || [];
             if (env.AVM_ASIS === "1") { out.saleValue = a.asIsValue; out.low = a.low; out.high = a.high; out.confidence = a.confidence; }
           }
         } catch (e) { console.error("avm failed", e && e.message); }
@@ -1798,6 +1800,7 @@ async function handlePd(request, env, url, cors, ctx) {
 // The pure functions below take plain data, so they can be tested and back-tested offline.
 
 const AVM_COND_PCT = { 1: 0.1, 2: 0.25, 3: 0.5, 4: 0.7, 5: 0.85 };
+export const AVM_COND_LADDER = { 1: 0.75, 2: 0.88 };
 const AVM_FINISH_COND = { unmodernised: 1, below_average: 2, average: 3, high: 4, very_high: 5 };
 const AVM_GDV_PCT = 0.375;
 const AVM_FLIP_PCT = 0.875;
@@ -1988,7 +1991,12 @@ export function avmValue(input) {
   // Calibration from the 3 Dec 2026 back-test (376 sales, 19 areas): raw values ran about 4% high.
   const cal = input.calibration > 0 ? input.calibration : AVM_CALIBRATION;
   const sq = subject.sqft * cal;
-  const asIs = q(AVM_COND_PCT[cond]) * sq;
+  // Homes needing work (Vincent, 4 Dec 2026, 16 Innis Avenue M40): local sales are mostly ordinary homes, so the
+  // bottom of their spread is not a full-modernisation price. Never value condition 1 or 2 above a fixed share
+  // of the average-condition value (AVM_COND_LADDER, in line with how PropertyData's finish ladder steps down).
+  const ladder = input.condLadder || AVM_COND_LADDER;
+  const asIsBand = q(AVM_COND_PCT[cond]) * sq;
+  const asIs = ladder[cond] ? Math.min(asIsBand, q(0.5) * sq * ladder[cond]) : asIsBand;
   const gdv = q(AVM_GDV_PCT) * sq;
   // Guide ranges: GDV from the lower half of the cosmetically refreshed (middle) band; resale from the top band.
   const gdvLow = q(0.25) * sq, gdvHigh = q(0.5) * sq;
@@ -2066,6 +2074,8 @@ export function avmValue(input) {
       marketAdj: Math.round(marketAdj * 1000) / 1000,
       resaleMarket: mkt,
       crossCheckDiff: crossCheckDiff === null ? null : Math.round(crossCheckDiff * 1000) / 1000,
+      mixed,
+      condCapped: asIs < asIsBand,
     },
   };
 }
@@ -2664,6 +2674,23 @@ async function avmDbCron(env) {
 // Disagreement check: when our as-is figure is more than 20% from the home's own last sale (brought up to
 // today) or from PropertyData's figure, something is probably off (floor area, an extension, the wrong
 // comparables), so every figure drops to Low confidence and the comparables are shown.
+// Plain reasons behind a Low (or Medium) confidence, for the member (Vincent, 4 Dec 2026).
+export function avmLowReasons(a) {
+  if (!a || !a.ok) return a;
+  const ev = a.evidence || {}, v2 = ev.v2 || {}, r = [];
+  if (ev.disagreement && ev.disagreement.length) {
+    for (const d of ev.disagreement) r.push(d.check === "lastSale"
+      ? "This home's own last sale, brought up to today's prices, is more than 20% away from our figure."
+      : "A second valuation model we check against is more than 20% away from our figure.");
+  }
+  if (v2.floorArea && v2.floorArea.adjusted) r.push("The floor area looks small for this type of home, so we used a typical size for similar homes nearby. Please check it.");
+  if (ev.spread > 0.35) r.push("Prices per sq ft of similar homes nearby vary a lot, so the condition of this home matters more than usual.");
+  if (ev.effective < 4) r.push("There are only a few recent sales of similar homes nearby.");
+  if (ev.gdvLimited) r.push("Fewer than 3 refreshed homes like this have sold nearby in the last 12 months.");
+  if (ev.mixed) r.push("Few sales of exactly this type of home nearby, so we also used other types of home.");
+  if (!r.length && a.confidence !== "high") r.push("The recent sales of similar homes nearby are a little mixed in type, size or price.");
+  return { ...a, reasons: a.confidence === "high" ? [] : r.slice(0, 3) };
+}
 export function avmDisagreement(a, checks) {
   if (!a || !a.ok || !(a.asIsValue > 0)) return a;
   const out = [];
@@ -2917,7 +2944,7 @@ async function avmForProperty(env, pc, p, crossCheck, address, askingPrice) {
     : a0;
   if (v2On) { try { await avmDbEnqueue(env, pc); } catch (e) {} }
   const last = a1 && a1.evidence && a1.evidence.v2 ? a1.evidence.v2.lastSale : null;
-  return avmDisagreement(a1, { lastSale: last, propertyData: crossCheck });
+  return avmLowReasons(avmDisagreement(a1, { lastSale: last, propertyData: crossCheck }));
 }
 async function avmForPropertyLevel(env, pc, p, base, address, v2On, sold, area) {
   const a = avmValue({ ...base, condition: AVM_FINISH_COND[p.finish_quality] || 3 });
