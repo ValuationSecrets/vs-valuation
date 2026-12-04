@@ -309,6 +309,27 @@ html.vsfp-on body{overflow:hidden!important}
   });
   window.addEventListener('hashchange',function(){if(skipHash()&&!fp.hidden){hide();backLink()}});
 
+  // Signed-out notices inside the tools ("Sign in with your member link ...") get real Sign in and Join buttons.
+  function fixNotices(){
+    if(ls('vsTok')) return;
+    var all=document.querySelectorAll('body *:not(script):not(style)');
+    for(var i=0;i<all.length;i++){
+      var el=all[i]; if(el.closest('#vsfp,#vsli-gate')||el.getAttribute('data-vsfp-fixed')) continue;
+      var own=[].filter.call(el.childNodes,function(n){return n.nodeType===3}).map(function(n){return n.textContent}).join('');
+      if(!/member link/i.test(own)) continue;
+      el.setAttribute('data-vsfp-fixed','1');
+      el.innerHTML='Sign in to use this tool. <span style="display:inline-flex;gap:8px;flex-wrap:wrap;margin-left:6px;vertical-align:middle">'+
+        '<button type="button" data-vsfp-in style="font:inherit;font-size:14px;font-weight:650;border:0;border-radius:8px;padding:7px 14px;background:#074F6E;color:#fff;cursor:pointer">Sign in</button>'+
+        '<a href="'+CHECKOUT.starter+'" style="font:inherit;font-size:14px;font-weight:650;border-radius:8px;padding:7px 14px;background:#9FA725;color:#0B2530;text-decoration:none">Start free trial</a></span>';
+    }
+    // The round avatar shows placeholder initials; hide them until someone signs in.
+    [].forEach.call(document.querySelectorAll('.rail *'),function(x){if(x.children.length===0&&/^[A-Z]{2}$/.test(x.textContent.trim()))x.textContent=''});
+  }
+  document.addEventListener('click',function(e){var b=e.target.closest&&e.target.closest('[data-vsfp-in]');if(!b)return;e.preventDefault();
+    if(!document.getElementById('vsli-gate')){location.hash='signin';location.reload();return}
+    var g=document.getElementById('vsli-gate');g.style.display='';hide();backLink()});
+  if(!ls('vsTok')){fixNotices();var nt=0;var mo2=new MutationObserver(function(){clearTimeout(nt);nt=setTimeout(fixNotices,150)});mo2.observe(document.body,{childList:true,subtree:true})}
+
   if(!ls('vsTok')&&!skipHash()) show();
   else if(/^#signin/.test(location.hash||'')){try{history.replaceState(null,'',location.pathname+location.search)}catch(e){} setTimeout(backLink,300)}
 })();
