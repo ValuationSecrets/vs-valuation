@@ -84,6 +84,7 @@ test("member support request adds a note and the tag on their GHL contact and is
   const note = calls.find((c) => c.url.endsWith("/contacts/member1/notes"));
   assert.ok(note && /refund my last charge/.test(note.body.body) && /Help assistant: Our team can help\./.test(note.body.body));
   assert.ok(calls.some((c) => c.url.endsWith("/contacts/member1/tags") && c.init.method === "POST" && c.body.tags[0] === "vs-support-request"));
+  assert.ok(calls.some((c) => c.url.endsWith("/contacts/member1") && c.init.method === "PUT" && c.body.customFields[0].key === "vs_support_request" && /refund my last charge/.test(c.body.customFields[0].field_value)));
   const saved = [...env.USAGE._m.keys()].filter((k) => k.startsWith("suppreq:"));
   assert.equal(saved.length, 1);
   const adm = await worker.fetch(new Request("https://w/admin/support", { headers: { Origin: ORIGIN, Authorization: "Bearer " + "a".repeat(40) } }), { ...env, ADMIN_KEY: "a".repeat(40) }, {});

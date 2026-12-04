@@ -7420,8 +7420,8 @@ export function reportPdf(r) {
 //   SUPPORT_DAILY       var, help messages per member per day, default 40 (visitors: 15 per IP)
 //   SUPPORT_GLOBAL      var, help messages across the site per day, default 3000 (spend brake)
 //   SUPPORT_TAG         var, GHL tag that starts the "New support request" workflow, default vs-support-request
-//   SUPPORT_FIELD_ID    var, optional id of a GHL contact custom field (large text) that gets the latest
-//                       request, so the workflow email can show it; without it the request is a contact note only.
+//   SUPPORT_FIELD_KEY   var, GHL contact custom field (multi line) that gets the latest request so the workflow
+//                       email can show it, default vs_support_request ({{contact.vs_support_request}}); SUPPORT_FIELD_ID wins if set.
 //   The team address lives only in the GHL workflow email (info@wealthdragons.co.uk until support@valuationsecrets.co.uk exists); members never see it.
 // KV: suppreq:<ISO time>:<ref> = request (kept 400 days), suppday:<YYYY-MM-DD>:<id or ip>, suppglobal:<YYYY-MM-DD>.
 
@@ -7636,7 +7636,8 @@ async function handleSupport(request, env, url, cors, ctx) {
         if (contactId) {
           const cid = encodeURIComponent(contactId);
           await ghl(env, "POST", `/contacts/${cid}/notes`, { body: text.slice(0, 20000) });
-          if (env.SUPPORT_FIELD_ID) await ghl(env, "PUT", `/contacts/${cid}`, { customFields: [{ id: env.SUPPORT_FIELD_ID, field_value: text.slice(0, 9000) }] }).catch((e) => console.error("support field failed", e && e.message));
+          const sf = env.SUPPORT_FIELD_ID ? { id: env.SUPPORT_FIELD_ID } : { key: env.SUPPORT_FIELD_KEY || "vs_support_request" };
+          await ghl(env, "PUT", `/contacts/${cid}`, { customFields: [{ ...sf, field_value: text.slice(0, 9000) }] }).catch((e) => console.error("support field failed", e && e.message));
           const tag = env.SUPPORT_TAG || "vs-support-request";
           await ghl(env, "DELETE", `/contacts/${cid}/tags`, { tags: [tag] }).catch(() => {});
           await ghl(env, "POST", `/contacts/${cid}/tags`, { tags: [tag] });
