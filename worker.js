@@ -986,6 +986,27 @@ async function saveCheck(env, tool, input, result, usage, test, member) {
     member: member || "",
   };
   await env.USAGE.put(key, JSON.stringify(rec), { expirationTtl: HISTORY_TTL });
+  if (member && !test) {
+    await addOtherSaved(env, member, {
+      key: "chk:" + key.slice(4), tool, at: rec.t, address: [input.address, input.town].filter(Boolean).join(", "), postcode: input.postcode || "",
+      detail: rec.detail, result: rec.result, headline: checkHeadline(tool, result), confidence: rec.confidence || null,
+    }).catch((e) => console.error("saved list failed", e && e.message));
+  }
+}
+
+// Short figure for Saved Properties (4 Dec 2026).
+export function checkHeadline(tool, r) {
+  if (!r) return "";
+  if (tool === "commercial") return r.suggested_yield ? `${r.suggested_yield}% yield` : "";
+  if (tool === "hmo") return r.suggested_multiple ? `${r.suggested_multiple}\u00d7 multiple` : "";
+  if (tool === "reno") {
+    let lo = 0, hi = 0;
+    ((r.cosmetic || {}).items || []).forEach((i) => { lo += i.low || 0; hi += i.high || 0; });
+    const k = 1 + ((r.cosmetic || {}).contingency_pct || 0) / 100;
+    const kk = (x) => "\u00a3" + Math.round((x * k) / 1000) + "k";
+    return hi > 0 ? `Cosmetic ${kk(lo)} to ${kk(hi)}` : "";
+  }
+  return "";
 }
 
 // Checks run before the history was switched on (24 Nov 12:58), rebuilt from
@@ -1266,6 +1287,11 @@ async function handleXray(request, env, url, cors) {
     const record = { ...rec, ref, t: new Date(now).toISOString(), files, storage: env.XRAY_FILES ? "r2" : "kv", member: who.id };
     await env.USAGE.put(key, JSON.stringify(record), { expirationTtl: XRAY_KEEP_TTL });
     await xrayAdd(env, `xrsub:${who.id}`);
+    try {
+      const pr = record.property || {};
+      await addOtherSaved(env, who.id, { key: "xr:" + ref, tool: "xray", at: record.t, address: pr.address || "", postcode: pr.postcode || "", ref,
+        detail: [pr.type, pr.bedrooms ? pr.bedrooms + " bed" : ""].filter(Boolean).join(", "), asking: pr.askingPrice || null, result: "Requested, reference " + ref, headline: "Requested" });
+    } catch (e) { console.error("saved list failed", e && e.message); }
     return json({ ok: true, ref, files: files.length }, 200, cors);
   }
 
@@ -1511,11 +1537,20 @@ export function savedDealsOn(m, today) {
   if (String(p.status || "").toLowerCase().startsWith("trial")) return false;
   return ["pro", "investor", "partner"].includes(p.plan);
 }
+// HMO, Commercial and Renovation checks and Equity X-Ray requests: chkrecent:<id>, newest first (up to SAVED_MAX).
+async function otherSaved(env, id) {
+  try { return JSON.parse((await env.USAGE.get("chkrecent:" + id)) || "[]"); } catch (e) { return []; }
+}
+async function addOtherSaved(env, id, item) {
+  const list = await otherSaved(env, id);
+  await env.USAGE.put("chkrecent:" + id, JSON.stringify([item, ...list.filter((r) => r.key !== item.key)].slice(0, SAVED_MAX)));
+}
 async function savedRoute(request, env, url, cors, id) {
   const m = await getMember(env, id);
   const deals = savedDealsOn(m);
   if (request.method === "GET") {
-    const list = await pdRecent(env, id);
+    const list = [...(await pdRecent(env, id)).map((r) => ({ ...r, tool: "iv" })), ...(await otherSaved(env, id))]
+      .sort((a, b) => String(b.at || "").localeCompare(String(a.at || "")));
     const items = await Promise.all(list.map(async (r) => {
       const o = { ...r };
       delete o.report;
@@ -1531,12 +1566,14 @@ async function savedRoute(request, env, url, cors, id) {
   let b = {};
   try { b = await request.json(); } catch (e) { return json({ error: "Please try again." }, 400, cors); }
   const key = String(b.key || "");
-  const list = await pdRecent(env, id);
+  const other = /^(chk|xr):/.test(key);
+  const store = other ? "chkrecent:" : "pdrecent:";
+  const list = other ? await otherSaved(env, id) : await pdRecent(env, id);
   const i = list.findIndex((r) => r.key === key);
   if (i < 0) return json({ error: "That property is no longer on your list." }, 404, cors);
   if (b.remove === true) {
     list.splice(i, 1);
-    await env.USAGE.put("pdrecent:" + id, JSON.stringify(list));
+    await env.USAGE.put(store + id, JSON.stringify(list));
     return json({ ok: true, removed: key }, 200, cors);
   }
   if (!deals) return json({ error: "Notes and deal stages come with Pro, Investor and Partner.", upgrade: true }, 403, cors);
@@ -1545,7 +1582,7 @@ async function savedRoute(request, env, url, cors, id) {
   if (b.stage !== undefined) { const st = String(b.stage || ""); if (!SAVED_STAGES.includes(st)) return json({ error: "Please pick a stage from the list." }, 400, cors); r.stage = st; }
   if (b.star !== undefined) r.star = b.star === true;
   list[i] = r;
-  await env.USAGE.put("pdrecent:" + id, JSON.stringify(list));
+  await env.USAGE.put(store + id, JSON.stringify(list));
   return json({ ok: true, item: { key: r.key, note: r.note || "", stage: r.stage || "", star: !!r.star } }, 200, cors);
 }
 async function pdRecent(env, id) {

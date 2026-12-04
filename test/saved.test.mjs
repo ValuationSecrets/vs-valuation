@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import worker from "../worker.js";
+import worker, { checkHeadline } from "../worker.js";
 
 function kv() { const m = new Map(); return { get: async (k) => (m.has(k) ? m.get(k) : null), put: async (k, v) => { m.set(k, v); }, delete: async (k) => m.delete(k), list: async ({ prefix }) => ({ keys: [...m.keys()].filter((k) => k.startsWith(prefix)).map((name) => ({ name })), list_complete: true }), _m: m }; }
 const sold = Array.from({ length: 60 }, (_, i) => ({ date: `2026-${String(1 + (i % 11)).padStart(2, "0")}-15`, address: `${i} A Road`, price: 200000 + (i % 7) * 15000, sqf: 900 + (i % 5) * 50, type: "Terraced", distance: "0.2 mi" }));
@@ -62,4 +62,28 @@ test("Saved Properties: valuations are listed with report links; notes need Pro 
   res = await worker.fetch(new Request("https://w/pd/saved", { method: "POST", headers: H, body: JSON.stringify({ key: it.key, remove: true }) }), env, {});
   assert.equal(res.status, 200);
   assert.equal((await (await worker.fetch(new Request("https://w/pd/saved", { headers: H }), env, {})).json()).items.length, 0);
+});
+
+test("Saved Properties lists HMO, Commercial, Renovation and X-Ray items with a type", async () => {
+  const env = { USAGE: kv(), ALLOWED_ORIGINS: "https://valuationsecrets.co.uk", MEMBER_SECRET: "s".repeat(40) };
+  const tok = await memberToken(env);
+  const H = { Origin: "https://valuationsecrets.co.uk", "X-Member-Token": tok, "content-type": "application/json" };
+  await env.USAGE.put("pdrecent:member1", JSON.stringify([{ key: "pdval:a", at: "2026-12-04T10:00:00Z", postcode: "LS6 3HN", saleValue: 200000 }]));
+  await env.USAGE.put("chkrecent:member1", JSON.stringify([
+    { key: "chk:1", tool: "hmo", at: "2026-12-04T12:00:00Z", address: "1 A Road, Leeds", postcode: "LS6 1AA", headline: "11× multiple" },
+    { key: "xr:XR-1", tool: "xray", at: "2026-12-03T12:00:00Z", postcode: "M1 1AA", ref: "XR-1", headline: "Requested" },
+  ]));
+  const d = await (await worker.fetch(new Request("https://w/pd/saved", { headers: H }), env, {})).json();
+  assert.deepEqual(d.items.map((x) => x.tool + ":" + x.key), ["hmo:chk:1", "iv:pdval:a", "xray:xr:XR-1"]);
+  await env.USAGE.put("member:member1", JSON.stringify({ id: "member1", plan: "investor", status: "active", active: true }));
+  let res = await worker.fetch(new Request("https://w/pd/saved", { method: "POST", headers: H, body: JSON.stringify({ key: "chk:1", note: "Good HMO", stage: "viewing" }) }), env, {});
+  assert.equal(res.status, 200);
+  assert.equal(JSON.parse(env.USAGE._m.get("chkrecent:member1"))[0].note, "Good HMO");
+  res = await worker.fetch(new Request("https://w/pd/saved", { method: "POST", headers: H, body: JSON.stringify({ key: "xr:XR-1", remove: true }) }), env, {});
+  assert.equal(res.status, 200);
+  assert.equal(JSON.parse(env.USAGE._m.get("chkrecent:member1")).length, 1);
+  assert.equal(JSON.parse(env.USAGE._m.get("pdrecent:member1")).length, 1, "Instant Valuations untouched");
+  assert.equal(checkHeadline("commercial", { suggested_yield: 9.5 }), "9.5% yield");
+  assert.equal(checkHeadline("hmo", { suggested_multiple: 11 }), "11× multiple");
+  assert.equal(checkHeadline("reno", { cosmetic: { items: [{ low: 10000, high: 20000 }], contingency_pct: 10 } }), "Cosmetic £11k to £22k");
 });
