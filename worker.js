@@ -2468,7 +2468,12 @@ export function avmValueV2(input) {
     parts: {
       psfValue: avmRound(psfValue), priceValue: avmRound(priceValue), lastValue: avmRound(lastValue), compValue: avmRound(compValue),
       lastWeight, lastYears: lastYears === null ? null : Math.round(lastYears * 10) / 10,
-      floorArea: fa, comparables: comps.length, nearMiles: (() => { const m = comps.filter((c) => c.t === subject.type && c.miles !== null).map((c) => c.miles).sort((a, b) => a - b); return m.length >= 5 ? Math.round(m[4] * 1000) / 1000 : null; })(), likeForLike: likeSet.length, tierMiles, mixedTypes: mixed, street, streetList: streetValue ? streetList : [],
+      floorArea: fa, comparables: comps.length,
+      // Quality of the closest matches (4 Dec 2026, Vincent: "it's the quality of your comparables"): same type, similar
+      // size (within about 15%), sold in the last 18 months, within 0.25 miles. Test features only.
+      qual: (() => { const out = {}; for (const R of [0.1, 0.25, 0.5]) { const qs = comps.filter((c) => c.t === subject.type && c.miles !== null && c.miles <= R && Math.abs(Math.log(c.sqf / subject.sqft)) <= 0.15 && c.months <= 18).map((c) => c.v).sort((x, y) => x - y);
+        const med = qs.length ? qs[Math.floor(qs.length / 2)] : null; out["r" + R] = { n: qs.length, spread: qs.length >= 2 ? Math.round(((qs[qs.length - 1] - qs[0]) / med) * 1000) / 1000 : null, value: med ? Math.round(med * subject.sqft) : null }; } return out; })(),
+      nearMiles: (() => { const m = comps.filter((c) => c.t === subject.type && c.miles !== null).map((c) => c.miles).sort((a, b) => a - b); return m.length >= 5 ? Math.round(m[4] * 1000) / 1000 : null; })(), likeForLike: likeSet.length, tierMiles, mixedTypes: mixed, street, streetList: streetValue ? streetList : [],
       topComps: (() => { const ps = comps.map((c) => c.price / c.sqf).sort((a, b) => a - b); const q = (x) => ps[Math.min(ps.length - 1, Math.floor(x * ps.length))];
         return [...comps].sort((a, b) => b.w - a.w).slice(0, 12).map((c) => { const psf = c.price / c.sqf; return { address: c.address || null, date: c.date, price: c.price, sqft: c.sqf, type: c.t, miles: c.miles, psf: Math.round(psf), band: psf < q(0.25) ? "needs_work" : psf > q(0.75) ? "high_end" : "refreshed" }; }); })(),
       streetValue: avmRound(streetValue), streetValueCal: avmRound(streetValue ? streetValue * cal : null), streetW: Math.round(streetW * 100) / 100, streetExcluded: streetValue ? streetExcluded : 0, streetName: streetValue ? street : null, streetSales: streetN, compBeforeStreet: avmRound(compBeforeStreet),
@@ -2777,7 +2782,7 @@ export function avmConfFeatures(w, v1) {
     floorAdj: !!(p.floorArea && p.floorArea.adjusted), mixed: !!p.mixedTypes,
     v1v2: v1 && v1.ok && w && w.value ? r3(Math.log(w.value / v1.asIsValue)) : null,
     lastWeight: p.lastWeight || 0, lastVsComp: p.lastValue && p.compValue ? r3(Math.log(p.lastValue / p.compValue)) : null,
-    near: p.nearMiles ?? null, streetN: p.streetSales || 0, streetVsComp: p.streetValue && p.compBeforeStreet ? r3(Math.log(p.streetValue / p.compBeforeStreet)) : null,
+    near: p.nearMiles ?? null, qual: p.qual || null, streetN: p.streetSales || 0, streetVsComp: p.streetValue && p.compBeforeStreet ? r3(Math.log(p.streetValue / p.compBeforeStreet)) : null,
   };
 }
 
