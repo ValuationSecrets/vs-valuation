@@ -7422,7 +7422,7 @@ export function reportPdf(r) {
 //   SUPPORT_TAG         var, GHL tag that starts the "New support request" workflow, default vs-support-request
 //   SUPPORT_FIELD_ID    var, optional id of a GHL contact custom field (large text) that gets the latest
 //                       request, so the workflow email can show it; without it the request is a contact note only.
-//   SUPPORT_EMAIL       var, shown to members as a last resort, default support@valuationsecrets.co.uk
+//   The team address lives only in the GHL workflow email (info@wealthdragons.co.uk until support@valuationsecrets.co.uk exists); members never see it.
 // KV: suppreq:<ISO time>:<ref> = request (kept 400 days), suppday:<YYYY-MM-DD>:<id or ip>, suppglobal:<YYYY-MM-DD>.
 
 export const SUPPORT_GUIDE = `
@@ -7476,7 +7476,7 @@ ACCOUNT AND BILLING
 - Within 14 days of joining, members can ask for a refund, less a fair amount for anything used. Only our team can decide refunds.
 
 CONTACTING OUR TEAM
-- Press "Send to our team" in this help window, or email support@valuationsecrets.co.uk. Our team replies by email within 1 working day.
+- Press "Send to our team" in this help window. Our team replies by email within 1 working day. Do not give out any email address for the team.
 `.trim();
 
 const SUPPORT_SYSTEM = [
@@ -7635,10 +7635,9 @@ async function handleSupport(request, env, url, cors, ctx) {
     }
     rec.sentToTeam = ghlOk;
     await env.USAGE.put(`suppreq:${at}:${ref}`, JSON.stringify(rec), { expirationTtl: 400 * 86400 });
-    const fallback = env.SUPPORT_EMAIL || "support@valuationsecrets.co.uk";
     return json({ ok: true, ref, sentToTeam: ghlOk,
       message: ghlOk ? `Thanks, we've sent this to our team (reference ${ref}). We'll reply by email${email ? " to " + email : ""} within 1 working day.`
-        : `Thanks, we've saved your request (reference ${ref}). If you don't hear from us within 1 working day, please email ${fallback} with this reference.` }, 200, cors);
+        : `Thanks, we've saved your request (reference ${ref}). If you don't hear from us within 1 working day, please send it again from this help window with this reference.` }, 200, cors);
   }
 
   return json({ error: "Not found" }, 404, cors);
