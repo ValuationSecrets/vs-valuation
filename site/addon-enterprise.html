@@ -1,0 +1,114 @@
+<!-- Valuation Secrets: Enterprise enquiry (4 Dec 2026). Self-contained add-on, appended at the end of the Home and Welcome
+     custom code. Opens a "Talk to us" form from any element with data-vs-enterprise, and adds an Enterprise strip under the
+     plans on the Welcome page (#vsfp-plangrid). Sends to the Worker POST /enterprise/enquiry (saved in GHL, tag vs-enterprise-enquiry). -->
+<style>
+.vse-strip{margin:18px 0 6px;display:flex;flex-wrap:wrap;align-items:center;gap:14px 22px;background:#063F58;color:#fff;border-radius:16px;padding:22px 26px;font:15px/1.5 system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif}
+.vse-strip h3{margin:0 0 4px;font-size:20px;color:#fff}
+.vse-strip p{margin:0;color:#D4E3EA;max-width:640px}
+.vse-strip .vse-tx{flex:1 1 360px}
+.vse-strip .vse-go{flex:none}
+.vse-btn{display:inline-flex;align-items:center;justify-content:center;font:700 15px/1.2 system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;border-radius:999px;padding:12px 22px;border:0;cursor:pointer;background:#9FA725;color:#0B2530;text-decoration:none}
+.vse-btn:hover{background:#B4BC34}
+.vse-btn:focus-visible,.vse-x:focus-visible{outline:3px solid #9FA725;outline-offset:2px}
+.vse-btn.sec{background:#fff;color:#074F6E;border:1.5px solid #074F6E}
+.vse-ov{position:fixed;inset:0;z-index:100001;background:rgba(6,63,88,.55);display:flex;align-items:flex-start;justify-content:center;padding:5vh 14px;overflow:auto;font:15px/1.5 system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;color:#0B2530}
+.vse-ov[hidden]{display:none}
+.vse-box{background:#fff;border-radius:18px;max-width:560px;width:100%;padding:26px 26px 22px;box-shadow:0 18px 50px rgba(6,63,88,.35);border-top:5px solid #9FA725;position:relative}
+.vse-box h2{margin:0 0 4px;font-size:22px;color:#063F58}
+.vse-box .vse-sub{margin:0 0 16px;color:#4D6470}
+.vse-x{position:absolute;top:12px;right:12px;width:36px;height:36px;border-radius:50%;border:0;background:#EEF4F6;color:#063F58;font-size:20px;line-height:1;cursor:pointer}
+.vse-f{display:grid;grid-template-columns:1fr 1fr;gap:12px 14px}
+.vse-f .full{grid-column:1/-1}
+.vse-f label{display:block;font-size:13px;font-weight:600;color:#4D6470;margin-bottom:4px}
+.vse-f input,.vse-f select,.vse-f textarea{width:100%;box-sizing:border-box;font:inherit;font-size:15px;padding:10px 12px;border:1px solid #BFD0D7;border-radius:10px;background:#fff;color:#0B2530}
+.vse-f textarea{min-height:96px;resize:vertical}
+.vse-f input:focus,.vse-f select:focus,.vse-f textarea:focus{outline:none;border-color:#074F6E;box-shadow:0 0 0 3px rgba(7,79,110,.18)}
+.vse-ck{display:flex;gap:10px;align-items:flex-start;font-size:14.5px;color:#0B2530;font-weight:500}
+.vse-ck input{width:18px;height:18px;margin:2px 0 0;accent-color:#074F6E;flex:none}
+.vse-hp{position:absolute;left:-9999px;width:1px;height:1px;overflow:hidden}
+.vse-act{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-top:16px}
+.vse-msg{font-size:14px;font-weight:600;color:#B3261E}
+.vse-ok{background:#EEF6E2;border-radius:12px;padding:16px 18px;color:#2F6B12;font-weight:600}
+.vse-small{font-size:12.5px;color:#7A8D96;margin-top:12px}
+@media(max-width:560px){.vse-f{grid-template-columns:1fr}.vse-box{padding:22px 18px 18px}.vse-strip{padding:20px}}
+</style>
+<script>
+(function(){
+  if(window.__vsEnt)return; window.__vsEnt=1;
+  var W='https://vs-valuation.still-bonus-0cfa.workers.dev';
+  var SEAT_GBP=15; // extra seat price on Investor and Partner (Worker SEAT_PRICE)
+  function tok(){try{return localStorage.getItem('vsTok')||''}catch(e){return ''}}
+  function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]})}
+  var ov=null,lastFocus=null,me=null;
+
+  function build(){
+    ov=document.createElement('div');ov.className='vse-ov';ov.hidden=true;ov.setAttribute('role','dialog');ov.setAttribute('aria-modal','true');ov.setAttribute('aria-labelledby','vse-h');
+    ov.innerHTML='<div class="vse-box"><button type="button" class="vse-x" aria-label="Close">&times;</button>'+
+      '<h2 id="vse-h">Talk to us about Enterprise</h2><p class="vse-sub">For larger teams and organisations. Tell us what you need and we’ll put together a plan and price for you.</p>'+
+      '<form id="vse-form" novalidate><div class="vse-f">'+
+      '<div><label for="vse-name">Your name</label><input id="vse-name" autocomplete="name" required maxlength="80"></div>'+
+      '<div><label for="vse-email">Work email</label><input id="vse-email" type="email" autocomplete="email" required maxlength="200"></div>'+
+      '<div><label for="vse-company">Company or organisation</label><input id="vse-company" autocomplete="organization" required maxlength="120"></div>'+
+      '<div><label for="vse-phone">Phone (optional)</label><input id="vse-phone" type="tel" autocomplete="tel" maxlength="30"></div>'+
+      '<div class="full"><label for="vse-size">How many people need access?</label><select id="vse-size"><option value="">Choose one</option><option>2-5</option><option>6-10</option><option>11-25</option><option>26-50</option><option value="51+">More than 50</option></select></div>'+
+      '<div class="full"><label for="vse-needs">What do you need? (optional)</label><textarea id="vse-needs" maxlength="2000" placeholder="For example: how many valuations a month, Equity X-Rays, your own branding on reports, invoicing"></textarea></div>'+
+      '<div class="full"><label class="vse-ck"><input type="checkbox" id="vse-call"> I’d like a call to talk it through</label></div>'+
+      '<div class="vse-hp" aria-hidden="true"><label for="vse-web">Website</label><input id="vse-web" tabindex="-1" autocomplete="off"></div>'+
+      '</div><div class="vse-act"><button type="submit" class="vse-btn">Send enquiry</button><button type="button" class="vse-btn sec" data-vse-close>Cancel</button><span class="vse-msg" id="vse-msg" role="alert"></span></div>'+
+      '<p class="vse-small">We’ll only use your details to reply to this enquiry. We reply within 1 working day.</p></form>'+
+      '<div id="vse-done" hidden><div class="vse-ok" role="status">Thanks, we’ve got your enquiry. We’ll be in touch within 1 working day.</div><div class="vse-act"><button type="button" class="vse-btn" data-vse-close>Close</button></div></div></div>';
+    document.body.appendChild(ov);
+    ov.addEventListener('click',function(e){if(e.target===ov||e.target.closest('.vse-x,[data-vse-close]'))close()});
+    document.addEventListener('keydown',function(e){if(!ov.hidden&&e.key==='Escape')close()});
+    ov.querySelector('#vse-form').addEventListener('submit',send);
+  }
+  function v(id){var e=document.getElementById('vse-'+id);return e?(e.type==='checkbox'?e.checked:e.value.trim()):''}
+  function open(){
+    if(!ov)build();
+    lastFocus=document.activeElement;
+    ov.querySelector('#vse-form').hidden=false;ov.querySelector('#vse-done').hidden=true;ov.querySelector('#vse-msg').textContent='';
+    ov.hidden=false;document.documentElement.style.overflow='hidden';
+    prefill();
+    setTimeout(function(){var f=document.getElementById(v('name')?'vse-company':'vse-name');if(f)f.focus()},30);
+  }
+  function close(){if(!ov)return;ov.hidden=true;document.documentElement.style.overflow='';if(lastFocus&&lastFocus.focus)try{lastFocus.focus()}catch(e){}}
+  function prefill(){
+    var t=tok();if(!t)return;
+    var fill=function(m){if(!m)return;var n=document.getElementById('vse-name'),e=document.getElementById('vse-email');if(n&&!n.value)n.value=m.name||'';if(e&&!e.value)e.value=m.email||''};
+    if(me)return fill(me);
+    fetch(W+'/auth/me',{headers:{'X-Member-Token':t}}).then(function(r){return r.ok?r.json():null}).then(function(d){me=d&&d.member;fill(me)}).catch(function(){});
+  }
+  function send(ev){
+    ev.preventDefault();
+    var m=document.getElementById('vse-msg'),b=ev.target.querySelector('button[type=submit]');
+    var body={name:v('name'),email:v('email'),company:v('company'),phone:v('phone'),size:v('size'),needs:v('needs'),call:v('call'),website:v('web')};
+    if(!body.name){m.textContent='Please enter your name.';return document.getElementById('vse-name').focus()}
+    if(!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(body.email)){m.textContent='Please enter a valid email address.';return document.getElementById('vse-email').focus()}
+    if(!body.company){m.textContent='Please enter your company or organisation.';return document.getElementById('vse-company').focus()}
+    m.textContent='';b.disabled=true;b.textContent='Sending...';
+    var h={'Content-Type':'application/json'};if(tok())h['X-Member-Token']=tok();
+    fetch(W+'/enterprise/enquiry',{method:'POST',headers:h,body:JSON.stringify(body)})
+      .then(function(r){return r.json().catch(function(){return {}}).then(function(d){if(!r.ok)throw new Error(d.error||'Something went wrong. Please try again.');return d})})
+      .then(function(){ev.target.hidden=true;ov.querySelector('#vse-done').hidden=false;var c=ov.querySelector('#vse-done [data-vse-close]');if(c)c.focus()})
+      .catch(function(e){m.textContent=e.message})
+      .then(function(){b.disabled=false;b.textContent='Send enquiry'});
+  }
+  window.vsEnterprise={open:open};
+  document.addEventListener('click',function(e){var t=e.target&&e.target.closest&&e.target.closest('[data-vs-enterprise],a[href="#enterprise"]');if(!t)return;e.preventDefault();open()});
+  if(/^#enterprise$/.test(location.hash||''))setTimeout(open,400);
+
+  // Welcome page: an Enterprise strip under the four plans.
+  function strip(){
+    var g=document.getElementById('vsfp-plangrid');
+    if(!g||document.getElementById('vse-strip')||!g.children.length)return false;
+    var s=document.createElement('div');s.className='vse-strip';s.id='vse-strip';
+    s.innerHTML='<div class="vse-tx"><h3>Enterprise</h3><p>For larger teams and organisations. Custom pricing, seats for everyone who needs them and allowances to fit your volume.</p></div><div class="vse-go"><button type="button" class="vse-btn" data-vs-enterprise>Talk to us</button></div>';
+    g.parentNode.insertBefore(s,g.nextSibling);
+    // Investor and Partner can add team seats.
+    [].forEach.call(g.children,function(c){var h=c.querySelector('h3'),ul=c.querySelector('ul');
+      if(h&&ul&&/^(Investor|Partner)$/.test(h.textContent.trim())){var li=document.createElement('li');li.textContent='Add team seats, \u00a3'+SEAT_GBP+' a month each';ul.appendChild(li)}});
+    return true;
+  }
+  if(!strip()){var n=0,iv=setInterval(function(){if(strip()||++n>40)clearInterval(iv)},250)}
+})();
+</script>

@@ -222,6 +222,7 @@ details > summary:focus-visible { outline: none; box-shadow: var(--focus); }
     <button data-tab="plans">Plans</button>
     <button data-tab="promos">Promo codes</button>
     <button data-tab="pap">PAP members</button>
+    <button data-tab="enquiries">Enterprise</button>
     <button data-tab="content">Site content</button>
     <button data-tab="admins">Admin users</button>
   </nav>
@@ -274,6 +275,7 @@ details > summary:focus-visible { outline: none; box-shadow: var(--focus); }
   <section id="plans" class="hide"></section>
   <section id="promos" class="hide"></section>
   <section id="pap" class="hide"></section>
+  <section id="enquiries" class="hide"></section>
   <section id="content" class="hide"></section>
   <section id="admins" class="hide"></section>
 </main>
@@ -302,10 +304,11 @@ document.querySelectorAll('#login input[type=password]').forEach(function(inp){
     plans: "Plans, prices and monthly allowances, with paying members over time.",
     promos: "Codes that give members extra valuations each month.",
     pap: "Franchise licence holders on the free Partner plan until their licence ends.",
+    enquiries: "Enterprise enquiries from the plans section. Each one is also saved in GHL with the tag vs-enterprise-enquiry.",
     content: "The announcement banner and quick valuation text members see on their dashboard.",
     admins: "People who can sign in to this admin dashboard."
   };
-  var TABS = ["overview", "members", "valuations", "plans", "promos", "pap", "content", "admins"];
+  var TABS = ["overview", "members", "valuations", "plans", "promos", "pap", "enquiries", "content", "admins"];
   var cache = {};
   var STATUSES = ["active", "trialing", "past_due", "paused", "cancelled"];
   var PLAN_NAMES = { trial: "Free trial", starter: "Starter", pro: "Pro", investor: "Investor", partner: "Partner" };
@@ -381,7 +384,7 @@ document.querySelectorAll('#login input[type=password]').forEach(function(inp){
     if (cache[tab] && !force) return;
     cache[tab] = true;
     loading(sec);
-    var p = tab === "overview" ? loadOverview(sec) : tab === "members" ? loadMembers(sec) : tab === "valuations" ? loadValuations(sec) : tab === "content" ? loadContent(sec) : tab === "admins" ? loadAdmins(sec) : tab === "promos" ? loadPromos(sec) : tab === "pap" ? loadPap(sec) : loadPlans(sec);
+    var p = tab === "overview" ? loadOverview(sec) : tab === "members" ? loadMembers(sec) : tab === "valuations" ? loadValuations(sec) : tab === "content" ? loadContent(sec) : tab === "admins" ? loadAdmins(sec) : tab === "promos" ? loadPromos(sec) : tab === "pap" ? loadPap(sec) : tab === "enquiries" ? loadEnquiries(sec) : loadPlans(sec);
     p.then(stamp).catch(function (e) { cache[tab] = false; failed(sec, e); });
   }
 
@@ -659,7 +662,8 @@ document.querySelectorAll('#login input[type=password]').forEach(function(inp){
           var a = m.allowances || { pd: 0, ai: 0 };
           return el("tr", { cls: "click", onclick: function () { openMember(m); } }, [
             td(el("div", null, [el("div", { text: m.name || "(no name)" }), el("div", { cls: "muted", text: m.email })])),
-            td(PLAN_NAMES[m.plan] || m.plan), td(el("span", null, [statusPill(m), m.test ? " " : null, m.test ? el("span", { cls: "pill test", text: "test" }) : null])),
+            m.seatOf ? td(el("div", null, [el("div", { text: "Team seat" }), el("div", { cls: "muted", text: "on " + (m.seatOfEmail || "another account") })]))
+              : td((PLAN_NAMES[m.plan] || m.plan) + (m.seats ? " + " + m.seats + (m.seats === 1 ? " seat" : " seats") : "")), td(el("span", null, [statusPill(m), m.test ? " " : null, m.test ? el("span", { cls: "pill test", text: "test" }) : null])),
             a.valuations ? td(usedVals(m) + " of " + a.pd, "num") : td(m.used.pd + " of " + a.pd, "num"), a.valuations ? td(String(m.used.ai), "num") : td(m.used.ai + " of " + a.ai, "num"),
             td(m.monthly ? gbp(m.monthly, 2) : "", "num"), td(day(m.joined)),
           ]);
@@ -1014,6 +1018,22 @@ document.querySelectorAll('#login input[type=password]').forEach(function(inp){
   }
 
   // ---------- PAP members (franchise licence: Partner plan free until the licence end date) ----------
+  function loadEnquiries(sec) {
+    return api("/admin/enquiries").then(function (d) {
+      sec.textContent = "";
+      var rows = (d.enquiries || []).map(function (e) {
+        return el("tr", null, [
+          td(when(e.at), "when"),
+          td(el("div", null, [el("div", { text: e.name }), el("div", { cls: "muted" }, [el("a", { href: "mailto:" + e.email, text: e.email })]), e.phone ? el("div", { cls: "muted", text: e.phone }) : null])),
+          td(e.company || ""), td(e.size || ""), td(e.call ? "Yes" : "No"),
+          td(e.member ? (PLAN_NAMES[e.plan] || "Member") : "Visitor"),
+          td(el("div", { style: "white-space:pre-wrap;max-width:420px" , text: e.needs || "" })),
+        ]);
+      });
+      sec.appendChild(el("div", { cls: "card" }, [el("h2", { text: "Enterprise enquiries" }),
+        table(["When", "Who", "Company", "Team size", "Call", "Now", "What they need"], rows, { empty: "No enquiries yet." })]));
+    });
+  }
   function loadPap(sec) {
     return api("/admin/pap").then(function (d) {
       sec.textContent = "";
