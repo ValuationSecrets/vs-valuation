@@ -173,6 +173,9 @@ test("trends: members, revenue, sign-ups, cancellations and usage over time", as
   assert.deepEqual([day("2026-12-03").paying, day("2026-12-03").trialing], [2, 0]);
   const P = (await import("../worker.js")).PLAN_PRICES;
   assert.equal(day("2026-12-04").revenue, Math.round((P.pro + P.investor * 10 / 12) * 100) / 100);
+  assert.deepEqual([day("2026-11-30").plan_starter, day("2026-11-30").plan_pro, day("2026-11-30").plan_partner], [1, 1, 0], "paying by plan, tests left out");
+  assert.equal(day("2026-12-01").trial_investor, 1);
+  assert.equal(day("2026-12-04").rev_investor, Math.round(P.investor * 10 / 12 * 100) / 100, "annual counted as a twelfth");
   assert.equal(day("2026-12-03").valuations, 1, "test member's valuation left out");
   assert.equal(day("2026-12-03").checks, 1);
   assert.equal(day("2026-12-03").aiCost, 0.3, "cost includes tests (real money)");
