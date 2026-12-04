@@ -82,6 +82,9 @@ export default {
     if (request.method === "POST" && url.pathname === "/hooks/ghl") {
       return handleGhlHook(request, env, cors);
     }
+    if (request.method === "POST" && url.pathname === "/hooks/ghl/topup") {
+      return handleTopupHook(request, env, cors);
+    }
     if (url.pathname.startsWith("/auth/")) {
       if (!originOk) return json({ error: "This website is not allowed to sign members in." }, 403, cors);
       return handleAuth(request, env, url, cors, ctx);
@@ -147,8 +150,13 @@ export default {
     if (counts.day >= dailyLimit) {
       return json({ error: `Daily limit reached (${dailyLimit} live checks). Please try again tomorrow.` }, 429, cors);
     }
+    // Over the month's allowance: a top-up valuation is used if the member has one (taken below,
+    // once the other checks have passed), otherwise they are offered a top-up or an upgrade.
+    let useTopup = false;
     if ((monthlyLimit || planAi === 0) && counts.month + pdUsedNow >= monthlyLimit) {
-      return json({ error: `You've used all ${monthlyLimit} ${SHARED ? "valuations" : "AI checks"} in your plan this month. They reset on ${new Date(pdResetDate() + "T00:00:00Z").toLocaleDateString("en-GB", { day: "numeric", month: "long", timeZone: "UTC" })}. You can add more with a top-up.` }, 429, cors);
+      if (SHARED && (await topupBalance(env, who.id)).pd > 0) useTopup = true;
+      else if (SHARED) return json({ error: limitMessage(monthlyLimit), ...(await limitInfo(env, who.id, counts.month + pdUsedNow, monthlyLimit)) }, 429, cors);
+      else return json({ error: `You've used all ${monthlyLimit} AI checks in your plan this month. They reset on ${new Date(pdResetDate() + "T00:00:00Z").toLocaleDateString("en-GB", { day: "numeric", month: "long", timeZone: "UTC" })}.` }, 429, cors);
     }
     if (counts.global >= globalLimit) {
       return json({ error: "The live check is very busy today. Please try again tomorrow." }, 503, cors);
@@ -168,6 +176,9 @@ export default {
     }
 
     // Count the check now, before the slow AI call, so several clicks at once cannot all slip under the limit.
+    if (useTopup && !(await spendTopup(env, who.id, "pd"))) {
+      return json({ error: limitMessage(monthlyLimit), ...(await limitInfo(env, who.id, counts.month + pdUsedNow, monthlyLimit)) }, 429, cors);
+    }
     await reserveCheck(env, counterKeys, counts);
     try {
       const result = isReno ? await runRenoCheck(input, env) : isHmo ? await runHmoCheck(input, env) : await runLiveCheck(input, env);
@@ -182,6 +193,7 @@ export default {
     } catch (e) {
       console.error("live check failed", e && e.stack ? e.stack : e);
       await refundCheck(env, counterKeys);
+      if (useTopup) await refundTopup(env, who.id, "pd").catch(() => {});
       return json({ error: "The live check could not finish. Please try again in a moment." }, 502, cors);
     }
   },
@@ -1569,6 +1581,7 @@ async function handlePd(request, env, url, cors, ctx) {
         used, limit, left: Math.max(0, limit - used), resetsOn: pdResetDate(),
         valuedThisMonth: recent.filter((r) => String(r.at || "").slice(0, 7) === month).length,
         valuedTotal: recent.length, recent: recent.slice(0, 5), area,
+        topup: (await topupBalance(env, id)).pd, upgrade: nextPlan(await getMember(env, id)),
       }, 200, cors);
     }
 
@@ -1697,8 +1710,10 @@ async function handlePd(request, env, url, cors, ctx) {
       const otherUsed = SHARED && (await planLimit(env, id, "pd")) !== null ? (await sharedUsed(env, id)).ai : 0;
       const recent = await pdRecent(env, id);
       const repeat = recent.find((r) => r.key === cacheKey && String(r.at || "").slice(0, 7) === month);
+      let usedTopup = false;
       if (!repeat && used + otherUsed >= limit) {
-        return json({ error: `You've used all ${limit} of this month's valuations. They reset on ${new Date(pdResetDate() + "T00:00:00Z").toLocaleDateString("en-GB", { day: "numeric", month: "long", timeZone: "UTC" })}.`, used, limit }, 429, cors);
+        usedTopup = await spendTopup(env, id, "pd");
+        if (!usedTopup) return json({ error: limitMessage(limit), ...(await limitInfo(env, id, used + otherUsed, limit)) }, 429, cors);
       }
       if (!repeat) await env.USAGE.put(counterKey, String(used + 1), { expirationTtl: COUNTER_TTL.month });
 
@@ -1717,6 +1732,7 @@ async function handlePd(request, env, url, cors, ctx) {
         }
       } catch (e) {
         if (!repeat) await env.USAGE.put(counterKey, String(used), { expirationTtl: COUNTER_TTL.month });
+        if (usedTopup) await refundTopup(env, id, "pd").catch(() => {});
         throw e;
       }
       const round = (x) => Math.round(x / 1000) * 1000;
@@ -3648,6 +3664,114 @@ async function bonusFor(env, id) {
   return { pd: n(b.pd), ai: n(b.ai), xray: n(b.xray) };
 }
 
+// Top-ups bought through GHL checkout: topup:<id> = { grants: [{ kind, n, left, at, exp, order, product }] }.
+// Each top-up lasts 12 months and is only used once the month's plan allowance has gone.
+// kind "pd" = valuations (Instant Valuations and the HMO, commercial and renovation checks), "xray" = Equity X-Rays.
+const TOPUP_MONTHS = 12;
+async function topupRead(env, id) {
+  try { const t = JSON.parse((await env.USAGE.get("topup:" + id)) || "null"); return t && Array.isArray(t.grants) ? t : { grants: [] }; } catch (e) { return { grants: [] }; }
+}
+function topupLeft(t, kind) {
+  const now = new Date().toISOString();
+  return t.grants.filter((g) => g.kind === kind && g.exp > now).reduce((a, g) => a + Math.max(0, g.left | 0), 0);
+}
+async function topupBalance(env, id) {
+  const t = await topupRead(env, id);
+  return { pd: topupLeft(t, "pd"), xray: topupLeft(t, "xray") };
+}
+// Uses one top-up of this kind (the one that runs out soonest). Answers false when there is none.
+async function spendTopup(env, id, kind) {
+  const t = await topupRead(env, id);
+  const now = new Date().toISOString();
+  const g = t.grants.filter((x) => x.kind === kind && x.exp > now && x.left > 0).sort((a, b) => (a.exp < b.exp ? -1 : 1))[0];
+  if (!g) return false;
+  g.left -= 1;
+  t.updated = now;
+  await env.USAGE.put("topup:" + id, JSON.stringify(t));
+  return true;
+}
+// Gives back a top-up taken for a check that then failed.
+async function refundTopup(env, id, kind) {
+  const t = await topupRead(env, id);
+  const now = new Date().toISOString();
+  const g = t.grants.filter((x) => x.kind === kind && x.exp > now && x.left < x.n).sort((a, b) => (a.exp < b.exp ? -1 : 1))[0];
+  if (!g) return;
+  g.left += 1;
+  await env.USAGE.put("topup:" + id, JSON.stringify(t));
+}
+// What a GHL top-up product gives: "Top-up: 10 valuations" = 10 each, "Valuation top-up" = 1, X-Ray packs alike.
+export function topupFrom(product, quantity) {
+  const t = String(product || "").toLowerCase();
+  if (!/top[\s-]?up|topup|extra|pack|bundle/.test(t)) return null;
+  const kind = /x[\s-]?ray/.test(t) ? "xray" : /valuation|check|report/.test(t) ? "pd" : "";
+  if (!kind) return null;
+  const m = t.match(/\b(\d{1,3})\b(?![\s]*(?:%|p\b|pence|month|day|£))/);
+  const each = m ? Math.max(1, Math.min(100, parseInt(m[1], 10))) : 1;
+  const qty = Math.max(1, Math.min(20, parseInt(quantity, 10) || 1));
+  return { kind, n: each * qty };
+}
+// The next plan up, for the "Upgrade your plan" button.
+const PLAN_ORDER = ["starter", "pro", "investor", "partner"];
+function nextPlan(m) {
+  const cur = m && PLAN_LIMITS[m.plan] ? m.plan : "";
+  const i = cur ? PLAN_ORDER.indexOf(cur) : -1;
+  const p = PLAN_ORDER[i + 1];
+  if (!p) return null;
+  return { plan: p, name: PLAN_LIMITS[p].name, price: PLAN_PRICES[p], valuations: PLAN_LIMITS[p].pd };
+}
+// Shared by every "you've used your allowance" answer, so the site can offer a top-up or an upgrade.
+async function limitInfo(env, id, used, limit) {
+  const m = await getMember(env, id);
+  return {
+    limitReached: true, used, limit,
+    plan: (m && m.plan) || "",
+    upgrade: nextPlan(m),
+    topup: { balance: (await topupBalance(env, id)).pd },
+    resets: pdResetDate(),
+  };
+}
+function limitMessage(limit) {
+  const when = new Date(pdResetDate() + "T00:00:00Z").toLocaleDateString("en-GB", { day: "numeric", month: "long", timeZone: "UTC" });
+  return `You've used all ${limit} of this month's valuations. Buy more valuations or upgrade your plan to carry on now. Your allowance resets on ${when}.`;
+}
+
+// POST /hooks/ghl/topup from the GHL "Top-up bought" workflow (Order Submitted, top-up products).
+// Body: { contact_id, email, product, quantity, order_id }. The same order is only counted once.
+async function handleTopupHook(request, env, cors) {
+  if (!env.GHL_WEBHOOK_SECRET || env.GHL_WEBHOOK_SECRET.length < 32 || !env.USAGE) return json({ error: "Not set up." }, 503, cors);
+  if (!sameKey(request.headers.get("X-VS-Secret") || "", env.GHL_WEBHOOK_SECRET)) return json({ error: "Not allowed." }, 401, cors);
+  let b;
+  try { b = await request.json(); } catch (e) { return json({ error: "Invalid request." }, 400, cors); }
+  return addTopup(env, b || {}, cors);
+}
+// Also reached from POST /hooks/ghl when the product named in "plan" or "product" is a top-up,
+// so the existing "member updates" workflow can send top-up orders too.
+async function addTopup(env, b, cors) {
+  let id = String(b.contact_id || b.contactId || "").trim();
+  if (!/^[A-Za-z0-9_-]{6,60}$/.test(id)) {
+    const m = await memberByEmail(env, cleanEmail(b.email));
+    id = m ? m.id : "";
+  }
+  if (!id) return json({ error: "Invalid contact id." }, 400, cors);
+  const got = topupFrom(b.product || b.product_name || b.plan || b.name, b.quantity);
+  if (!got) return json({ error: "Not a top-up product." }, 400, cors);
+  const order = String(b.order_id || b.orderId || b.transaction_id || "").replace(/[^A-Za-z0-9_-]/g, "").slice(0, 80);
+  // Without an order id, the same product for the same contact within 10 minutes is a repeat.
+  const dedupe = "topuporder:" + (order || `${id}:${got.kind}:${got.n}:${Math.floor(Date.now() / 600000)}`);
+  if (await env.USAGE.get(dedupe)) return json({ ok: true, duplicate: true, balance: await topupBalance(env, id) }, 200, cors);
+  await env.USAGE.put(dedupe, "1", { expirationTtl: 400 * 86400 });
+  const t = await topupRead(env, id);
+  const now = new Date();
+  const exp = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + TOPUP_MONTHS, now.getUTCDate())).toISOString();
+  t.grants.push({ kind: got.kind, n: got.n, left: got.n, at: now.toISOString(), exp, order: order || undefined, product: String(b.product || b.product_name || b.plan || "").slice(0, 80) });
+  // Keep the record small: drop grants that are used up or expired over a month ago.
+  const cutoff = new Date(Date.now() - 31 * 86400000).toISOString();
+  t.grants = t.grants.filter((g) => g.left > 0 ? g.exp > cutoff : g.at > cutoff).slice(-50);
+  t.updated = now.toISOString();
+  await env.USAGE.put("topup:" + id, JSON.stringify(t));
+  return json({ ok: true, id, added: got, balance: { pd: topupLeft(t, "pd"), xray: topupLeft(t, "xray") } }, 200, cors);
+}
+
 async function saveMember(env, rec) {
   const old = await getMember(env, rec.id);
   const m = { ...(old || {}), ...Object.fromEntries(Object.entries(rec).filter(([, v]) => v !== undefined && v !== "")) };
@@ -3735,17 +3859,30 @@ async function handleGhlHook(request, env, cors) {
   if (!sameKey(request.headers.get("X-VS-Secret") || "", env.GHL_WEBHOOK_SECRET)) return json({ error: "Not allowed." }, 401, cors);
   let b;
   try { b = await request.json(); } catch (e) { return json({ error: "Invalid request." }, 400, cors); }
+  if (topupFrom(b.product || b.plan, b.quantity)) return addTopup(env, b, cors);
   const id = String(b.contact_id || b.contactId || "").trim();
   if (!/^[A-Za-z0-9_-]{6,60}$/.test(id)) return json({ error: "Invalid contact id." }, 400, cors);
   const old = await getMember(env, id);
   const plan = planFrom(b.plan) || (old && old.plan) || "";
   if (!plan) return json({ error: "Unknown plan." }, 400, cors);
   const status = String(b.status || (old ? old.status : "active")).toLowerCase().trim().replace(/[\s-]+/g, "_").slice(0, 30);
+  // After an upgrade the member briefly has two subscriptions. News about the OLD one (its
+  // cancellation, or a renewal before it is cancelled) must not switch them off or back down.
+  const incoming = planFrom(b.plan);
+  const rank = (x) => PLAN_ORDER.indexOf(x);
+  if (old && old.active && incoming && incoming !== old.plan) {
+    const recentUpgrade = old.upgradedAt && Date.now() - Date.parse(old.upgradedAt) < 40 * 86400000;
+    if (!statusOn(status) || (recentUpgrade && rank(incoming) < rank(old.plan))) {
+      return json({ ok: true, ignored: "older plan", member: memberView(old) }, 200, cors);
+    }
+  }
+  const upgraded = !!(old && old.active && incoming && rank(incoming) > rank(old.plan) && statusOn(status));
   const m = await saveMember(env, {
     id, plan, status,
     billing: b.plan ? (/\b(annual|annually|yearly|year)\b/i.test(String(b.plan)) ? "annual" : "monthly") : undefined,
     email: cleanEmail(b.email) || undefined,
     name: String(b.first_name || b.name || "").slice(0, 60) || undefined,
+    ...(upgraded ? { upgradedAt: new Date().toISOString(), previousPlan: old.plan } : {}),
   });
   // First time we see an active member with no password: email the "Create your account" link (once).
   let setupSent = false;
@@ -3853,6 +3990,8 @@ async function handleAuth(request, env, url, cors, ctx) {
       ok: true,
       member: m ? memberView(m) : { id: who.id, name: "", plan: "", planName: "", status: "active", active: true },
       allowances: p ? allowancesFor(p, await bonusFor(env, who.id)) : null,
+      topups: await topupBalance(env, who.id),
+      upgrade: nextPlan(m),
       used: { ...(SHARED ? { valuations: parseInt(pdUsed || "0", 10) + parseInt(aiUsed || "0", 10) } : {}), pd: parseInt(pdUsed || "0", 10), ai: parseInt(aiUsed || "0", 10) },
       resets: pdResetDate(),
     };
