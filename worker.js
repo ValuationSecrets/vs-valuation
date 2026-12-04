@@ -90,7 +90,7 @@ export default {
       if (!originOk) return json({ error: "This website is not allowed to send X-Ray requests." }, 403, cors);
       return handleXray(request, env, url, cors);
     }
-    if (request.method === "GET" && (url.pathname === "/avm-test" || url.pathname === "/avm-test/summary" || url.pathname === "/avm-test/repeat" || url.pathname === "/avm-test/vs-pd" || url.pathname === "/avm-test/h2h" || url.pathname === "/avm-test/db" || url.pathname === "/avm-test/national")) {
+    if (request.method === "GET" && (url.pathname === "/avm-test" || url.pathname === "/avm-test/summary" || url.pathname === "/avm-test/repeat" || url.pathname === "/avm-test/vs-pd" || url.pathname === "/avm-test/h2h" || url.pathname === "/avm-test/db" || url.pathname === "/avm-test/national" || url.pathname === "/avm-test/live")) {
       if (env.AVM_TEST_OPEN !== "1" || !env.USAGE) return json({ error: "Not found" }, 404, cors);
       return handleAvmTest(env, url, cors);
     }
@@ -2887,6 +2887,90 @@ async function handleAvmTest(env, url, cors) {
       const byConf = {};
       for (const r of rows) if (r.confidence) (byConf[r.confidence] = byConf[r.confidence] || []).push(r);
       return json({ tuning, areas, overall: avmSummary(rows), byConfidence: Object.fromEntries(Object.entries(byConf).map(([k, v]) => [k, avmSummary(v)])), rows: url.searchParams.get("rows") === "1" ? rows.map((r) => ({ type: r.type, error: r.error, confidence: r.confidence, source: r.source })) : undefined, byType: Object.fromEntries(Object.entries(byType).map(([k, v]) => [k, avmSummary(v)])) }, 200, cors);
+    }
+    if (url.pathname === "/avm-test/live") {
+      // Fresh head-to-head on homes sold STC now (4 Dec 2026): today's asking price from PropertyData's
+      // listings, the exact home found by matching the listing's floor area to an energy certificate in
+      // its postcode (only when exactly one matches), then our figure (with and without the asking price)
+      // and PropertyData's. Kept in KV (avmlive:) so the final Land Registry price can be scored later.
+      // ?postcode=PC&n=4 (about 1 credit for listings + 1 per home, more for a new area). ?list=1 shows all kept.
+      if (url.searchParams.get("list") === "1") {
+        const out = [];
+        let cursor;
+        do {
+          const page = await env.USAGE.list({ prefix: "avmlive:", cursor, limit: 1000 });
+          for (const k of page.keys) { const v = JSON.parse(await env.USAGE.get(k.name) || "null"); if (v) out.push(v); }
+          cursor = page.list_complete ? null : page.cursor;
+        } while (cursor);
+        return json({ rows: out }, 200, cors);
+      }
+      const pc = pdPostcode(url.searchParams.get("postcode"));
+      if (!pc) return json({ error: "Please give a full postcode." }, 400, cors);
+      const n = Math.min(8, Math.max(1, parseInt(url.searchParams.get("n") || "4", 10) || 4));
+      const d = await pdGet(env, "prices-per-sqf", { postcode: pc, points: "60" });
+      const raw = (d.data && d.data.raw_data) || [];
+      try { await avmForwardKeep(env, pc, raw); } catch (e) {}
+      const token = env.EPC_API_TOKEN || env.EPC_API_KEY;
+      const auth = { Accept: "application/json", Authorization: "Bearer " + token };
+      const rows = [], skipped = [];
+      for (const r of raw.filter((x) => Number(x.sstc) === 1 && Number(x.sqf) >= 300 && avmType(x.type))) {
+        if (rows.length >= n) break;
+        const lpc = avmPostcodeOf(r.address);
+        const street = avmStreetKey(String(r.address).split(",")[0]);
+        if (!lpc) { skipped.push({ address: r.address, why: "no postcode" }); continue; }
+        let certs = [];
+        try {
+          const res = await fetch(`${EPC_BASE}/api/domestic/search?postcode=${encodeURIComponent(lpc)}&page_size=500`, { headers: auth });
+          if (res.ok) certs = ((await res.json()) || {}).data || [];
+        } catch (e) {}
+        // Newest certificate per address, with its floor area (from the search row or the certificate).
+        const byAddr = new Map();
+        for (const c of certs) {
+          const address = [c.addressLine1, c.addressLine2, c.addressLine3, c.addressLine4].filter(Boolean).join(", ").trim();
+          if (!address || !c.certificateNumber) continue;
+          if (street && avmStreetKey(address + ", " + lpc) !== street && !address.toLowerCase().includes(street)) continue;
+          const k = normAddr(address), prev = byAddr.get(k);
+          if (prev && String(prev.date) >= String(c.registrationDate || "")) continue;
+          const area = Number(epcFind(c, ["total_floor_area", "totalFloorArea"]));
+          byAddr.set(k, { address, cert: String(c.certificateNumber), date: c.registrationDate || "", sqft: area > 0 ? Math.round(area * 10.7639) : null });
+        }
+        const cands = [];
+        for (const h of byAddr.values()) {
+          let facts = null;
+          if (!h.sqft || Math.abs(h.sqft - Number(r.sqf)) <= 15) {
+            try {
+              const res = await fetch(`${EPC_BASE}/api/certificate?certificate_number=${encodeURIComponent(h.cert)}`, { headers: auth });
+              if (res.ok) { const doc = ((await res.json()) || {}).data; if (doc) facts = epcFacts(doc); }
+            } catch (e) {}
+            const sq = (facts && facts.floorAreaSqft) || h.sqft;
+            if (sq && Math.abs(sq - Number(r.sqf)) <= 6) cands.push({ ...h, sqft: sq, facts });
+          }
+        }
+        if (cands.length !== 1) { skipped.push({ address: r.address, sqft: r.sqf, why: cands.length ? "several homes match" : "no certificate match" }); continue; }
+        const home = cands[0];
+        const type = avmType(r.type);
+        const fullAddress = home.address + ", " + lpc;
+        const ageBand = (home.facts && home.facts.constructionDate) || "1914_2000";
+        const p = { postcode: lpc, property_type: type, construction_date: ageBand, internal_area: home.sqft, bedrooms: Math.min(5, Math.max(1, Number(r.bedrooms) || 3)), bathrooms: 1, finish_quality: "average", outdoor_space: type === "flat" ? "none" : "garden", off_street_parking: 0 };
+        let pdv = null;
+        try {
+          const v = await pdGet(env, "valuation-sale", { ...p, internal_area: String(p.internal_area), bedrooms: String(p.bedrooms), bathrooms: "1", off_street_parking: "0" });
+          pdv = Math.round(Number((v.result || {}).estimate) || 0) || null;
+        } catch (e) {}
+        let a = null;
+        try { a = await avmForProperty(env, lpc, p, pdv, home.address, null); } catch (e) {}
+        const withAsk = a && a.ok ? avmAskingBlend(a, Number(r.price)) : null;
+        const row = {
+          id: String(r.url || "").split("/").slice(-2).join(":"), at: new Date().toISOString().slice(0, 10), area: pc,
+          address: fullAddress, listing: r.address, portal: r.portal, type, sqft: home.sqft, bedrooms: Number(r.bedrooms) || null, age: ageBand, daysOnMarket: Number(r.days_on_market) || null,
+          asking: Number(r.price), ours: a && a.ok ? a.asIsValue : null, oursConfidence: a && a.ok ? a.confidence : null,
+          oursWithAsking: withAsk ? withAsk.asIsValue : null, propertyData: pdv, hometrack: null, soldPrice: null,
+          disagreement: a && a.evidence && a.evidence.disagreement ? a.evidence.disagreement : null,
+        };
+        await env.USAGE.put("avmlive:" + row.id, JSON.stringify(row), { expirationTtl: 60 * 60 * 24 * 400 });
+        rows.push(row);
+      }
+      return json({ postcode: pc, listings: raw.length, sstc: raw.filter((x) => Number(x.sstc) === 1).length, rows, skipped }, 200, cors);
     }
     if (url.pathname === "/avm-test/national") {
       // ?seed=PC        queue an area for the national model (postcodes.io + 1 PropertyData credit)
