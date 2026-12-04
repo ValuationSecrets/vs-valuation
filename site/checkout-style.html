@@ -16,7 +16,7 @@
   --of-input-bg:var(--vs-field)!important;--of-input-padding:12px 14px!important}
 .order-form__prod-radio:checked{background-color:var(--vs-t)!important;border-color:var(--vs-t)!important}
 .order-form__prod-radio{border-radius:6px!important}
-body,.hl_page-preview--content{background:linear-gradient(180deg,var(--vs-td) 0,var(--vs-td) 260px,#F2F6F7 260px)!important}
+body:has(.c-order-form),body:has(.c-order-form) .hl_page-preview--content{background:linear-gradient(180deg,var(--vs-td) 0,var(--vs-td) 260px,#F2F6F7 260px)!important}
 .c-order-form,.c-order-form *{font-family:var(--vs-font)!important}
 .c-order-form{max-width:760px!important;margin:0 auto!important}
 .order-form__surface{background:#fff!important;border:0!important;border-radius:20px!important;
@@ -92,7 +92,7 @@ body,.hl_page-preview--content{background:linear-gradient(180deg,var(--vs-td) 0,
 .c-order-form input[type=checkbox],.c-order-form input[type=radio]{accent-color:var(--vs-t)}
 /* phones and tablets */
 @media(max-width:640px){
-  body,.hl_page-preview--content{background:linear-gradient(180deg,var(--vs-td) 0,var(--vs-td) 160px,#F2F6F7 160px)!important}
+  body:has(.c-order-form),body:has(.c-order-form) .hl_page-preview--content{background:linear-gradient(180deg,var(--vs-td) 0,var(--vs-td) 160px,#F2F6F7 160px)!important}
   .order-form__surface{border-radius:16px!important}
   .order-form__field-grid{grid-template-columns:1fr!important}
   .order-form__field{grid-column:1/-1!important;width:100%!important}
