@@ -106,7 +106,7 @@ export default {
       const req = new Request(url.origin + "/pd/value", { method: "POST", headers: { "content-type": "application/json" }, body });
       return handlePd(req, env, new URL(url.origin + "/pd/value"), cors, ctx, "avmtest-runner");
     }
-    if (request.method === "GET" && (url.pathname === "/avm-test" || url.pathname === "/avm-test/summary" || url.pathname === "/avm-test/repeat" || url.pathname === "/avm-test/vs-pd" || url.pathname === "/avm-test/h2h" || url.pathname === "/avm-test/db" || url.pathname === "/avm-test/national" || url.pathname === "/avm-test/live" || url.pathname === "/avm-test/epcfacts")) {
+    if (request.method === "GET" && (url.pathname === "/avm-test" || url.pathname === "/avm-test/summary" || url.pathname === "/avm-test/repeat" || url.pathname === "/avm-test/vs-pd" || url.pathname === "/avm-test/h2h" || url.pathname === "/avm-test/db" || url.pathname === "/avm-test/national" || url.pathname === "/avm-test/live" || url.pathname === "/avm-test/epcfacts" || url.pathname === "/avm-test/dbprio")) {
       if (env.AVM_TEST_OPEN !== "1" || !env.USAGE) return json({ error: "Not found" }, 404, cors);
       return handleAvmTest(env, url, cors);
     }
@@ -3687,6 +3687,13 @@ async function handleAvmTest(env, url, cors) {
   try {
     const num = (k) => { const x = parseFloat(url.searchParams.get(k)); return isFinite(x) ? x : undefined; };
     const tuning = { beta: num("beta"), dist: num("dist"), recency: num("recency"), calibration: num("cal"), v2: url.searchParams.get("v2") === "1" || undefined, distScale: num("ds"), streetBonus: num("street"), postcodeBonus: num("pcb"), streetWeight: num("sw"), streetMonths: num("sm"), streetStrongWeight: num("swx"), streetStrongGap: num("sdx"), streetStrongN: num("snx"), streetConf: url.searchParams.get("sc") === "1" || undefined, tierMin: num("tier"), maxMonths: num("maxm"), recencyV2: num("rec2"), eraWeight: num("eraw"), era: url.searchParams.get("era") === "1" || undefined };
+    if (url.pathname === "/avm-test/dbprio") {
+      // Move one area a member has valued to the front of the sales database queue (4 Dec 2026).
+      const pc = pdPostcode(url.searchParams.get("pc") || "");
+      if (!pc) return json({ error: "postcode" }, 400, cors);
+      await avmDbEnqueue(env, pc);
+      return json({ queued: pc }, 200, cors);
+    }
     if (url.pathname === "/avm-test/epcfacts") {
       // Test only (4 Dec 2026, Vincent: match comparables by build era and form). For one built area, fetch the
       // energy certificate of every home in its sales database (45 per call) and keep era and form per sale
