@@ -4573,7 +4573,7 @@ async function reportSig(env, rid) {
 export function reportRecord(out, rid, member, at) {
   const a = out.avm && out.avm.ok ? out.avm : null;
   const ev = (a && a.evidence) || {};
-  const comps = ((a && a.comparables) || out.comparables || []).slice(0, 12).map((c) => ({
+  const comps = (out.sales || (a && a.comparables) || out.comparables || []).slice(0, 12).map((c) => ({
     address: c.address ? String(c.address).slice(0, 120) : null, date: c.date || null, price: c.price || null,
     sqft: c.sqft || null, psf: c.psf || (c.price && c.sqft ? Math.round(c.price / c.sqft) : null),
     band: c.band || null, miles: c.miles === null || c.miles === undefined ? null : Number(c.miles),
@@ -4586,6 +4586,7 @@ export function reportRecord(out, rid, member, at) {
     refinanceValue: out.refinanceConfidence ? out.refinanceValue : null, refinanceConfidence: out.refinanceConfidence || null,
     resaleValue: out.resaleValue || null, resaleConfidence: out.resaleConfidence || null,
     comps, asking,
+    reasons: (out.confidenceReasons || (a && a.reasons) || []).filter((x) => typeof x === "string").slice(0, 6).map((x) => x.slice(0, 300)),
     psfQuartiles: ev.psfQuartiles || null, sales: ev.comparables || comps.length,
     growth12m: ev.resaleMarket && ev.resaleMarket.growth12m !== undefined ? ev.resaleMarket.growth12m : null,
   };
@@ -4838,12 +4839,24 @@ export function reportPdf(r) {
   d.y += bh + 12;
   d.y = d.para("Use these figures in your deal unless you have stronger evidence, such as a recent sale of a similar refurbished home nearby. Your refinance value (GDV) is deliberately cautious: it is based on the lower end of what similar refreshed homes nearby have sold for.", L, d.y + 8, W, { size: 9, col: RP_C.grey, lh: 12.5 }) + 14;
 
+  // Why this confidence (plain sentences from the model)
+  if (r.reasons && r.reasons.length) {
+    heading("Why this confidence");
+    for (const t of r.reasons) {
+      const lines = rpWrap(t, "F1", 9, W - 14);
+      need(lines.length * 12.5 + 4);
+      d.fill(L + 2, d.y + 4, 4, 4, RP_C.olive);
+      d.y = d.para(t, L + 14, d.y + 9, W - 14, { size: 9, lh: 12.5 }) + 4;
+    }
+    d.y += 10;
+  }
+
   // Comparable sales
   heading("Comparable sales used");
   d.y = d.para("Completed sales from HM Land Registry, matched to floor areas from energy certificates. The sales that count most are listed first: similar homes, nearby and recent. The condition band shows where each sale sits among local sales by price per sq ft.", L, d.y, W, { size: 8.8, col: RP_C.grey, lh: 12 }) + 8;
   const cols = [
-    { t: "Address", w: 158 }, { t: "Sold", w: 50 }, { t: "Price", w: 62, r: 1 }, { t: "Floor area", w: 60, r: 1 },
-    { t: "£ per sq ft", w: 56, r: 1 }, { t: "Condition band", w: 74, l: 12 }, { t: "Distance", w: 49, r: 1 },
+    { t: "Address", w: 158 }, { t: "Floor area", w: 58, r: 1 }, { t: "£ per sq ft", w: 56, r: 1 }, { t: "Distance", w: 54, r: 1 },
+    { t: "Price", w: 64, r: 1 }, { t: "Sold", w: 50, l: 10 }, { t: "Condition band", w: 69, l: 4 },
   ];
   const tableHead = () => {
     d.fill(L, d.y, W, 18, RP_C.teal);
@@ -4860,8 +4873,8 @@ export function reportPdf(r) {
       if (d.y + 17 > 770) { d.page(); header(false); tableHead(); }
       if (i % 2) d.fill(L, d.y, W, 17, RP_C.tint);
       const cells = [
-        c.address || "Nearby sale", rpDate(c.date), rpMoney(c.price), c.sqft ? Math.round(c.sqft).toLocaleString("en-GB") + " sq ft" : "-",
-        c.psf ? rpMoney(c.psf) : "-", RP_BAND[c.band] || "-", c.miles === null || !isFinite(c.miles) ? "-" : (c.miles < 0.1 ? "<0.1" : c.miles.toFixed(1)) + " miles",
+        c.address || "Nearby sale", c.sqft ? Math.round(c.sqft).toLocaleString("en-GB") + " sq ft" : "-", c.psf ? rpMoney(c.psf) : "-",
+        c.miles === null || !isFinite(c.miles) ? "-" : (c.miles < 0.1 ? "<0.1" : c.miles.toFixed(1)) + " miles", rpMoney(c.price), rpDate(c.date), RP_BAND[c.band] || "-",
       ];
       let x = L + 6;
       cells.forEach((v, j) => {

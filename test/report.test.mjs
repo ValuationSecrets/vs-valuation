@@ -5,7 +5,7 @@ import { reportPdf, reportRecord, reportEmailHtml } from "../worker.js";
 const out = {
   postcode: "LS6 3HN", address: "10 Bennett Road",
   details: { property_type: "terraced_house", construction_date: "pre_1914", internal_area: 1604, bedrooms: 4, bathrooms: 2, finish_quality: "average", outdoor_space: "garden", off_street_parking: 1 },
-  saleValue: 395000, confidence: "medium", refinanceValue: 430000, refinanceConfidence: "high", resaleValue: 445000, resaleConfidence: "low",
+  saleValue: 395000, confidence: "medium", confidenceReasons: ["22 similar sales nearby, most within 0.4 miles; prices vary widely."], refinanceValue: 430000, refinanceConfidence: "high", resaleValue: 445000, resaleConfidence: "low",
   avm: { ok: true, comparables: [{ address: "14 Bennett Road (Smith's) \\ test", date: "2025-03-01", price: 280000, sqft: 1000, miles: 0.2, psf: 280, band: "refreshed" }], evidence: { comparables: 40, psfQuartiles: [250, 300] } },
 };
 
@@ -36,6 +36,7 @@ test("report PDF is a valid PDF with a correct cross-reference table", () => {
   assert.ok(s.includes("\\(Smith's\\)"), "brackets escaped");
   assert.ok(s.includes("\xA3395,000"), "pound sign in WinAnsi");
   assert.ok(s.includes("not a RICS valuation"));
+  assert.ok(s.includes("Why this confidence") && s.includes("22 similar sales nearby"));
   assert.ok(s.includes("needs work under \xA3250 per sq ft"));
   for (const bad of [/claude/i, /anthropic/i, /hometrack/i, /auction/i, /\bEIG\b/, /—/]) assert.ok(!bad.test(s), String(bad));
 });
