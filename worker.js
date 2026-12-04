@@ -1474,6 +1474,8 @@ function pdPostcode(s) {
 }
 function pdDistrict(pc) { return String(pc || "").split(" ")[0]; }
 async function pdLimit(env, id) {
+  // The test runner (/avm-test/value, AVM_TEST_OPEN only) never uses a member's allowance (4 Dec 2026).
+  if (id === "avmtest-runner") return parseInt(env.AVM_TEST_RUNS || "40", 10);
   const own = parseInt((await env.USAGE.get("pdlimit:" + id)) || "", 10);
   if (own >= 0) return own;
   const plan = await planLimit(env, id, "pd");
