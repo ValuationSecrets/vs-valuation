@@ -1688,6 +1688,7 @@ async function handlePd(request, env, url, cors) {
           }
         } catch (e) { console.error("avm failed", e && e.message); }
       }
+      avmGdvFloor(out);
       if (!repeat) {
         const item = { key: cacheKey, at: new Date().toISOString(), postcode: pc, address, saleValue: out.saleValue, refinanceValue: out.refinanceValue, low, high };
         await env.USAGE.put("pdrecent:" + id, JSON.stringify([item, ...recent.filter((r) => r.key !== cacheKey)].slice(0, 50)));
@@ -2886,6 +2887,16 @@ export function avmApplyV2(a, v1Mid, w, type) {
 // apart) is more likely a typo or a different home, so it is only flagged, not used.
 export const AVM_ASK_RATIO = 0.97;
 export const AVM_ASK_WEIGHT = { high: 0.4, medium: 0.5, low: 0.65 };
+// GDV is never shown below the value today (Vincent, 4 Dec 2026): our GDV is deliberately cautious (lower end of
+// refreshed sales), so for a home already in good order it could come out under its current value. A cosmetic
+// refresh can't make a home worth less, so the refinance value is lifted to the value today in that case.
+export function avmGdvFloor(out) {
+  if (out && out.refinanceConfidence && out.saleValue > 0 && out.refinanceValue < out.saleValue) {
+    out.refinanceValueBeforeFloor = out.refinanceValue;
+    out.refinanceValue = out.saleValue;
+  }
+  return out;
+}
 export function avmAskingBlend(a, askingPrice, opts = {}) {
   if (!a || !a.ok || !(askingPrice > 0) || !(a.asIsValue > 0)) return a;
   const ratio = opts.ratio || AVM_ASK_RATIO;
