@@ -1485,6 +1485,69 @@ async function pdLimit(env, id) {
   if (plan !== null) return plan;
   return parseInt(env.PD_MONTHLY_LIMIT || "2", 10) + (await promoFor(env, await getMember(env, id))).pd;
 }
+// Saved Properties (4 Dec 2026). Each member's valuations live in pdrecent:<id>, newest first (up to SAVED_MAX).
+// Every plan sees its list and reports. Notes, deal stage and star are for Pro, Investor and Partner (saved deals).
+const SAVED_MAX = 200;
+export const SAVED_STAGES = ["", "watching", "viewing", "offer", "agreed", "bought", "passed"];
+export function savedItem(key, pc, address, out, low, high) {
+  const d = out.details || {};
+  const a = out.avm && out.avm.ok ? out.avm : null;
+  const ev = (a && a.evidence) || {};
+  const asking = out.askingPrice || (ev.asking && ev.asking.price) || null;
+  return {
+    key, at: new Date().toISOString(), postcode: pc, address,
+    saleValue: out.saleValue || null, confidence: out.confidence || null,
+    refinanceValue: out.refinanceValue || null, refinanceConfidence: out.refinanceConfidence || null,
+    resaleValue: out.resaleValue || null, resaleConfidence: out.resaleConfidence || null,
+    low, high, asking: asking ? Math.round(asking) : null,
+    type: d.property_type || null, beds: d.bedrooms ?? null, sqft: d.internal_area || null, finish: d.finish_quality || null,
+    tenure: out.tenure && out.tenure.tenure ? out.tenure.tenure : null,
+    report: out.report && out.report.id ? out.report.id : null,
+  };
+}
+export function savedDealsOn(m, today) {
+  const p = papNow(m, today);
+  if (!p) return false;
+  if (String(p.status || "").toLowerCase().startsWith("trial")) return false;
+  return ["pro", "investor", "partner"].includes(p.plan);
+}
+async function savedRoute(request, env, url, cors, id) {
+  const m = await getMember(env, id);
+  const deals = savedDealsOn(m);
+  if (request.method === "GET") {
+    const list = await pdRecent(env, id);
+    const items = await Promise.all(list.map(async (r) => {
+      const o = { ...r };
+      delete o.report;
+      if (r.report && /^[a-f0-9]{20}$/.test(r.report) && env.MEMBER_SECRET) {
+        const u = `${url.origin}/report/${r.report}.pdf?k=${await reportSig(env, r.report)}`;
+        o.reportUrl = u; o.downloadUrl = u + "&dl=1";
+      }
+      return o;
+    }));
+    return json({ items, deals, max: SAVED_MAX, stages: SAVED_STAGES }, 200, cors);
+  }
+  if (request.method !== "POST") return json({ error: "Not found" }, 404, cors);
+  let b = {};
+  try { b = await request.json(); } catch (e) { return json({ error: "Please try again." }, 400, cors); }
+  const key = String(b.key || "");
+  const list = await pdRecent(env, id);
+  const i = list.findIndex((r) => r.key === key);
+  if (i < 0) return json({ error: "That property is no longer on your list." }, 404, cors);
+  if (b.remove === true) {
+    list.splice(i, 1);
+    await env.USAGE.put("pdrecent:" + id, JSON.stringify(list));
+    return json({ ok: true, removed: key }, 200, cors);
+  }
+  if (!deals) return json({ error: "Notes and deal stages come with Pro, Investor and Partner.", upgrade: true }, 403, cors);
+  const r = { ...list[i] };
+  if (b.note !== undefined) r.note = String(b.note || "").replace(/[<>]/g, "").slice(0, 1000);
+  if (b.stage !== undefined) { const st = String(b.stage || ""); if (!SAVED_STAGES.includes(st)) return json({ error: "Please pick a stage from the list." }, 400, cors); r.stage = st; }
+  if (b.star !== undefined) r.star = b.star === true;
+  list[i] = r;
+  await env.USAGE.put("pdrecent:" + id, JSON.stringify(list));
+  return json({ ok: true, item: { key: r.key, note: r.note || "", stage: r.stage || "", star: !!r.star } }, 200, cors);
+}
 async function pdRecent(env, id) {
   try { return JSON.parse((await env.USAGE.get("pdrecent:" + id)) || "[]"); } catch (e) { return []; }
 }
@@ -1738,6 +1801,7 @@ async function handlePd(request, env, url, cors, ctx, testId) {
   if (!who.ok) return json({ error: who.error }, who.status, cors);
   const id = who.id;
   try {
+    if (url.pathname === "/pd/saved") return savedRoute(request, env, url, cors, id);
     if (request.method === "GET" && url.pathname === "/pd/status") {
       const month = pdMonth();
       const limit = await pdLimit(env, id);
@@ -2006,13 +2070,19 @@ async function handlePd(request, env, url, cors, ctx, testId) {
       let photoSurvey = null;
       if (lr) { out.photoRead = { finish: lr.finish, minutesAgo: Math.round((Date.now() - lr.at) / 60000) }; photoSurvey = { modelCond: lr.modelCond ?? null, surveyCond: lr.surveyCond ?? null, source: lr.surveySource || null, rooms: lr.rooms || null, check: photoCrossCheck(out.saleValue, out.refinanceValue, lr.cosmetic, lr.contingency ?? 0.1) }; }
       if (env.AVM_EXPLAIN === "1") { try { out.explain = avmExplain(out); } catch (e) {} }
-      if (!repeat && id !== "avmtest-runner") {
-        const item = { key: cacheKey, at: new Date().toISOString(), postcode: pc, address, saleValue: out.saleValue, refinanceValue: out.refinanceValue, low, high };
-        await env.USAGE.put("pdrecent:" + id, JSON.stringify([item, ...recent.filter((r) => r.key !== cacheKey)].slice(0, 50)));
-        await logValuation(env, id, item, out, photoSurvey);
-      }
       // Downloadable PDF report with the comparable sales, also emailed to the member (REPORT_EMAIL).
       if (id !== "avmtest-runner") try { out.report = await reportForValuation(env, ctx, url.origin, id, cacheKey, out); } catch (e) { console.error("report failed", e && e.message); }
+      // Saved Properties (4 Dec 2026): every valuation is kept on the member's list with its report.
+      if (id !== "avmtest-runner") {
+        const item = savedItem(cacheKey, pc, address, out, low, high);
+        if (!repeat) {
+          await env.USAGE.put("pdrecent:" + id, JSON.stringify([item, ...recent.filter((r) => r.key !== cacheKey)].slice(0, SAVED_MAX)));
+          await logValuation(env, id, item, out, photoSurvey);
+        } else {
+          const keep = { at: repeat.at, note: repeat.note, stage: repeat.stage, star: repeat.star };
+          await env.USAGE.put("pdrecent:" + id, JSON.stringify(recent.map((r) => (r.key === cacheKey ? { ...item, ...keep } : r))));
+        }
+      }
       return json(out, 200, cors);
     }
     return json({ error: "Not found" }, 404, cors);
