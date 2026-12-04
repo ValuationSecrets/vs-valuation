@@ -1,0 +1,60 @@
+<!-- VS add-on: Training progress per member (marker __vsTrainSync). Keeps lesson ticks on the server so they follow the member to any device, and clears one member's saved calculator inputs when they sign out or another member signs in. -->
+<script>
+(function(){
+  if(window.__vsTrainSync)return; window.__vsTrainSync=1;
+  var WORKER="https://vs-valuation.still-bonus-0cfa.workers.dev";
+  var KEY='vsTrainingDone', OWNER='vsTrainingFor';
+  var S=window.Storage&&Storage.prototype; if(!S)return;
+  var rawSet=S.setItem, rawGet=S.getItem, rawDel=S.removeItem;
+  function get(k){try{return rawGet.call(localStorage,k)}catch(e){return null}}
+  function set(k,v){try{rawSet.call(localStorage,k,v)}catch(e){}}
+  function del(k){try{rawDel.call(localStorage,k)}catch(e){}}
+  function tok(){return get('vsTok')||''}
+  function who(){var t=tok();return t?t.split('.')[0]:''}
+  function done(){try{return JSON.parse(get(KEY)||'{}')||{}}catch(e){return {}}}
+  function same(a,b){var x=Object.keys(a).filter(function(k){return a[k]}).sort(),y=Object.keys(b).filter(function(k){return b[k]}).sort();return x.join('|')===y.join('|')}
+  function rerender(){if(/^#levelup/.test(location.hash)){try{window.dispatchEvent(new HashChangeEvent('hashchange'))}catch(e){}}}
+
+  var timer=null, ready=false, dirty=false;
+  function save(){
+    if(!tok())return;
+    if(!ready){dirty=true;return}
+    clearTimeout(timer);
+    timer=setTimeout(function(){
+      fetch(WORKER+'/auth/progress',{method:'POST',headers:{'Content-Type':'application/json','X-Member-Token':tok()},body:JSON.stringify({done:done()}),keepalive:true}).catch(function(){});
+    },800);
+  }
+  // Watch the training page's own saves, and clear ticks when someone signs out.
+  S.setItem=function(k,v){rawSet.apply(this,arguments);if(this===localStorage&&k===KEY)save()};
+  // Calculator inputs (Deal Stacker, Mortgage, HMO, Commercial, Renovation) belong to whoever is signed in.
+  function clearMine(){
+    var n=0;del(KEY);del(OWNER);del('vsLessonsDone');
+    try{Object.keys(localStorage).forEach(function(k){if(/^vs(ds|mort|reno|com|hmo)-/.test(k)){del(k);n++}})}catch(e){}
+    try{sessionStorage.removeItem('vsXrayProperty')}catch(e){}
+    return n;
+  }
+  S.removeItem=function(k){rawDel.apply(this,arguments);if(this===localStorage&&k==='vsTok')clearMine()};
+
+  function load(){
+    var id=who();
+    if(!id)return;
+    // Ticks left by a different member on this browser are not theirs to see.
+    var owner=get(OWNER);
+    if(owner&&owner!==id){
+      // The calculators may already show the last member's inputs, so reload once without them.
+      if(clearMine()>0){try{if(!sessionStorage.getItem('vsClrOnce')){sessionStorage.setItem('vsClrOnce','1');location.reload();return}}catch(e){}}
+      rerender();
+    }
+    fetch(WORKER+'/auth/progress',{headers:{'X-Member-Token':tok()}}).then(function(r){return r.ok?r.json():null}).then(function(d){
+      if(!d||!d.done||who()!==id)return;
+      var local=done(), server=d.done;
+      set(OWNER,id);
+      try{sessionStorage.removeItem('vsClrOnce')}catch(e){}
+      ready=true;
+      if(dirty||(!d.at&&Object.keys(local).length&&(!owner||owner===id))){save();return} // first time: keep what this browser already had
+      if(!same(local,server)){set(KEY,JSON.stringify(server));rerender()}
+    }).catch(function(){});
+  }
+  load();
+})();
+</script>

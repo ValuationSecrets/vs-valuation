@@ -1,0 +1,459 @@
+<!-- VS add-on: My Account (marker __vsAccount). Member profile, membership, settings and billing at #account. Reads and writes only the signed-in member's own record via the Worker. -->
+<style id="vs-account-css">
+#v-account{--ac-t:#074F6E;--ac-td:#063F58;--ac-o:#9FA725;--ac-od:#8E9520;--ac-os:#F1F3DA;--ac-ts:#E3EEF2;--ac-fg:#0B2530;--ac-mu:#4D6470;--ac-li:#D5E1E6;--ac-bg:#FFFFFF;--ac-good:#3F7A4E;--ac-warn:#9A6A12;--ac-bad:#A8362A;font-family:system-ui,-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,'Helvetica Neue',Arial,sans-serif;color:var(--ac-fg)}
+#v-account.view.active{display:block}
+#v-account{min-width:0;max-width:100%;width:100%}
+.vac [hidden]{display:none!important}
+.vac{max-width:1080px;margin:0 auto;padding:8px 0 40px}
+.vac *{box-sizing:border-box}
+.vac-hero{display:flex;gap:22px;align-items:center;background:linear-gradient(120deg,var(--ac-td),var(--ac-t));color:#fff;border-radius:18px;padding:24px 26px;position:relative;overflow:hidden}
+.vac-hero:after{content:"";position:absolute;right:-60px;top:-60px;width:220px;height:220px;border-radius:50%;background:rgba(159,167,37,.18)}
+.vac-ring{position:relative;width:96px;height:96px;flex:none}
+.vac-ring svg{position:absolute;inset:0;transform:rotate(-90deg)}
+.vac-av{position:absolute;inset:8px;border-radius:50%;background:var(--ac-o);color:#fff;display:flex;align-items:center;justify-content:center;font-size:28px;font-weight:700;overflow:hidden;letter-spacing:.5px}
+.vac-av img{width:100%;height:100%;object-fit:cover}
+.vac-hero h1{margin:0 0 4px;font-size:26px;line-height:1.15;font-weight:700;color:#fff}
+.vac-hero p{margin:0;color:#D8E9F0;font-size:14px}
+.vac-hero .vac-meta{display:flex;flex-wrap:wrap;gap:8px;margin-top:10px;position:relative;z-index:1}
+.vac-chip{display:inline-flex;align-items:center;gap:6px;padding:4px 10px;border-radius:999px;font-size:12px;font-weight:600;background:rgba(255,255,255,.14);color:#fff}
+.vac-chip.st-active{background:#E4F0E7;color:var(--ac-good)}.vac-chip.st-trial{background:var(--ac-os);color:#5F6416}.vac-chip.st-pending{background:#FBF0DC;color:var(--ac-warn)}.vac-chip.st-cancelled,.vac-chip.st-expired{background:#F8E3E0;color:var(--ac-bad)}
+.vac-comp{margin-left:auto;text-align:right;position:relative;z-index:1}
+.vac-comp b{display:block;font-size:28px}
+.vac-comp span{font-size:12px;color:#D8E9F0}
+.vac-tabs{contain:inline-size;display:flex;gap:6px;margin:18px 0 16px;border-bottom:1px solid var(--ac-li);overflow-x:auto;scrollbar-width:none}
+.vac-tabs button{appearance:none;border:0;background:none;padding:12px 14px;font:inherit;font-size:14px;font-weight:600;color:var(--ac-mu);cursor:pointer;border-bottom:3px solid transparent;white-space:nowrap;transition:color .15s,border-color .15s}
+.vac-tabs button:hover{color:var(--ac-t)}
+.vac-tabs button[aria-selected=true]{color:var(--ac-t);border-bottom-color:var(--ac-o)}
+.vac-pane{display:none;animation:vacIn .25s ease}
+.vac-pane.on{display:block}
+@keyframes vacIn{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}
+.vac-grid{display:grid;grid-template-columns:1fr 1fr;gap:16px}
+.vac-card{background:var(--ac-bg);border:1px solid var(--ac-li);border-radius:16px;padding:20px;transition:box-shadow .2s,transform .2s}
+.vac-card:hover{box-shadow:0 8px 24px rgba(7,79,110,.08)}
+.vac-card.wide{grid-column:1/-1}
+.vac-card h2{display:flex;align-items:center;gap:10px;margin:0 0 4px;font-size:17px;font-weight:700;color:var(--ac-fg)}
+.vac-card h2 .ic{width:32px;height:32px;border-radius:10px;background:var(--ac-ts);color:var(--ac-t);display:flex;align-items:center;justify-content:center;flex:none}
+.vac-card h2 .ic svg{width:18px;height:18px}
+.vac-card .sub{margin:0 0 16px;color:var(--ac-mu);font-size:13px}
+.vac-f{display:grid;grid-template-columns:1fr 1fr;gap:12px 14px}
+.vac-f .full{grid-column:1/-1}
+.vac label{display:block;font-size:12px;font-weight:600;color:var(--ac-mu);margin:0 0 5px}
+.vac input[type=text],.vac input[type=email],.vac input[type=tel],.vac input[type=url],.vac input[type=number],.vac input[type=password],.vac select,.vac textarea{width:100%;font:inherit;font-size:14px;color:var(--ac-fg);background:#fff;border:1px solid #C3D3DA;border-radius:10px;padding:10px 12px;transition:border-color .15s,box-shadow .15s}
+.vac textarea{min-height:96px;resize:vertical}
+.vac input:focus,.vac select:focus,.vac textarea:focus{outline:0;border-color:var(--ac-t);box-shadow:0 0 0 3px rgba(7,79,110,.14)}
+.vac input[readonly]{background:#F3F7F8;color:var(--ac-mu)}
+.vac .hint{font-size:12px;color:var(--ac-mu);margin-top:5px}
+.vac-btn{appearance:none;border:0;border-radius:10px;padding:10px 18px;font:inherit;font-size:14px;font-weight:700;cursor:pointer;background:var(--ac-o);color:#fff;transition:background .15s,transform .1s,box-shadow .15s;display:inline-flex;align-items:center;gap:8px;text-decoration:none}
+.vac-btn:hover{background:var(--ac-od);box-shadow:0 4px 12px rgba(159,167,37,.3)}
+.vac-btn:active{transform:translateY(1px)}
+.vac-btn svg{width:16px;height:16px;flex:none}
+.vac-btn.sec{background:#fff;color:var(--ac-t);border:1px solid var(--ac-t)}
+.vac-btn.sec:hover{background:var(--ac-ts);box-shadow:none}
+.vac-btn.dark{background:var(--ac-t)}.vac-btn.dark:hover{background:var(--ac-td);box-shadow:0 4px 12px rgba(7,79,110,.25)}
+.vac-btn.danger{background:var(--ac-bad)}.vac-btn.danger:hover{background:#8E2B21;box-shadow:none}
+.vac-btn[disabled]{opacity:.55;cursor:default}
+.vac-actions{display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin-top:16px}
+.vac-msg{font-size:13px;font-weight:600}
+.vac-msg.ok{color:var(--ac-good)}.vac-msg.err{color:var(--ac-bad)}
+.vac-photo{display:flex;gap:16px;align-items:center;margin-bottom:16px}
+.vac-photo .vac-av{position:relative;inset:auto;width:84px;height:84px;flex:none;font-size:26px}
+.vac-photo .btns{display:flex;flex-wrap:wrap;gap:8px}
+.vac-pills{display:flex;flex-wrap:wrap;gap:8px}
+.vac-pill{appearance:none;border:1px solid #C3D3DA;background:#fff;color:var(--ac-fg);border-radius:999px;padding:7px 12px;font:inherit;font-size:13px;cursor:pointer;transition:all .15s}
+.vac-pill:hover{border-color:var(--ac-t)}
+.vac-pill[aria-pressed=true]{background:var(--ac-t);border-color:var(--ac-t);color:#fff}
+.vac-sw{display:flex;align-items:flex-start;justify-content:space-between;gap:16px;padding:12px 0;border-top:1px solid #EDF2F4}
+.vac-sw:first-of-type{border-top:0}
+.vac-sw b{display:block;font-size:14px}
+.vac-sw span{display:block;font-size:12px;color:var(--ac-mu);margin-top:2px}
+.vac-tg{position:relative;width:44px;height:26px;flex:none}
+.vac-tg input{opacity:0;width:0;height:0;position:absolute}
+.vac-tg i{position:absolute;inset:0;border-radius:999px;background:#C3D3DA;transition:background .2s;cursor:pointer}
+.vac-tg i:after{content:"";position:absolute;left:3px;top:3px;width:20px;height:20px;border-radius:50%;background:#fff;box-shadow:0 1px 3px rgba(0,0,0,.2);transition:transform .2s}
+.vac-tg input:checked+i{background:var(--ac-o)}
+.vac-tg input:checked+i:after{transform:translateX(18px)}
+.vac-tg input:focus-visible+i{box-shadow:0 0 0 3px rgba(7,79,110,.25)}
+.vac-tg input:disabled+i{opacity:.6;cursor:default}
+.vac-kv{display:grid;grid-template-columns:auto 1fr;gap:10px 18px;font-size:14px;margin:0}
+.vac-kv dt{color:var(--ac-mu)}.vac-kv dd{margin:0;font-weight:600;text-align:right}
+.vac-bar{height:10px;border-radius:999px;background:#E6EEF1;overflow:hidden;margin:8px 0 4px}
+.vac-bar i{display:block;height:100%;background:linear-gradient(90deg,var(--ac-o),#B4BC3A);border-radius:999px;transition:width .6s ease}
+.vac-list{list-style:none;margin:0;padding:0}
+.vac-list li{display:flex;align-items:center;gap:10px;padding:9px 0;border-top:1px solid #EDF2F4;font-size:14px}
+.vac-list li:first-child{border-top:0}
+.vac-list .dot{width:22px;height:22px;border-radius:50%;flex:none;display:flex;align-items:center;justify-content:center;background:#E6EEF1;color:var(--ac-mu)}
+.vac-list .dot.on{background:var(--ac-o);color:#fff}
+.vac-list .dot svg{width:13px;height:13px}
+.vac-list a{color:var(--ac-t);font-weight:600;text-decoration:none}
+.vac-list a:hover{text-decoration:underline}
+.vac-list .when{margin-left:auto;color:var(--ac-mu);font-size:12px;white-space:nowrap}
+.vac-badges{display:grid;grid-template-columns:repeat(auto-fit,minmax(128px,1fr));gap:12px}
+.vac-badge{border:1px solid var(--ac-li);border-radius:14px;padding:14px;text-align:center;transition:transform .2s}
+.vac-badge:hover{transform:translateY(-2px)}
+.vac-badge .b{width:46px;height:46px;margin:0 auto 8px;border-radius:50%;display:flex;align-items:center;justify-content:center;background:#E6EEF1;color:#9AB0BA}
+.vac-badge .b svg{width:22px;height:22px}
+.vac-badge.got .b{background:var(--ac-os);color:var(--ac-od);box-shadow:0 0 0 3px var(--ac-o) inset}
+.vac-badge b{display:block;font-size:13px}
+.vac-badge span{display:block;font-size:12px;color:var(--ac-mu);margin-top:3px}
+.vac-note{background:var(--ac-ts);border-radius:12px;padding:12px 14px;font-size:13px;color:var(--ac-fg)}
+.vac-note.warn{background:#FBF0DC}
+.vac-danger{border-color:#EBC5C0}
+.vac-tw{contain:inline-size;overflow-x:auto}
+.vac-table{width:100%;min-width:460px;border-collapse:collapse;font-size:14px}
+.vac-table th{text-align:left;font-size:12px;color:var(--ac-mu);font-weight:600;padding:8px 6px;border-bottom:1px solid var(--ac-li)}
+.vac-table td{padding:10px 6px;border-bottom:1px solid #EDF2F4}
+.vac-plans{display:grid;grid-template-columns:repeat(auto-fill,minmax(190px,1fr));gap:12px}
+.vac-plan{border:1px solid var(--ac-li);border-radius:14px;padding:16px}
+.vac-plan.cur{border-color:var(--ac-o);box-shadow:0 0 0 2px var(--ac-o) inset}
+.vac-plan h3{margin:0;font-size:16px}
+.vac-plan .pr{font-size:22px;font-weight:700;margin:6px 0}
+.vac-plan .pr small{font-size:12px;color:var(--ac-mu);font-weight:500}
+.vac-plan ul{margin:8px 0 12px;padding-left:18px;font-size:13px;color:var(--ac-mu)}
+.vac-load{padding:40px;text-align:center;color:var(--ac-mu)}
+.host .avatar.vac-link{cursor:pointer;overflow:hidden}
+.host .avatar.vac-link img{width:100%;height:100%;object-fit:cover;border-radius:50%}
+@media (max-width:900px){.vac-grid{grid-template-columns:1fr}.vac-hero{flex-wrap:wrap}.vac-comp{margin-left:0;text-align:left;width:100%}}
+@media (max-width:560px){.vac-f{grid-template-columns:1fr}.vac-hero{padding:20px}.vac-hero h1{font-size:22px}.vac-card{padding:16px}.vac-kv dd{text-align:left}.vac-kv{grid-template-columns:1fr}.vac-photo{flex-wrap:wrap}}
+@media (prefers-reduced-motion:reduce){.vac-pane,.vac-bar i,.vac-badge,.vac-card{animation:none;transition:none}}
+</style>
+<script>
+(function(){
+  if(window.__vsAccount)return; window.__vsAccount=1;
+  var W='https://vs-valuation.still-bonus-0cfa.workers.dev';
+  var CO='https://checkout.valuationsecrets.co.uk/';
+  var LINK={starter:CO+'starter-checkout-page',pro:CO+'pro-checkout',investor:CO+'investor-checkout',partner:CO+'partner-checkout',t1:CO+'topup-1-valuation',t10:CO+'topup-10-valuations'};
+  var PL=[
+    {id:'starter',name:'Starter',price:19,f:['8 valuations a month','All calculators and training','7-day free trial']},
+    {id:'pro',name:'Pro',price:39,f:['25 valuations a month','Saved deals and the Deal Stacker PDF','Everything in Starter']},
+    {id:'investor',name:'Investor',price:97,f:['50 valuations a month','3 Equity X-Rays a month','Everything in Pro']},
+    {id:'partner',name:'Partner',price:197,f:['100 valuations a month','8 white-label Equity X-Rays a month','Your own branding on reports']}
+  ];
+  var INTERESTS=['Buy to let','HMO','Flips','BRRR / refinance','Serviced accommodation','Commercial','Development','Land','Lease options','Deal sourcing'];
+  var PRIV=[['bio','Biography'],['city','City and country'],['company','Company'],['role','Job title'],['website','Website'],['linkedin','LinkedIn'],['years','Years of experience'],['interests','Investment interests'],['expertise','Areas of expertise']];
+  var TABS=[['profile','My Profile'],['membership','My Membership'],['settings','Account Settings'],['billing','Billing']];
+  var I={
+    user:'<path d="M20 21a8 8 0 0 0-16 0"/><circle cx="12" cy="8" r="4"/>',
+    brief:'<rect x="3" y="7" width="18" height="13" rx="2"/><path d="M9 7V5a2 2 0 0 1 2-2h2a2 2 0 0 1 2 2v2M3 13h18"/>',
+    lock:'<rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/>',
+    card:'<rect x="2" y="5" width="20" height="14" rx="2"/><path d="M2 10h20"/>',
+    cap:'<path d="M2 9l10-5 10 5-10 5zM6 11v5c3 2 9 2 12 0v-5"/>',
+    star:'<path d="M12 3l2.7 5.6 6.1.9-4.4 4.3 1 6.1L12 17l-5.4 2.9 1-6.1-4.4-4.3 6.1-.9z"/>',
+    bell:'<path d="M6 8a6 6 0 0 1 12 0c0 7 3 8 3 8H3s3-1 3-8M10 21a2 2 0 0 0 4 0"/>',
+    gear:'<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/>',
+    eye:'<path d="M1 12s4-7 11-7 11 7 11 7-4 7-11 7S1 12 1 12z"/><circle cx="12" cy="12" r="3"/>',
+    check:'<path d="M20 6L9 17l-5-5"/>',
+    trash:'<path d="M3 6h18M8 6V4h8v2M6 6l1 14h10l1-14"/>',
+    award:'<circle cx="12" cy="8" r="6"/><path d="M8.2 13.4L7 22l5-3 5 3-1.2-8.6"/>',
+    chart:'<path d="M3 3v18h18M7 15l4-4 3 3 5-6"/>',
+    out:'<path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4M16 17l5-5-5-5M21 12H9"/>'
+  };
+  function ic(n){return '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'+I[n]+'</svg>'}
+  function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]})}
+  function tok(){try{return localStorage.getItem('vsTok')||''}catch(e){return ''}}
+  function api(path,b,method){
+    return fetch(W+path,{method:method||(b?'POST':'GET'),headers:b?{'Content-Type':'application/json','X-Member-Token':tok()}:{'X-Member-Token':tok()},body:b?JSON.stringify(b):undefined})
+      .then(function(r){return r.json().catch(function(){return {}}).then(function(d){if(!r.ok)throw new Error(d.error||'Something went wrong. Please try again.');return d})});
+  }
+  function fmtDate(s,tz){if(!s)return '';try{return new Date(s).toLocaleDateString('en-GB',{day:'numeric',month:'long',year:'numeric',timeZone:tz||'Europe/London'})}catch(e){return ''}}
+  function ago(s){var d=(Date.now()-new Date(s).getTime())/1000;if(!(d>=0))return '';if(d<3600)return Math.max(1,Math.round(d/60))+' min ago';if(d<86400)return Math.round(d/3600)+' h ago';if(d<86400*30)return Math.round(d/86400)+' days ago';return fmtDate(s)}
+  function gbp(n,c){if(n==null)return '';try{return new Intl.NumberFormat('en-GB',{style:'currency',currency:c||'GBP'}).format(n)}catch(e){return '\u00a3'+n}}
+  function initials(a){var p=a.profile||{};var n=((p.first||'')+' '+(p.last||'')).trim()||a.name||a.email||'';var w=n.split(/\s+/).filter(Boolean);return ((w[0]||'?')[0]+(w.length>1?w[w.length-1][0]:'')).toUpperCase()}
+  function fullName(a){var p=a.profile||{};return ((p.first||'')+' '+(p.last||'')).trim()||a.name||'Member'}
+
+  // Training catalogue, read from the Training page's own list so it always matches what members see.
+  function catalogue(){
+    if(catalogue.c)return catalogue.c;
+    var txt=[].map.call(document.scripts,function(s){return s.text||''}).join('\n');
+    var i=txt.indexOf('var ITEMS=['),out=[],seen={};
+    if(i>=0){var part=txt.slice(i,i+20000),re=/\{id:'([^']+)',k:'(lesson|tutorial)',(?:g:'[^']*',)?t:'((?:[^'\\]|\\.)+)'([^\n]{0,260})/g,m;
+      while((m=re.exec(part))){if(seen[m[1]])continue;seen[m[1]]=1;out.push({id:m[1],k:m[2],t:m[3].replace(/\\'/g,"'"),live:/src:/.test(m[4])&&!/soon\s*:\s*(1|true)/.test(m[4])})}}
+    return (catalogue.c=out);
+  }
+
+  var A=null,ME=null,PROG={done:{},recent:[]},STAT=null,BILL=null,PHOTO=null,tab='profile',pending=null;
+  var sec,root;
+
+  function status(a){
+    var s=(a.status||'').toLowerCase();
+    if(/trial/.test(s))return ['trial','Free trial'];
+    if(a.active)return ['active','Active'];
+    if(/pend|incomplete|unpaid|past/.test(s))return ['pending','Payment pending'];
+    if(/cancel/.test(s))return ['cancelled','Cancelled'];
+    if(s)return ['expired','Expired'];
+    return ['active','Active'];
+  }
+  function plan(a){for(var i=0;i<PL.length;i++)if(PL[i].id===a.plan)return PL[i];return null}
+  function completion(a){
+    var p=a.profile||{};var items=[!!a.hasPhoto,!!p.first,!!p.last,!!p.phone,!!(p.city&&p.country),(p.bio||'').length>=20,!!p.company,!!p.role,!!(p.website||p.linkedin),p.years!=null,(p.interests||[]).length>0,(p.expertise||[]).length>0];
+    var n=items.filter(Boolean).length;return Math.round(n/items.length*100);
+  }
+  function lessons(){var c=catalogue();return {all:c,lessons:c.filter(function(x){return x.k==='lesson'&&x.live}),tutorials:c.filter(function(x){return x.k==='tutorial'&&x.live})}}
+  function doneCount(list){var d=PROG.done||{};return list.filter(function(x){return d[x.id]}).length}
+
+  function avatarHtml(a,big){return PHOTO?'<img src="'+esc(PHOTO)+'" alt="">':esc(initials(a))}
+  function hero(){
+    var a=A,st=status(a),pl=plan(a),pc=completion(a),r=44,c=2*Math.PI*r;
+    var role=[a.profile.role,a.profile.company].filter(Boolean).join(' \u00b7 ');
+    var loc=[a.profile.city,a.profile.country].filter(Boolean).join(', ');
+    return '<div class="vac-hero"><div class="vac-ring" title="Profile '+pc+'% complete"><svg viewBox="0 0 96 96" width="96" height="96"><circle cx="48" cy="48" r="'+r+'" stroke="rgba(255,255,255,.18)" stroke-width="6" fill="none"/><circle cx="48" cy="48" r="'+r+'" stroke="#9FA725" stroke-width="6" fill="none" stroke-linecap="round" stroke-dasharray="'+(c*pc/100).toFixed(1)+' '+c.toFixed(1)+'"/></svg><div class="vac-av">'+avatarHtml(a)+'</div></div>'+
+      '<div style="position:relative;z-index:1"><h1>'+esc(a.profile.display||fullName(a))+'</h1><p>'+esc(role||'Valuation Secrets member')+(loc?' \u00b7 '+esc(loc):'')+'</p>'+
+      '<div class="vac-meta"><span class="vac-chip">'+esc(pl?pl.name:(a.planName||'Free'))+' plan</span><span class="vac-chip st-'+st[0]+'">'+st[1]+'</span>'+(a.memberSince?'<span class="vac-chip">Member since '+esc(fmtDate(a.memberSince,a.prefs.tz).replace(/^\d+ /,''))+'</span>':'')+'</div></div>'+
+      '<div class="vac-comp"><b>'+pc+'%</b><span>profile complete</span></div></div>';
+  }
+  function tabs(){return '<div class="vac-tabs" role="tablist">'+TABS.map(function(t){return '<button type="button" role="tab" data-tab="'+t[0]+'" aria-selected="'+(t[0]===tab)+'">'+t[1]+'</button>'}).join('')+'</div>'}
+  function field(id,label,val,type,extra){return '<div class="'+((extra&&extra.full)?'full':'')+'"><label for="vac-'+id+'">'+label+'</label><input id="vac-'+id+'" type="'+(type||'text')+'" value="'+esc(val==null?'':val)+'"'+((extra&&extra.ro)?' readonly':'')+((extra&&extra.ph)?' placeholder="'+esc(extra.ph)+'"':'')+((extra&&extra.ac)?' autocomplete="'+extra.ac+'"':'')+'>'+((extra&&extra.hint)?'<div class="hint">'+extra.hint+'</div>':'')+'</div>'}
+  function toggle(id,on,dis){return '<label class="vac-tg"><input type="checkbox" id="'+id+'"'+(on?' checked':'')+(dis?' disabled':'')+'><i></i></label>'}
+
+  function paneProfile(){
+    var a=A,p=a.profile,pv=a.privacy;
+    return '<div class="vac-grid">'+
+    '<section class="vac-card wide"><h2><span class="ic">'+ic('user')+'</span>Personal information</h2><p class="sub">Your contact details stay private. Only you and our team can see them.</p>'+
+      '<div class="vac-photo"><div class="vac-av" id="vac-ph">'+avatarHtml(a)+'</div><div><div class="btns"><button type="button" class="vac-btn sec" id="vac-ph-pick">'+(PHOTO?'Change photo':'Upload photo')+'</button>'+(PHOTO?'<button type="button" class="vac-btn sec" id="vac-ph-del">Remove</button>':'')+'</div><div class="hint">JPG, PNG or WebP. We crop it to a square.</div><div id="vac-ph-prev" class="vac-actions" hidden><button type="button" class="vac-btn" id="vac-ph-save">Save photo</button><button type="button" class="vac-btn sec" id="vac-ph-cancel">Cancel</button><span class="vac-msg" id="vac-ph-msg"></span></div><input type="file" id="vac-ph-file" accept="image/jpeg,image/png,image/webp" hidden></div></div>'+
+      '<div class="vac-f">'+field('first','First name',p.first,'text',{ac:'given-name'})+field('last','Last name',p.last,'text',{ac:'family-name'})+
+      field('display','Display name',p.display,'text',{ph:fullName(a),hint:'How your name appears in the member area.'})+field('email','Email address',a.email,'email',{ro:1,hint:'Change it under Account Settings.'})+
+      field('phone','Contact number',p.phone,'tel',{ac:'tel'})+'<div></div>'+field('city','City',p.city,'text',{ac:'address-level2'})+field('country','Country',p.country||'','text',{ac:'country-name',ph:'United Kingdom'})+
+      '<div class="full"><label for="vac-bio">Short biography</label><textarea id="vac-bio" maxlength="600" placeholder="A line or two about you and your property goals.">'+esc(p.bio)+'</textarea><div class="hint"><span id="vac-bio-n">'+(p.bio||'').length+'</span>/600</div></div></div></section>'+
+    '<section class="vac-card wide"><h2><span class="ic">'+ic('brief')+'</span>Professional information</h2><p class="sub">Show other investors what you do.</p><div class="vac-f">'+
+      field('company','Company or business name',p.company,'text',{ac:'organization'})+field('role','Job title or role',p.role,'text',{ac:'organization-title',ph:'e.g. Portfolio landlord'})+
+      field('website','Website',p.website,'url',{ph:'https://'})+field('linkedin','LinkedIn profile',p.linkedin,'url',{ph:'https://www.linkedin.com/in/...'})+
+      field('years','Years of experience',p.years==null?'':p.years,'number')+'<div></div>'+
+      '<div class="full"><label>Property investment interests</label><div class="vac-pills" id="vac-int">'+INTERESTS.map(function(x){return '<button type="button" class="vac-pill" aria-pressed="'+((p.interests||[]).indexOf(x)>=0)+'">'+esc(x)+'</button>'}).join('')+'</div></div>'+
+      field('expertise','Areas of expertise',(p.expertise||[]).join(', '),'text',{full:1,ph:'e.g. Refurbs, Planning, Bridging finance',hint:'Separate with commas.'})+'</div></section>'+
+    '<section class="vac-card wide"><h2><span class="ic">'+ic('eye')+'</span>Privacy settings</h2><p class="sub">Choose what other members can see when the member community opens. Your email, contact number and billing details are always private.</p>'+
+      '<div class="vac-sw"><div><b>Show my professional profile to other members</b><span>Off means nobody but you and our team can see your profile.</span></div>'+toggle('vac-pv-on',pv.visible)+'</div>'+
+      '<div id="vac-pv-list"'+(pv.visible?'':' style="opacity:.5"')+'>'+PRIV.map(function(x){return '<div class="vac-sw"><div><b>'+x[1]+'</b></div>'+toggle('vac-pv-'+x[0],pv.show[x[0]],!pv.visible)+'</div>'}).join('')+'</div></section>'+
+    '</div><div class="vac-actions"><button type="button" class="vac-btn" id="vac-save-prof">Save profile</button><span class="vac-msg" id="vac-prof-msg"></span></div>';
+  }
+
+  function paneMembership(){
+    var a=A,st=status(a),pl=plan(a),L=lessons(),dl=doneCount(L.lessons),dt=doneCount(L.tutorials),tot=L.lessons.length+L.tutorials.length,pct=tot?Math.round((dl+dt)/tot*100):0;
+    var used=ME&&ME.used?(ME.used.valuations!=null?ME.used.valuations:ME.used.pd):null,lim=ME&&ME.allowances?(ME.allowances.valuations!=null?ME.allowances.valuations:ME.allowances.pd):null,top=ME&&ME.topups?(ME.topups.balance!=null?ME.topups.balance:(typeof ME.topups==='number'?ME.topups:0)):0;
+    var resets=ME&&ME.resets?fmtDate(ME.resets+'T12:00:00Z'):'';
+    var benefits=pl?pl.f:['Free account','Training lessons and tutorials'];
+    var recent=(PROG.recent||[]).slice(0,5);
+    var allDone=L.lessons.length&&dl===L.lessons.length;
+    var valued=(STAT&&STAT.recent&&STAT.recent.length)||(used>0);
+    var months=a.memberSince?Math.floor((Date.now()-new Date(a.memberSince).getTime())/(30.44*86400000)):0;
+    var badges=[
+      ['user','Profile complete','Every profile field filled',completion(a)===100],
+      ['cap','First lesson','Watched your first lesson',dl>0],
+      ['award','Valuation Foundations','All '+L.lessons.length+' core lessons done',allDone],
+      ['gear','Tool expert','All '+L.tutorials.length+' tool walkthroughs done',L.tutorials.length&&dt===L.tutorials.length],
+      ['chart','First valuation','Valued your first property',!!valued],
+      ['star','3 months','Member for 3 months',months>=3],
+      ['star','1 year','Member for a year',months>=12]
+    ];
+    return '<div class="vac-grid">'+
+    '<section class="vac-card"><h2><span class="ic">'+ic('card')+'</span>Membership</h2><p class="sub">Your plan and what it includes.</p><dl class="vac-kv">'+
+      '<dt>Plan</dt><dd>'+esc(pl?pl.name:(a.planName||'Free'))+'</dd><dt>Status</dt><dd><span class="vac-chip st-'+st[0]+'">'+st[1]+'</span></dd>'+
+      (a.billing?'<dt>Billing</dt><dd>'+(a.billing==='annual'?'Yearly':'Monthly')+'</dd>':'')+
+      '<dt>Member since</dt><dd>'+esc(fmtDate(a.memberSince,a.prefs.tz)||'Not recorded')+'</dd>'+
+      '<dt>Access level</dt><dd>'+esc(pl?pl.name+' member area':'Free member area')+'</dd>'+
+      '<dt>Renewal date</dt><dd id="vac-renew">'+renewText()+'</dd></dl>'+
+      '<div class="vac-actions">'+(nextPlan()?'<a class="vac-btn" href="'+LINK[nextPlan().id]+'">Upgrade to '+nextPlan().name+'</a>':'')+'<button type="button" class="vac-btn sec" data-go="billing">Billing</button></div></section>'+
+    '<section class="vac-card"><h2><span class="ic">'+ic('chart')+'</span>This month</h2><p class="sub">Each Instant Valuation, HMO Valuation, Commercial Valuation and Renovation Cost Estimate uses one valuation.</p>'+
+      (lim!=null?'<div style="display:flex;justify-content:space-between;font-size:14px"><b>'+used+' of '+lim+' valuations used</b><span style="color:var(--ac-mu)">'+(resets?'resets '+esc(resets):'')+'</span></div><div class="vac-bar"><i style="width:'+Math.min(100,lim?used/lim*100:0)+'%"></i></div>'+(top?'<div class="hint">Plus '+top+' top-up valuation'+(top===1?'':'s')+'.</div>':''):'<div class="vac-note">Choose a plan to start valuing properties.</div>')+
+      '<h3 style="font-size:14px;margin:18px 0 6px">Your benefits</h3><ul class="vac-list">'+benefits.map(function(b){return '<li><span class="dot on">'+ic('check')+'</span>'+esc(b)+'</li>'}).join('')+'</ul>'+
+      '<div class="vac-actions"><a class="vac-btn sec" href="'+LINK.t1+'">Buy 1 valuation, &pound;5</a><a class="vac-btn sec" href="'+LINK.t10+'">10 for &pound;35</a></div></section>'+
+    '<section class="vac-card"><h2><span class="ic">'+ic('cap')+'</span>Learning</h2><p class="sub">Your Training progress, saved to your account.</p>'+
+      '<div style="display:flex;justify-content:space-between;font-size:14px"><b>'+pct+'% complete</b><span style="color:var(--ac-mu)">'+(dl+dt)+' of '+tot+'</span></div><div class="vac-bar"><i style="width:'+pct+'%"></i></div>'+
+      '<ul class="vac-list" style="margin-top:10px"><li><span class="dot'+(allDone?' on':'')+'">'+ic('check')+'</span>Core lessons<span class="when">'+dl+' of '+L.lessons.length+'</span></li><li><span class="dot'+(L.tutorials.length&&dt===L.tutorials.length?' on':'')+'">'+ic('check')+'</span>Tool walkthroughs<span class="when">'+dt+' of '+L.tutorials.length+'</span></li></ul>'+
+      '<div class="vac-actions"><a class="vac-btn dark" href="'+esc(nextLessonHref(L))+'">'+(dl+dt===0?'Start Training':(dl+dt===tot?'Review Training':'Continue Training'))+'</a>'+(allDone?'<button type="button" class="vac-btn sec" id="vac-cert">View certificate</button>':'')+'</div></section>'+
+    '<section class="vac-card"><h2><span class="ic">'+ic('eye')+'</span>Recently watched</h2><p class="sub">Pick up where you left off.</p>'+
+      (recent.length?'<ul class="vac-list">'+recent.map(function(r){return '<li><span class="dot on">'+ic('cap')+'</span><a href="#levelup/'+esc(r.k)+'">'+esc(r.t||'Lesson')+'</a><span class="when">'+esc(ago(r.at))+'</span></li>'}).join('')+'</ul>':'<div class="vac-note">Lessons you watch will appear here.</div>')+'</section>'+
+    '<section class="vac-card wide"><h2><span class="ic">'+ic('award')+'</span>Achievements and certificates</h2><p class="sub">Milestones you have reached. Finish all core lessons to earn your Valuation Foundations certificate.</p><div class="vac-badges">'+
+      badges.map(function(b){return '<div class="vac-badge'+(b[3]?' got':'')+'"><div class="b">'+ic(b[0])+'</div><b>'+esc(b[1])+'</b><span>'+(b[3]?'Earned':esc(b[2]))+'</span></div>'}).join('')+'</div></section></div>';
+  }
+  function nextPlan(){var i=-1;for(var k=0;k<PL.length;k++)if(PL[k].id===A.plan)i=k;return PL[i+1]||null}
+  function nextLessonHref(L){var d=PROG.done||{},n=0,list=L.lessons.concat(L.tutorials);for(var i=0;i<list.length;i++){if(!d[list[i].id]){var k=list[i].k,idx=0;for(var j=0;j<=i;j++)if(list[j].k===k)idx++;return '#levelup/'+k+'-'+idx}}return '#levelup'}
+  function renewText(){
+    if(BILL&&BILL.available){var s=(BILL.subscriptions||[]).filter(function(x){return /active|trial/i.test(x.status)})[0];if(s&&s.next)return esc(fmtDate(s.next,A.prefs.tz));if(s)return 'Shown on your receipt';}
+    if(/cancel/i.test(A.status||''))return 'Will not renew';
+    return 'Shown in Billing once connected';
+  }
+
+  function tzList(){var l=[];try{l=Intl.supportedValuesOf('timeZone')}catch(e){}if(!l.length)l=['Europe/London','Europe/Dublin','Europe/Paris','Europe/Madrid','Asia/Dubai','Asia/Hong_Kong','Asia/Singapore','Australia/Sydney','America/New_York','America/Toronto','America/Los_Angeles'];if(l.indexOf(A.prefs.tz)<0)l.unshift(A.prefs.tz);return l}
+  function paneSettings(){
+    var a=A,pr=a.prefs,dr=a.deleteRequest;
+    return '<div class="vac-grid">'+
+    '<section class="vac-card"><h2><span class="ic">'+ic('gear')+'</span>Account preferences</h2><p class="sub">How and when we contact you.</p><div class="vac-f">'+
+      '<div class="full"><label for="vac-tz">Time zone</label><select id="vac-tz">'+tzList().map(function(z){return '<option'+(z===pr.tz?' selected':'')+'>'+esc(z)+'</option>'}).join('')+'</select></div>'+
+      '<div class="full"><label for="vac-contact">Preferred way to contact you</label><select id="vac-contact"><option value="email"'+(pr.contact==='email'?' selected':'')+'>Email</option><option value="phone"'+(pr.contact==='phone'?' selected':'')+'>Phone</option><option value="whatsapp"'+(pr.contact==='whatsapp'?' selected':'')+'>WhatsApp</option></select></div></div>'+
+      '<h3 style="font-size:14px;margin:18px 0 0">Notifications</h3>'+
+      '<div class="vac-sw"><div><b>Account and billing emails</b><span>Sign-in links, receipts and important changes. Always on.</span></div>'+toggle('vac-n-acc',true,true)+'</div>'+
+      '<div class="vac-sw"><div><b>New features and tools</b><span>When we add or improve something in the member area.</span></div>'+toggle('vac-n-product',pr.notify.product)+'</div>'+
+      '<div class="vac-sw"><div><b>New training</b><span>When new lessons and walkthroughs go live.</span></div>'+toggle('vac-n-training',pr.notify.training)+'</div>'+
+      '<div class="vac-sw"><div><b>Valuation updates</b><span>Allowance reminders and updates about properties you value.</span></div>'+toggle('vac-n-valuations',pr.notify.valuations)+'</div>'+
+      '<div class="vac-sw"><div><b>Marketing emails</b><span>Offers, events and news from Valuation Secrets.</span></div>'+toggle('vac-n-marketing',pr.marketing)+'</div>'+
+      '<div class="vac-actions"><button type="button" class="vac-btn" id="vac-save-prefs">Save preferences</button><span class="vac-msg" id="vac-prefs-msg"></span></div></section>'+
+    '<section class="vac-card"><h2><span class="ic">'+ic('lock')+'</span>Security</h2><p class="sub">'+(a.passwordSet?'Password last changed '+esc(fmtDate(a.passwordSet,pr.tz))+'.':'Keep your account safe.')+'</p>'+
+      '<form id="vac-pw-form" autocomplete="on"><input type="email" value="'+esc(a.email)+'" autocomplete="username" hidden><div class="vac-f">'+
+      field('pw-cur','Current password','','password',{full:1,ac:'current-password'})+field('pw-new','New password','','password',{ac:'new-password'})+field('pw-new2','Confirm new password','','password',{ac:'new-password'})+
+      '</div><div class="hint">At least 10 characters. Avoid anything you use elsewhere.</div><div class="vac-actions"><button type="submit" class="vac-btn dark">Change password</button><span class="vac-msg" id="vac-pw-msg"></span></div></form>'+
+      '<h3 style="font-size:14px;margin:22px 0 8px">Email address</h3><form id="vac-em-form"><div class="vac-f">'+field('em-new','New email address','','email',{full:1,ac:'email',ph:a.email})+field('em-new2','Confirm new email','','email',{ac:'email'})+field('em-cur','Current password','','password',{ac:'current-password'})+
+      '</div><div class="hint">You will sign in with the new email from then on, and we will send emails there.</div><div class="vac-actions"><button type="submit" class="vac-btn dark">Update email</button><span class="vac-msg" id="vac-em-msg"></span></div></form>'+
+      '<div class="vac-sw" style="margin-top:14px"><div><b>Two-step sign-in</b><span>Not available yet. Your account is protected by your password and sign-in limits.</span></div></div></section>'+
+    '<section class="vac-card wide"><h2><span class="ic">'+ic('out')+'</span>Account</h2><p class="sub">Signed in as '+esc(a.email)+'.</p><div class="vac-actions" style="margin-top:0"><button type="button" class="vac-btn sec" id="vac-signout">'+ic('out')+'Sign out</button></div></section>'+
+    '<section class="vac-card wide vac-danger"><h2><span class="ic" style="background:#F8E3E0;color:#A8362A">'+ic('trash')+'</span>Delete my account</h2>'+
+      (dr?'<div class="vac-note warn">You asked us to delete your account on '+esc(fmtDate(dr.at,pr.tz))+'. Our team will confirm by email once it is done. Any active subscription should be cancelled first so you are not charged again.</div><div class="vac-actions"><button type="button" class="vac-btn sec" id="vac-del-cancel">Keep my account</button><span class="vac-msg" id="vac-del-msg"></span></div>':
+      '<p class="sub">We will delete your profile, saved progress and valuation history, and close your sign-in. We keep payment records for as long as the law requires. If you have an active subscription, cancel it too so you are not charged again.</p><button type="button" class="vac-btn sec" id="vac-del-open">Request account deletion</button>'+
+      '<form id="vac-del-form" hidden style="margin-top:14px"><div class="vac-f">'+field('del-reason','Why are you leaving? (optional)','','text',{full:1})+field('del-cur','Current password','','password',{ac:'current-password'})+field('del-confirm','Type DELETE to confirm','','text',{})+'</div><div class="vac-actions"><button type="submit" class="vac-btn danger">Request deletion</button><button type="button" class="vac-btn sec" id="vac-del-close">Cancel</button><span class="vac-msg" id="vac-del-msg"></span></div></form>')+'</section></div>';
+  }
+
+  function paneBilling(){
+    var a=A,pl=plan(a),st=status(a);
+    var body;
+    if(!BILL)body='<div class="vac-load">Loading billing\u2026</div>';
+    else if(!BILL.available)body='<div class="vac-note">Your payment history is not shown here yet. If you need a receipt or invoice, reply to any of our emails and our team will send it.</div>';
+    else{
+      var subs=BILL.subscriptions||[],pays=BILL.payments||[];
+      body='<h3 style="font-size:14px;margin:0 0 6px">Subscriptions</h3>'+(subs.length?'<div class="vac-tw"><table class="vac-table"><thead><tr><th>Plan</th><th>Status</th><th>Amount</th><th>Next payment</th></tr></thead><tbody>'+subs.map(function(s){return '<tr><td>'+esc(s.name)+'</td><td>'+esc(s.status)+'</td><td>'+esc(gbp(s.amount,s.currency))+(s.interval?' / '+esc(s.interval):'')+'</td><td>'+esc(fmtDate(s.next,a.prefs.tz)||'-')+'</td></tr>'}).join('')+'</tbody></table></div>':'<div class="vac-note">No subscriptions found.</div>')+
+        '<h3 style="font-size:14px;margin:18px 0 6px">Payment history</h3>'+(pays.length?'<div class="vac-tw"><table class="vac-table"><thead><tr><th>Date</th><th>Item</th><th>Amount</th><th>Status</th><th></th></tr></thead><tbody>'+pays.map(function(p){return '<tr><td>'+esc(fmtDate(p.date,a.prefs.tz))+'</td><td>'+esc(p.name)+'</td><td>'+esc(gbp(p.amount,p.currency))+'</td><td>'+esc(p.status)+'</td><td>'+(p.receipt?'<a href="'+esc(p.receipt)+'" target="_blank" rel="noopener">Receipt</a>':'')+'</td></tr>'}).join('')+'</tbody></table></div>':'<div class="vac-note">No payments yet.</div>');
+    }
+    return '<div class="vac-grid">'+
+    '<section class="vac-card"><h2><span class="ic">'+ic('card')+'</span>Subscription</h2><p class="sub">Prices include VAT.</p><dl class="vac-kv"><dt>Plan</dt><dd>'+esc(pl?pl.name:'Free')+'</dd><dt>Price</dt><dd>'+(pl?'&pound;'+pl.price+(a.billing==='annual'?' a month, billed yearly':' a month'):'&pound;0')+'</dd><dt>Status</dt><dd><span class="vac-chip st-'+st[0]+'">'+st[1]+'</span></dd><dt>Renewal</dt><dd>'+renewText()+'</dd></dl></section>'+
+    '<section class="vac-card"><h2><span class="ic">'+ic('lock')+'</span>Payment method</h2><p class="sub">Card payments are handled securely by Stripe. We never see or store your card number.</p><div class="vac-note">To change the card you pay with, reply to any of our emails and our team will help.</div></section>'+
+    '<section class="vac-card wide"><h2><span class="ic">'+ic('chart')+'</span>Invoices and payment history</h2>'+body+'</section>'+
+    '<section class="vac-card wide"><h2><span class="ic">'+ic('star')+'</span>Change plan</h2><p class="sub">Upgrades start straight away. Moving to a smaller plan starts at your next renewal.</p><div class="vac-plans">'+PL.map(function(p){var cur=p.id===a.plan;return '<div class="vac-plan'+(cur?' cur':'')+'"><h3>'+p.name+'</h3><div class="pr">&pound;'+p.price+' <small>a month</small></div><ul>'+p.f.map(function(x){return '<li>'+esc(x)+'</li>'}).join('')+'</ul>'+(cur?'<span class="vac-chip st-active">Your plan</span>':(!plan(a)||PL.indexOf(p)>PL.indexOf(plan(a))?'<a class="vac-btn" href="'+LINK[p.id]+'">Choose '+p.name+'</a>':'<div class="hint">To move down to '+p.name+', reply to any of our emails. It starts at your next renewal.</div>'))+'</div>'}).join('')+'</div></section></div>';
+  }
+
+  function render(){
+    if(!root)return;
+    if(!tok()){root.innerHTML='<div class="vac-load">Please sign in to see your account.</div>';return}
+    if(!A){root.innerHTML='<div class="vac-load">Loading your account\u2026</div>';return}
+    var h={profile:paneProfile,membership:paneMembership,settings:paneSettings,billing:paneBilling};
+    root.innerHTML='<div class="vac">'+hero()+tabs()+'<div class="vac-pane on" role="tabpanel">'+h[tab]()+'</div></div>';
+    wire();
+  }
+  function msg(id,t,ok){var e=document.getElementById(id);if(e){e.className='vac-msg '+(ok?'ok':'err');e.textContent=t}}
+  function val(id){var e=document.getElementById('vac-'+id);return e?e.value.trim():''}
+  function chk(id){var e=document.getElementById(id);return !!(e&&e.checked)}
+  function busy(btn,on){if(btn){btn.disabled=on}}
+  function setA(a){A=a;paintAvatar()}
+
+  function wire(){
+    [].forEach.call(root.querySelectorAll('.vac-tabs button,[data-go]'),function(b){b.addEventListener('click',function(){var t=b.getAttribute('data-tab')||b.getAttribute('data-go');history.replaceState(null,'','#account/'+t);tab=t;render();if(t==='billing'&&!BILL)loadBilling()})});
+    var $=function(id){return document.getElementById(id)};
+    if(tab==='profile'){
+      var bio=$('vac-bio');if(bio)bio.addEventListener('input',function(){$('vac-bio-n').textContent=bio.value.length});
+      [].forEach.call(root.querySelectorAll('#vac-int .vac-pill'),function(b){b.addEventListener('click',function(){b.setAttribute('aria-pressed',b.getAttribute('aria-pressed')!=='true')})});
+      $('vac-pv-on').addEventListener('change',function(){var on=this.checked;$('vac-pv-list').style.opacity=on?'':'.5';PRIV.forEach(function(x){$('vac-pv-'+x[0]).disabled=!on})});
+      $('vac-ph-pick').addEventListener('click',function(){$('vac-ph-file').click()});
+      $('vac-ph-file').addEventListener('change',function(){var f=this.files&&this.files[0];this.value='';if(f)prepPhoto(f)});
+      if($('vac-ph-del'))$('vac-ph-del').addEventListener('click',function(){var b=this;busy(b,true);api('/auth/account/photo',{photo:null}).then(function(){PHOTO=null;A.hasPhoto=false;paintAvatar();render()}).catch(function(e){busy(b,false);alertMsg(e)})});
+      $('vac-ph-save').addEventListener('click',function(){var b=this;if(!pending)return;busy(b,true);api('/auth/account/photo',{photo:pending}).then(function(d){PHOTO=d.photo;pending=null;A.hasPhoto=true;paintAvatar();render()}).catch(function(e){busy(b,false);msg('vac-ph-msg',e.message)})});
+      $('vac-ph-cancel').addEventListener('click',function(){pending=null;render()});
+      $('vac-save-prof').addEventListener('click',function(){
+        var b=this,show={};PRIV.forEach(function(x){show[x[0]]=chk('vac-pv-'+x[0])});
+        var prof={first:val('first'),last:val('last'),display:val('display'),phone:val('phone'),city:val('city'),country:val('country'),bio:$('vac-bio').value,company:val('company'),role:val('role'),website:val('website'),linkedin:val('linkedin'),years:val('years'),
+          interests:[].filter.call(root.querySelectorAll('#vac-int .vac-pill'),function(x){return x.getAttribute('aria-pressed')==='true'}).map(function(x){return x.textContent}),
+          expertise:val('expertise').split(',').map(function(s){return s.trim()}).filter(Boolean)};
+        if(!prof.first){msg('vac-prof-msg','Please add your first name.');return}
+        busy(b,true);msg('vac-prof-msg','Saving\u2026',true);
+        api('/auth/account/profile',{profile:prof,privacy:{visible:chk('vac-pv-on'),show:show}}).then(function(d){setA(d.account);render();msg('vac-prof-msg','Profile saved.',true)}).catch(function(e){busy(b,false);msg('vac-prof-msg',e.message)});
+      });
+    }
+    if(tab==='membership'){var c=$('vac-cert');if(c)c.addEventListener('click',certificate)}
+    if(tab==='settings'){
+      $('vac-save-prefs').addEventListener('click',function(){var b=this;busy(b,true);
+        api('/auth/account/prefs',{prefs:{tz:$('vac-tz').value,contact:$('vac-contact').value,marketing:chk('vac-n-marketing'),notify:{product:chk('vac-n-product'),training:chk('vac-n-training'),valuations:chk('vac-n-valuations')}}})
+          .then(function(d){setA(d.account);busy(b,false);msg('vac-prefs-msg','Preferences saved.',true)}).catch(function(e){busy(b,false);msg('vac-prefs-msg',e.message)})});
+      $('vac-pw-form').addEventListener('submit',function(ev){ev.preventDefault();var b=this.querySelector('button');
+        if(val('pw-new')!==$('vac-pw-new2').value.trim()){msg('vac-pw-msg','The new passwords don\'t match.');return}
+        busy(b,true);api('/auth/account/password',{current:$('vac-pw-cur').value,password:$('vac-pw-new').value}).then(function(){A.passwordSet=new Date().toISOString();['vac-pw-cur','vac-pw-new','vac-pw-new2'].forEach(function(i){$(i).value=''});busy(b,false);msg('vac-pw-msg','Password changed.',true)}).catch(function(e){busy(b,false);msg('vac-pw-msg',e.message)})});
+      $('vac-em-form').addEventListener('submit',function(ev){ev.preventDefault();var b=this.querySelector('button');
+        if(val('em-new').toLowerCase()!==val('em-new2').toLowerCase()){msg('vac-em-msg','The two email addresses don\'t match.');return}
+        busy(b,true);api('/auth/account/email',{current:$('vac-em-cur').value,email:val('em-new')}).then(function(d){setA(d.account);render();msg('vac-em-msg','Email updated. Use it next time you sign in.',true)}).catch(function(e){busy(b,false);msg('vac-em-msg',e.message)})});
+      $('vac-signout').addEventListener('click',signOut);
+      if($('vac-del-open')){$('vac-del-open').addEventListener('click',function(){$('vac-del-form').hidden=false;this.hidden=true});$('vac-del-close').addEventListener('click',function(){$('vac-del-form').hidden=true;$('vac-del-open').hidden=false});
+        $('vac-del-form').addEventListener('submit',function(ev){ev.preventDefault();var b=this.querySelector('button');busy(b,true);
+          api('/auth/account/delete',{current:$('vac-del-cur').value,confirm:val('del-confirm'),reason:val('del-reason')}).then(function(d){setA(d.account);render()}).catch(function(e){busy(b,false);msg('vac-del-msg',e.message)})})}
+      if($('vac-del-cancel'))$('vac-del-cancel').addEventListener('click',function(){var b=this;busy(b,true);api('/auth/account/delete',{cancel:true}).then(function(d){setA(d.account);render()}).catch(function(e){busy(b,false);msg('vac-del-msg',e.message)})});
+    }
+  }
+  function alertMsg(e){msg('vac-prof-msg',e.message)}
+  function signOut(){
+    var b=document.querySelector('.vsli-out');
+    if(b){b.click();return}
+    try{localStorage.removeItem('vsTok');localStorage.removeItem('vsMe')}catch(e){}
+    location.href='/';
+  }
+  // Square crop, 320px, JPEG: small enough to store, sharp enough for the avatar.
+  function prepPhoto(f){
+    if(!/^image\/(jpeg|png|webp)$/.test(f.type)){msg('vac-ph-msg','Please choose a JPG, PNG or WebP image.');document.getElementById('vac-ph-prev').hidden=false;return}
+    var url=URL.createObjectURL(f),img=new Image();
+    img.onload=function(){var s=Math.min(img.naturalWidth,img.naturalHeight),c=document.createElement('canvas');c.width=c.height=320;var x=c.getContext('2d');x.fillStyle='#fff';x.fillRect(0,0,320,320);
+      x.drawImage(img,(img.naturalWidth-s)/2,(img.naturalHeight-s)/2,s,s,0,0,320,320);URL.revokeObjectURL(url);
+      var q=.86,d=c.toDataURL('image/jpeg',q);while(d.length>280000&&q>.4){q-=.1;d=c.toDataURL('image/jpeg',q)}
+      pending=d;var ph=document.getElementById('vac-ph');ph.innerHTML='<img src="'+d+'" alt="Preview">';document.getElementById('vac-ph-prev').hidden=false;msg('vac-ph-msg','Preview. Save to use this photo.',true)};
+    img.onerror=function(){URL.revokeObjectURL(url);document.getElementById('vac-ph-prev').hidden=false;msg('vac-ph-msg','We couldn\'t read that image. Please try another.')};
+    img.src=url;
+  }
+  function certificate(){
+    var name=fullName(A),L=lessons(),d=new Date().toLocaleDateString('en-GB',{day:'numeric',month:'long',year:'numeric'});
+    var w=window.open('','_blank');if(!w)return;
+    w.document.write('<!doctype html><html><head><meta charset="utf-8"><title>Valuation Foundations certificate</title><style>@page{size:A4 landscape;margin:0}body{margin:0;font-family:system-ui,-apple-system,"Segoe UI",Roboto,Arial,sans-serif;color:#0B2530;background:#EAF0F2}.c{width:277mm;height:190mm;margin:10mm auto;background:#fff;border:10px solid #074F6E;outline:3px solid #9FA725;outline-offset:-22px;box-sizing:border-box;padding:28mm 24mm;text-align:center;position:relative}h1{font-size:40px;margin:6px 0 4px;color:#074F6E;letter-spacing:1px}.e{font-size:14px;letter-spacing:4px;text-transform:uppercase;color:#8E9520;font-weight:700}.n{font-size:36px;font-weight:700;margin:22px 0 6px;border-bottom:2px solid #9FA725;display:inline-block;padding:0 24px 6px}p{font-size:16px;color:#4D6470;max-width:170mm;margin:10px auto}.f{position:absolute;left:24mm;right:24mm;bottom:22mm;display:flex;justify-content:space-between;font-size:13px;color:#4D6470}.p{position:fixed;top:12px;right:12px}@media print{.p{display:none}body{background:#fff}.c{margin:0 auto}}</style></head><body><button class="p" onclick="print()">Print or save as PDF</button><div class="c"><div class="e">Valuation Secrets</div><h1>Certificate of Completion</h1><p>This certifies that</p><div class="n">'+esc(name)+'</div><p>has completed all '+L.lessons.length+' core lessons of <b>Valuation Foundations</b>: how property is valued, how lenders and valuers work, market value as-is and after works, and checking a deal before you buy.</p><div class="f"><span>Awarded '+esc(d)+'</span><span>valuationsecrets.co.uk</span></div></div></body></html>');
+    w.document.close();
+  }
+
+  function paintAvatar(){
+    var av=document.querySelector('.host .avatar');if(!av||!A)return;
+    av.classList.add('vac-link');av.setAttribute('role','link');av.setAttribute('tabindex','0');av.setAttribute('title','My Account');
+    av.innerHTML=PHOTO?'<img src="'+esc(PHOTO)+'" alt="">':esc(initials(A));
+  }
+  function load(){
+    if(!tok())return;
+    api('/auth/account').then(function(d){setA(d.account);PROG=d.progress||PROG;if(isOn())render()}).catch(function(e){if(isOn()&&root)root.innerHTML='<div class="vac-load">'+esc(e.message)+'</div>'});
+    api('/auth/account/photo').then(function(d){PHOTO=d.photo||null;paintAvatar();if(isOn())render()}).catch(function(){});
+    api('/auth/me').then(function(d){ME=d;if(isOn()&&tab==='membership')render()}).catch(function(){});
+    api('/pd/status').then(function(d){STAT=d;if(isOn()&&tab==='membership')render()}).catch(function(){});
+    if(!BILL)loadBilling();
+  }
+  function loadBilling(){api('/auth/billing').then(function(d){BILL=d}).catch(function(){BILL={available:false}}).then(function(){if(isOn())render()})}
+
+  function isOn(){return /^#account(\/|$)/.test(location.hash)}
+  function show(){
+    if(!isOn())return;
+    var t=location.hash.split('/')[1];if(t&&/^(profile|membership|settings|billing)$/.test(t))tab=t;
+    document.querySelectorAll('.view').forEach(function(s){s.classList.toggle('active',s===sec)});
+    document.querySelectorAll('.nav a').forEach(function(a){if(a.getAttribute('href')==='#account')a.setAttribute('aria-current','page');else a.removeAttribute('aria-current')});
+    document.title='My Account | Valuation Secrets';
+    render();if(tab==='billing'&&!BILL)loadBilling();
+    if(!A)load();
+    scrollTo(0,0);
+  }
+  // Remember the last few Training pages a member opens, for "Recently watched".
+  var lastRec='';
+  function track(){
+    var m=location.hash.match(/^#levelup\/((lesson|tutorial)-\d+)$/);if(!m||!tok())return;
+    setTimeout(function(){
+      var t=(document.title||'').replace(/\s*\|\s*Valuation Secrets\s*$/,'');if(!t||/^Valuation Secrets/.test(t))return;
+      if(lastRec===m[1])return;lastRec=m[1];
+      var list=[{k:m[1],t:t,at:new Date().toISOString()}].concat((PROG.recent||[]).filter(function(r){return r.k!==m[1]})).slice(0,10);
+      PROG.recent=list;api('/auth/progress',{recent:list}).catch(function(){});
+    },700);
+  }
+
+  function setup(){
+    var dash=document.getElementById('v-dashboard');if(!dash)return false;
+    if(!document.getElementById('v-account')){
+      sec=document.createElement('section');sec.id='v-account';sec.className='view';sec.setAttribute('aria-label','My Account');
+      root=document.createElement('div');sec.appendChild(root);dash.parentNode.appendChild(sec);
+    }else{sec=document.getElementById('v-account');root=sec.firstChild}
+    var nav=document.querySelector('.nav');
+    if(nav&&tok()&&!nav.querySelector('a[href="#account"]')){
+      var a=document.createElement('a');a.href='#account';a.setAttribute('data-v','account');
+      a.innerHTML='<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M20 21a8 8 0 0 0-16 0"/><circle cx="12" cy="8" r="4"/></svg><span>My Account</span>';
+      var tr=nav.querySelector('a[href="#levelup"]');if(tr&&tr.nextSibling)nav.insertBefore(a,tr.nextSibling);else nav.appendChild(a);
+    }
+    var av=document.querySelector('.host .avatar');
+    if(av&&tok()&&!av.__vac){av.__vac=1;av.addEventListener('click',function(){location.hash='#account'});av.addEventListener('keydown',function(e){if(e.key==='Enter'){location.hash='#account'}})}
+    return true;
+  }
+  function start(){
+    var n=0;(function go(){if(!setup()&&n++<40)return setTimeout(go,250);if(tok())load();show();track()})();
+  }
+  addEventListener('hashchange',function(){setTimeout(function(){show();track()},0)});
+  if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',start);else start();
+})();
+</script>

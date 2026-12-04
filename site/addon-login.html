@@ -1,0 +1,178 @@
+<!-- ===== Member sign-in with password (3 Dec 2026). Append to the end of the Home custom code. ===== -->
+<style id="vs-login">
+.vsli{--t:#074F6E;--td:#063F58;--o:#9FA725;--line:#CFDDE2;--mut:#4D6470;color:#0B2530}
+.vsli-gate{position:fixed;inset:0;z-index:99999;background:rgba(6,63,88,.94);display:flex;padding:16px;overflow:auto}
+.vsli-box{margin:auto;background:#fff;border-radius:16px;border-top:4px solid var(--o);max-width:460px;width:100%;padding:28px 24px;box-shadow:0 20px 60px rgba(0,0,0,.3)}
+.vsli-box h2{margin:0 0 6px;color:var(--td);font-size:26px;line-height:1.2}
+.vsli-box p{margin:0 0 14px;color:var(--mut);line-height:1.5}
+.vsli-box form{display:flex;gap:10px;flex-wrap:wrap}
+.vsli-box input{flex:1 1 200px;font:inherit;padding:11px 12px;border:1px solid var(--line);border-radius:10px;min-width:0}
+.vsli-btn{font:inherit;font-weight:600;border:0;border-radius:10px;padding:11px 18px;background:var(--o);color:#0B2530;cursor:pointer;text-decoration:none;display:inline-block;text-align:center}
+.vsli-btn.alt{background:var(--t);color:#fff}
+.vsli-btn[disabled]{opacity:.55;cursor:default}
+.vsli-msg{margin-top:12px;font-size:14px;color:var(--t)}
+.vsli-msg.err{color:#9B1C1C}
+.vsli-or{border-top:1px solid var(--line);margin:20px 0 16px;padding-top:16px}
+.vsli-plans{list-style:none;padding:0;margin:12px 0 0;display:grid;gap:8px}
+.vsli-plans li{display:flex;justify-content:space-between;align-items:center;gap:10px;border:1px solid var(--line);border-radius:10px;padding:10px 12px}
+.vsli-plans a{color:var(--t);font-weight:600}
+.vsli-small{font-size:12px;color:var(--mut);margin-top:14px}
+.vsli-col{flex-direction:column}
+.vsli-col input,.vsli-col .vsli-btn{flex:none;width:100%;box-sizing:border-box}
+.vsli-box input[readonly]{background:#F3F7F8;color:var(--mut)}
+.vsli-link{background:none;border:0;padding:0;margin-top:10px;font:inherit;font-size:14px;color:var(--t);text-decoration:underline;cursor:pointer}
+.vsli-out{display:block;margin-top:6px;color:inherit;opacity:.85;font-size:12px;text-decoration:underline;cursor:pointer;background:none;border:0;padding:0;font-family:inherit}
+</style>
+<script>
+(function(){
+  var WORKER = "https://vs-valuation.still-bonus-0cfa.workers.dev";
+  // Checkout pages for each plan (GHL Membership Checkout funnel).
+  var CHECKOUT = {
+    starter: "https://checkout.valuationsecrets.co.uk/starter-checkout-page",
+    pro: "https://checkout.valuationsecrets.co.uk/pro-checkout",
+    investor: "https://checkout.valuationsecrets.co.uk/investor-checkout",
+    partner: "https://checkout.valuationsecrets.co.uk/partner-checkout"
+  };
+  var PLANS = [["starter","Starter",19],["pro","Pro",39],["investor","Investor",97],["partner","Partner",197]];
+
+  function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,function(c){return{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]})}
+  function ls(k,v){try{if(v===undefined)return localStorage.getItem(k);if(v===null)localStorage.removeItem(k);else localStorage.setItem(k,v)}catch(e){return null}}
+  function tok(){return ls('vsTok')||''}
+  function signOut(){ls('vsTok',null);ls('vsMe',null)}
+  function post(path,body,headers){
+    var h={'Content-Type':'application/json'};for(var k in (headers||{}))h[k]=headers[k];
+    return fetch(WORKER+path,{method:body?'POST':'GET',headers:h,body:body?JSON.stringify(body):undefined})
+      .then(function(r){return r.json().catch(function(){return {}}).then(function(d){d._status=r.status;return d})});
+  }
+
+  function box(inner){
+    var old=document.getElementById('vsli-gate'); if(old) old.remove();
+    var g=document.createElement('div'); g.id='vsli-gate'; g.className='vsli vsli-gate';
+    g.innerHTML='<div class="vsli-box" role="dialog" aria-labelledby="vsli-h">'+inner+'</div>';
+    document.body.appendChild(g); return g;
+  }
+  function plansHtml(){
+    var plans=PLANS.map(function(p){return '<li><span><strong>'+p[1]+'</strong> &pound;'+p[2]+'/month</span><a href="'+CHECKOUT[p[0]]+'">Choose '+p[1]+'</a></li>'}).join('');
+    return '<div class="vsli-or"><p><strong>New here?</strong> Start with a 7-day free trial. Cancel any time before it ends and you won\'t be charged.</p>'+
+      '<a class="vsli-btn" href="'+CHECKOUT.starter+'">Start your free trial</a>'+
+      '<ul class="vsli-plans">'+plans+'</ul></div>'+
+      '<div class="vsli-small">Prices include VAT. Valuations are automated estimates, not RICS valuations.</div>';
+  }
+  function setMsg(t,isErr){var m=document.getElementById('vsli-msg');if(m){m.className='vsli-msg'+(isErr?' err':'');m.textContent=t||''}}
+  function signedIn(d){
+    ls('vsTok',d.token);
+    ls('vsMe',JSON.stringify({plan:d.member&&d.member.plan||'',name:d.member&&d.member.name||'',used:{},allowances:null}));
+    location.reload();
+  }
+  var EMAIL_IN='<input id="vsli-email" type="email" autocomplete="email" required placeholder="you@example.com" aria-label="Email address">';
+
+  // Sign in with email and password.
+  function gate(note,isErr){
+    box('<h2 id="vsli-h">Welcome to Valuation Secrets</h2>'+
+      '<p>Members, sign in with your email and password.</p>'+
+      '<form id="vsli-form" class="vsli-col">'+EMAIL_IN+
+      '<input id="vsli-pw" type="password" autocomplete="current-password" required placeholder="Password" aria-label="Password">'+
+      '<button class="vsli-btn alt" id="vsli-go" type="submit">Sign in</button></form>'+
+      '<button type="button" class="vsli-link" id="vsli-forgot">Forgot password?</button>'+
+      '<div class="vsli-msg'+(isErr?' err':'')+'" id="vsli-msg" aria-live="polite">'+esc(note||'')+'</div>'+plansHtml());
+    document.getElementById('vsli-forgot').addEventListener('click',function(){forgot(document.getElementById('vsli-email').value.trim())});
+    document.getElementById('vsli-form').addEventListener('submit',function(e){
+      e.preventDefault();
+      var btn=document.getElementById('vsli-go');btn.disabled=true;setMsg('Signing in...');
+      post('/auth/login',{email:document.getElementById('vsli-email').value.trim(),password:document.getElementById('vsli-pw').value}).then(function(d){
+        btn.disabled=false;
+        if(d._status===200&&d.token) signedIn(d); else setMsg(d.error||'Something went wrong. Please try again.',true);
+      }).catch(function(){btn.disabled=false;setMsg('We could not reach the server. Please try again.',true)});
+    });
+  }
+
+  // Email a link to create or reset the password.
+  function forgot(email,expired){
+    box((expired?'<h2 id="vsli-h">That link has expired</h2><p>Each link works once. Enter your email and we\'ll send you a fresh one.</p>'
+      :'<h2 id="vsli-h">Set your password</h2><p>Enter the email you joined with and we\'ll send you a link to create or reset your password.</p>')+
+      '<form id="vsli-form">'+EMAIL_IN+'<button class="vsli-btn alt" id="vsli-go" type="submit">'+(expired?'Send me a new link':'Email me a link')+'</button></form>'+
+      '<div class="vsli-msg" id="vsli-msg" aria-live="polite"></div>'+
+      '<button type="button" class="vsli-link" id="vsli-back">Back to sign in</button>');
+    if(email) document.getElementById('vsli-email').value=email;
+    document.getElementById('vsli-back').addEventListener('click',function(){gate()});
+    document.getElementById('vsli-form').addEventListener('submit',function(e){
+      e.preventDefault();
+      var btn=document.getElementById('vsli-go');btn.disabled=true;setMsg('Sending...');
+      post('/auth/start',{email:document.getElementById('vsli-email').value.trim()}).then(function(d){
+        btn.disabled=false;
+        if(d._status===200) setMsg((d.message||'Check your inbox.')+' Check your spam folder if it hasn\'t arrived in a few minutes.');
+        else setMsg(d.error||'Something went wrong. Please try again.',true);
+      }).catch(function(){btn.disabled=false;setMsg('We could not reach the server. Please try again.',true)});
+    });
+  }
+
+  // From the email link: "Create your account" (first time) or "Choose a new password".
+  function setPassword(code,info){
+    var first=!!info.setup, name=firstName(info.member&&info.member.name);
+    box('<h2 id="vsli-h">'+(first?'Create your account':'Choose a new password')+'</h2>'+
+      '<p>'+(first?'Welcome'+(name?', '+esc(name):'')+'! Choose a password and you\'re in. You\'ll use it with your email to sign in next time.':'Choose a new password for your account.')+'</p>'+
+      '<form id="vsli-form" class="vsli-col">'+
+      '<input type="email" value="'+esc(info.member&&info.member.email||'')+'" readonly aria-label="Email address" autocomplete="username">'+
+      '<input id="vsli-pw" type="password" autocomplete="new-password" required minlength="8" placeholder="Password (8 or more characters)" aria-label="New password">'+
+      '<input id="vsli-pw2" type="password" autocomplete="new-password" required placeholder="Type it again" aria-label="Confirm password">'+
+      '<button class="vsli-btn alt" id="vsli-go" type="submit">'+(first?'Create account':'Save password')+'</button></form>'+
+      '<div class="vsli-msg" id="vsli-msg" aria-live="polite"></div>');
+    document.getElementById('vsli-form').addEventListener('submit',function(e){
+      e.preventDefault();
+      var a=document.getElementById('vsli-pw').value,b=document.getElementById('vsli-pw2').value;
+      if(a!==b){setMsg('The two passwords don\'t match.',true);return}
+      var btn=document.getElementById('vsli-go');btn.disabled=true;setMsg('Saving...');
+      post('/auth/password',{code:code,password:a}).then(function(d){
+        btn.disabled=false;
+        if(d._status===200&&d.token) signedIn(d);
+        else if(d.expired) forgot(info.member&&info.member.email,true);
+        else setMsg(d.error||'Something went wrong. Please try again.',true);
+      }).catch(function(){btn.disabled=false;setMsg('We could not reach the server. Please try again.',true)});
+    });
+  }
+
+  function firstName(n){return String(n||'').trim().split(/\s+/)[0]||''}
+  function personalise(me){
+    if(!me||!me.member) return;
+    var name=firstName(me.member.name);
+    if(name){
+      var h=[].slice.call(document.querySelectorAll('h1')).filter(function(x){return /^Good (morning|afternoon|evening)/.test(x.textContent)})[0];
+      if(h) h.textContent=h.textContent.replace(/, [^!]*!?$/,', '+name+'!');
+      var av=[].slice.call(document.querySelectorAll('.rail *')).filter(function(x){return x.children.length===0&&/^[A-Z]{2}$/.test(x.textContent.trim())})[0];
+      if(av) av.textContent=name.slice(0,2).toUpperCase();
+    }
+    var terms=[].slice.call(document.querySelectorAll('.rail a')).filter(function(a){return /Terms/.test(a.textContent)})[0];
+    if(terms&&!document.getElementById('vsli-out')){
+      var b=document.createElement('button'); b.id='vsli-out'; b.type='button'; b.className='vsli-out'; b.textContent='Log out';
+      b.addEventListener('click',function(){signOut();location.hash='';gate('You have logged out.')});
+      terms.parentNode.appendChild(b);
+    }
+  }
+
+  function check(){
+    if(!tok()){gate();return}
+    post('/auth/me',null,{'X-Member-Token':tok()}).then(function(d){
+      if(d._status===401||d._status===403){signOut();gate(d.error||'Please sign in again.',true);return}
+      if(d._status!==200) return; // server trouble: keep the member in, the tools show their own errors
+      if(d.token) ls('vsTok',d.token);
+      var before=ls('vsMe'),prevPlan='';try{prevPlan=JSON.parse(before||'{}').plan||''}catch(e){}
+      var plan=(d.member&&d.member.plan)||'';
+      ls('vsMe',JSON.stringify({plan:plan,name:d.member&&d.member.name||'',used:d.used||{},allowances:d.allowances||null}));
+      // The page reads the plan when it loads, so reload once if it has changed.
+      if(plan&&plan!==prevPlan&&!sessionStorage.getItem('vsli-reloaded')){try{sessionStorage.setItem('vsli-reloaded','1')}catch(e){}location.reload();return}
+      personalise(d);
+      setTimeout(function(){personalise(d)},1500);
+    }).catch(function(){});
+  }
+
+  var m=/[#&]login=([a-f0-9]{48})/.exec(location.hash);
+  if(m){
+    post('/auth/redeem',{code:m[1]}).then(function(d){
+      try{history.replaceState(null,'',location.pathname+location.search)}catch(e){}
+      if(d._status===200&&d.ok) setPassword(m[1],d);
+      else if(d._status===403) { signOut(); gate(d.error,true); }
+      else { signOut(); forgot('',true); }
+    }).catch(function(){gate('We could not reach the server. Please try again.',true)});
+  } else if(document.readyState==='loading'){document.addEventListener('DOMContentLoaded',check)} else {check()}
+})();
+</script>
