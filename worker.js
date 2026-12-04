@@ -1565,6 +1565,97 @@ function epcFacts(doc) {
   };
 }
 
+// The home's own energy certificate, found by postcode and address (4 Dec 2026, Vincent: floor area should come
+// from the EPC). Returns { sqft, date, cert } or null. Postcode list cached 30 days, certificate 1 year.
+export function epcAddrKey(a) {
+  return String(a || "").toLowerCase().replace(/flat|apartment/g, "f").replace(/[^a-z0-9]/g, "");
+}
+export function epcMatchHome(homes, address) {
+  const want = epcAddrKey(address);
+  if (!want || !/\d/.test(want)) return null;
+  const hits = (homes || []).filter((h) => { const k = epcAddrKey(h.address); return k === want || k.startsWith(want) && !/^\d/.test(k.slice(want.length)); });
+  if (!hits.length) return null;
+  hits.sort((a, b) => String(b.date || "").localeCompare(String(a.date || "")));
+  return hits[0];
+}
+async function epcForAddress(env, pc, address) {
+  if (!(env.EPC_API_TOKEN || env.EPC_API_KEY) || !address) return null;
+  const auth = { Accept: "application/json", Authorization: "Bearer " + (env.EPC_API_TOKEN || env.EPC_API_KEY) };
+  const lk = "epcaddr1:" + pc.replace(" ", "");
+  let homes = JSON.parse(await env.USAGE.get(lk) || "null");
+  if (!homes) {
+    try {
+      const res = await fetch(`${EPC_BASE}/api/domestic/search?postcode=${encodeURIComponent(pc)}&page_size=500`, { headers: auth });
+      if (!res.ok) return null;
+      homes = (((await res.json()) || {}).data || []).filter((r) => r.certificateNumber).map((r) => ({
+        address: [r.addressLine1, r.addressLine2, r.addressLine3, r.addressLine4].filter(Boolean).join(", ").trim().slice(0, 120),
+        cert: String(r.certificateNumber), date: String(r.registrationDate || "").slice(0, 10) }));
+      await env.USAGE.put(lk, JSON.stringify(homes), { expirationTtl: PD_CACHE_TTL });
+    } catch (e) { return null; }
+  }
+  const h = epcMatchHome(homes, address);
+  if (!h) return null;
+  const ck = "pdcert2:" + h.cert;
+  let facts = JSON.parse(await env.USAGE.get(ck) || "null");
+  if (!facts) {
+    try {
+      const res = await fetch(`${EPC_BASE}/api/certificate?certificate_number=${encodeURIComponent(h.cert)}`, { headers: auth });
+      const doc = res.ok ? ((await res.json()) || {}).data : null;
+      if (!doc) return null;
+      facts = epcFacts(doc);
+      await env.USAGE.put(ck, JSON.stringify(facts), { expirationTtl: PD_CACHE_TTL * 12 });
+    } catch (e) { return null; }
+  }
+  return facts && facts.floorAreaSqft ? { sqft: facts.floorAreaSqft, date: h.date, cert: h.cert } : null;
+}
+// Next-door homes on the same street (house numbers 1 to 4 either side, nearest first), for a home with no
+// certificate of its own. Returns the median floor area of up to 3 found, or null.
+export function epcNeighbours(homes, address) {
+  const m = String(address || "").match(/^\s*(?:flat\s+\S+,?\s*)?(\d+)[a-z]?,?\s+(.+)$/i);
+  if (!m) return [];
+  const n = parseInt(m[1], 10), street = epcAddrKey(m[2]);
+  const out = [];
+  for (const d of [2, -2, 1, -1, 4, -4, 3, -3]) {
+    const want = String(n + d);
+    const h = (homes || []).filter((x) => { const k = epcAddrKey(x.address); return k.startsWith(want) && k.slice(want.length) === street; })
+      .sort((a, b) => String(b.date || "").localeCompare(String(a.date || "")))[0];
+    if (h && n + d > 0) out.push(h);
+  }
+  return out;
+}
+async function epcNeighbourSqft(env, pc, address) {
+  if (!(env.EPC_API_TOKEN || env.EPC_API_KEY)) return null;
+  const homes = JSON.parse(await env.USAGE.get("epcaddr1:" + pc.replace(" ", "")) || "null");
+  const auth = { Accept: "application/json", Authorization: "Bearer " + (env.EPC_API_TOKEN || env.EPC_API_KEY) };
+  const areas = [];
+  for (const h of epcNeighbours(homes, address).slice(0, 4)) {
+    if (areas.length >= 3) break;
+    const ck = "pdcert2:" + h.cert;
+    let facts = JSON.parse(await env.USAGE.get(ck) || "null");
+    if (!facts) {
+      try {
+        const res = await fetch(`${EPC_BASE}/api/certificate?certificate_number=${encodeURIComponent(h.cert)}`, { headers: auth });
+        const doc = res.ok ? ((await res.json()) || {}).data : null;
+        if (doc) { facts = epcFacts(doc); await env.USAGE.put(ck, JSON.stringify(facts), { expirationTtl: PD_CACHE_TTL * 12 }); }
+      } catch (e) {}
+    }
+    if (facts && facts.floorAreaSqft) areas.push(facts.floorAreaSqft);
+  }
+  return areas.length ? avmMedian(areas) : null;
+}
+
+// Floor-area notes for the card: an old certificate may miss an extension; a typed figure far from the certificate.
+export function epcAreaNotes(epc, memberSqft, now) {
+  if (!epc) return [];
+  const out = [];
+  const y = parseInt(String(epc.date || "").slice(0, 4), 10);
+  const age = y ? (now || new Date()).getUTCFullYear() - y : 0;
+  const diff = memberSqft > 0 ? memberSqft / epc.sqft - 1 : 0;
+  if (Math.abs(diff) > 0.1) out.push(`The energy certificate gives ${epc.sqft.toLocaleString("en-GB")} sq ft; we used your ${Math.round(memberSqft).toLocaleString("en-GB")} sq ft. Please check it.`);
+  if (age >= 10) out.push(`The floor area is from an energy certificate from ${y}, so any later extension or loft conversion may not be included.`);
+  return out;
+}
+
 async function handlePd(request, env, url, cors, ctx) {
   const who = await verifyMember(request, env);
   if (!who.ok) return json({ error: who.error }, who.status, cors);
@@ -1753,7 +1844,13 @@ async function handlePd(request, env, url, cors, ctx) {
       // Until the back-test is signed off, the headline as-is figure stays PropertyData's unless AVM_ASIS=1.
       if (env.AVM_ENABLED === "1") {
         try {
-          const a = await avmForProperty(env, pc, { ...p, ...extra }, v.estimate, address, askingPrice);
+          let epc = null;
+          let neighbourSqft = null;
+          try { epc = await epcForAddress(env, pc, address); } catch (e) {}
+          if (!epc && address && p.property_type !== "flat") { try { neighbourSqft = await epcNeighbourSqft(env, pc, address); } catch (e) {} }
+          const a = await avmForProperty(env, pc, { ...p, ...extra, areaTrusted: !!epc, neighbourSqft }, v.estimate, address, askingPrice);
+          if (a) a.reasons = [...(a.reasons || []), ...epcAreaNotes(epc, p.internal_area)].slice(0, 5);
+          out.floorArea = { used: p.internal_area, epc: epc ? epc.sqft : null, epcDate: epc ? epc.date : null, neighbours: neighbourSqft };
           out.avm = a;
           if (a && a.ok) {
             out.refinanceValue = a.refinanceValue;
@@ -2133,6 +2230,12 @@ function avmMedian(a) {
 export function avmCheckFloorArea(subject, sold) {
   const sqft = Number(subject.sqft);
   if (subject.type === "flat" || !(sqft > 0)) return { sqft, adjusted: false };
+  // A floor area backed by the home's own energy certificate is never replaced with a typical size.
+  if (subject.areaTrusted) return { sqft, adjusted: false, trusted: true };
+  // No certificate for the home itself: next-door homes' certificates (Vincent, 4 Dec 2026) say what size
+  // it should be, better than a typical size for the area. Raised only if under 60% of the neighbours.
+  const nb = Number(subject.neighbourSqft);
+  if (nb > 0) return sqft < 0.6 * nb ? { sqft: Math.round(nb), adjusted: true, recorded: sqft, reason: "small_for_neighbours" } : { sqft, adjusted: false };
   const same = (sold || []).filter((r) => avmType(r.type) === subject.type && Number(r.sqf) >= 300 && Number(r.sqf) <= 6000);
   const beds = Number(subject.bedrooms) || 0;
   const sameBeds = beds ? same.filter((r) => Number(r.bedrooms) === beds) : [];
@@ -2779,7 +2882,9 @@ export function avmLowReasons(a, asOf) {
       ? "This home's own last sale, brought up to today's prices, is more than 20% away from our figure."
       : "A second valuation model we check against is more than 20% away from our figure.");
   }
-  if (v2.floorArea && v2.floorArea.adjusted) r.push("The floor area looks small for this type of home, so we used a typical size for similar homes nearby. Please check it.");
+  if (v2.floorArea && v2.floorArea.adjusted) r.push(v2.floorArea.reason === "small_for_neighbours"
+    ? `There's no energy certificate for this home and the floor area looks small next to the homes either side, so we used theirs (${Number(v2.floorArea.sqft).toLocaleString("en-GB")} sq ft). Please check it.`
+    : "The floor area looks small for this type of home, so we used a typical size for similar homes nearby. Please check it.");
   const sizes = comps.map((c) => Number(c.sqft)).filter((x) => x > 0);
   const subj = Number((v2.floorArea && v2.floorArea.sqft) || 0);
   if (subj && sizes.length >= 4 && (subj < Math.min(...sizes) || subj > Math.max(...sizes))) r.push(`This home is ${subj < Math.min(...sizes) ? "smaller" : "larger"} than all the closest sales.`);
@@ -3051,7 +3156,7 @@ async function avmForPropertyLevel(env, pc, p, base, address, v2On, sold, area) 
   // needs work, refreshed and high-end, so every figure is scaled by the same factor.
   let last = null;
   if (address) { try { last = await avmLastSale(env, address + ", " + pc, pc, new Date()); } catch (e) {} }
-  let w = avmValueV2({ subject: { type: p.property_type, sqft: p.internal_area, bedrooms: p.bedrooms || null, address: address ? address + ", " + pc : pc }, sold, area, lastSale: last, calibration: parseFloat(env.AVM_V2_CALIBRATION) || undefined });
+  let w = avmValueV2({ subject: { type: p.property_type, sqft: p.internal_area, bedrooms: p.bedrooms || null, areaTrusted: !!p.areaTrusted, neighbourSqft: p.neighbourSqft || null, address: address ? address + ", " + pc : pc }, sold, area, lastSale: last, calibration: parseFloat(env.AVM_V2_CALIBRATION) || undefined });
   if (w.ok && env.AVM_NATIONAL === "1") {
     try {
       const model = await avmNatModel(env);
