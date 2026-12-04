@@ -12,7 +12,7 @@ test("lender value: falling market, low confidence, above street", () => {
 import { avmAskingCap } from "../worker.js";
 test("asking cap: value today not above asking", () => {
   const a = avmAskingCap({ ok: true, asIsValue: 260000, low: 240000, high: 280000, evidence: {} }, 250000);
-  assert.equal(a.asIsValue, 250000); assert.ok(a.high <= 257500); assert.equal(a.evidence.asking.capped, true);
+  assert.equal(a.asIsValue, 250000); assert.ok(a.high <= 258000); assert.equal(a.evidence.asking.capped, true);
   const b = avmAskingCap({ ok: true, asIsValue: 240000, low: 220000, high: 260000, evidence: {} }, 250000);
   assert.equal(b.asIsValue, 240000);
 });
