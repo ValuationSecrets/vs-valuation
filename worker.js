@@ -2659,6 +2659,9 @@ export function avmConfidenceV2(f, type, opts = {}) {
     return "low";
   }
   if (f.spread <= 0.22 && f.nEff >= 30 && type !== "detached_house") return "high";
+  // AVM_CONF_NEAR (proposed 4 Dec 2026): close evidence earns High with fewer sales. Prices agree closely and the
+  // 5 nearest similar sales are within 0.15 miles: back-test 8.4% typical error, 57% within 10% (as High today).
+  if (opts.nearHigh && f.spread <= 0.22 && f.nEff >= 10 && f.near !== null && f.near !== undefined && f.near <= 0.15 && type !== "detached_house") return "high";
   return "medium";
 }
 
@@ -2673,7 +2676,7 @@ export function avmConfFeatures(w, v1) {
     floorAdj: !!(p.floorArea && p.floorArea.adjusted), mixed: !!p.mixedTypes,
     v1v2: v1 && v1.ok && w && w.value ? r3(Math.log(w.value / v1.asIsValue)) : null,
     lastWeight: p.lastWeight || 0, lastVsComp: p.lastValue && p.compValue ? r3(Math.log(p.lastValue / p.compValue)) : null,
-    streetN: p.streetSales || 0, streetVsComp: p.streetValue && p.compBeforeStreet ? r3(Math.log(p.streetValue / p.compBeforeStreet)) : null,
+    near: p.nearMiles ?? null, streetN: p.streetSales || 0, streetVsComp: p.streetValue && p.compBeforeStreet ? r3(Math.log(p.streetValue / p.compBeforeStreet)) : null,
   };
 }
 
@@ -3322,7 +3325,7 @@ async function avmForPropertyLevel(env, pc, p, base, address, v2On, sold, area) 
     } catch (e) {}
   }
   const mid = avmValue({ ...base, condition: 3 });
-  return avmApplyV2(a, mid.ok ? mid.asIsValue : null, w, avmType(p.property_type), { streetConf: env.AVM_STREET_CONF === "1", gdvConf: env.AVM_GDV_CONF === "1" });
+  return avmApplyV2(a, mid.ok ? mid.asIsValue : null, w, avmType(p.property_type), { streetConf: env.AVM_STREET_CONF === "1", gdvConf: env.AVM_GDV_CONF === "1", nearHigh: env.AVM_CONF_NEAR === "1" });
 }
 
 // Scale every v1 figure so its average-condition value matches v2's (factor limited to 0.7 to 1.4).
