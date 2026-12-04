@@ -3591,7 +3591,7 @@ const MEMBER_REFRESH_DAYS = 10;
 // Switched on with the Worker variable PRICING_V2=1, once the site and checkout show the new plans.
 // Until then the old plans (PLAN_LIMITS_V1) apply, with separate valuation and AI check allowances.
 export const PLAN_LIMITS_V2 = {
-  trial: { name: "Free trial", pd: 2, ai: 0, xray: 0 },
+  trial: { name: "Free trial", pd: 8, ai: 0, xray: 0 }, // Starter trial gets the full Starter allowance (8)
   starter: { name: "Starter", pd: 8, ai: 0, xray: 0 },
   pro: { name: "Pro", pd: 25, ai: 0, xray: 0 },
   investor: { name: "Investor", pd: 50, ai: 0, xray: 3 },
@@ -3761,7 +3761,7 @@ async function addTopup(env, b, cors) {
   if (!got) return json({ error: "Not a top-up product." }, 400, cors);
   const order = String(b.order_id || b.orderId || b.transaction_id || "").replace(/[^A-Za-z0-9_-]/g, "").slice(0, 80);
   // Without an order id, the same product for the same contact within 10 minutes is a repeat.
-  const dedupe = "topuporder:" + (order || `${id}:${got.kind}:${got.n}:${Math.floor(Date.now() / 600000)}`);
+  const dedupe = "topuporder:" + (order || `${id}:${got.kind}:${got.n}:${Math.floor(Date.now() / 60000)}`); // same pack within a minute = a GHL retry
   if (await env.USAGE.get(dedupe)) return json({ ok: true, duplicate: true, balance: await topupBalance(env, id) }, 200, cors);
   await env.USAGE.put(dedupe, "1", { expirationTtl: 400 * 86400 });
   const t = await topupRead(env, id);

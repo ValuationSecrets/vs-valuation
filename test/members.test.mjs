@@ -85,7 +85,7 @@ test("sign up, create account with a password, sign in, use plan allowances, the
   res = await call(env, "/auth/me", { method: "GET", headers: { "X-Member-Token": d.token } });
   const me = await res.json();
   assert.equal(res.status, 200);
-  assert.deepEqual(me.allowances, { valuations: 2, pd: 2, ai: 2, xray: 0 });
+  assert.deepEqual(me.allowances, { valuations: 8, pd: 8, ai: 8, xray: 0 });
   assert.equal(me.token, undefined, "a fresh 30-day token is not replaced");
 
   await hook(env, { contact_id: "abc123xyz", plan: "pro", status: "active" });
