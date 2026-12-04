@@ -132,7 +132,7 @@
 .vah-hd{display:flex;gap:12px;align-items:center;padding:14px 16px;background:#063F58;color:#fff}
 .vah-hd .vah-av{width:46px;height:46px;font-size:16px;background:#074F6E}
 .vah-hd b{display:block;font-size:15px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:180px}
-.vah-hd span{display:block;font-size:12px;opacity:.85;margin-top:2px}
+.vah-hd .vah-pl{display:block;font-size:12px;opacity:.85;margin-top:2px}
 .vah-menu a,.vah-menu button.vah-out{display:flex;align-items:center;gap:10px;width:100%;box-sizing:border-box;padding:10px 16px;color:#063F58;text-decoration:none;font:600 14px/1.2 inherit;background:none;border:0;cursor:pointer;text-align:left}
 .vah-menu a svg,.vah-menu button svg{width:17px;height:17px;flex:none;color:#074F6E}
 .vah-menu a:hover,.vah-menu button.vah-out:hover{background:#F1F3DA}
@@ -472,7 +472,7 @@ body.vah-on .me,body.vah-on .vsli-out{display:none!important}
     if(!HB){
       HB=document.createElement('div');HB.className='vah';HB.id='vsAcctHead';
       HB.innerHTML='<button type="button" class="vah-btn" aria-haspopup="true" aria-expanded="false" aria-controls="vahMenu" title="My Account"><span class="vah-av"></span><span class="vah-t"><b></b><small>My Account</small></span><i class="vah-chev" aria-hidden="true"></i></button>'+
-        '<div class="vah-menu" id="vahMenu" hidden><div class="vah-hd"><span class="vah-av"></span><div><b></b><span></span></div></div>'+
+        '<div class="vah-menu" id="vahMenu" hidden><div class="vah-hd"><span class="vah-av"></span><div><b></b><span class="vah-pl"></span></div></div>'+
         TABS.map(function(t){return '<a href="#account/'+t[0]+'" data-t="'+t[0]+'">'+ic({profile:'user',membership:'star',settings:'gear',billing:'card'}[t[0]])+esc(t[1])+'</a>'}).join('')+
         '<hr><button type="button" class="vah-out">'+ic('out')+'Log out</button></div>';
       document.body.appendChild(HB);
@@ -499,7 +499,7 @@ body.vah-on .me,body.vah-on .vsli-out{display:none!important}
     HB.querySelector('.vah-t b').textContent=first||'Account';
     HB.querySelector('.vah-hd b').textContent=A?fullName(A):'';
     var pl=A&&plan(A),st=A&&status(A);
-    HB.querySelector('.vah-hd span').textContent=A?((pl?pl.name:'Member')+(st?' · '+st[1]:'')):'';
+    HB.querySelector('.vah-pl').textContent=A?((pl?pl.name:'Member')+(st?' · '+st[1]:'')):'';
   }
   // Desktop: beside the plan pill, which moves left to make room. Mobile: in the top bar, just left of Menu.
   function place(){
