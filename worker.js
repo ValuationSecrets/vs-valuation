@@ -4125,6 +4125,10 @@ async function handleAvmTest(env, url, cors) {
 //   POST /auth/password { code, password } Sets the password (PBKDF2), uses the link up: { token, member }.
 //   POST /auth/login    { email, password } Answers { token, member }. 10 wrong tries per email per hour.
 //   GET|POST /auth/progress  With X-Member-Token. The member's training ticks { done: { key: 1 } }; POST replaces them.
+//   GET /auth/account                Signed-in member's own account (profile, privacy, prefs, plan, history) + lesson progress.
+//   POST /auth/account/profile|photo|prefs|password|email|delete  Change own record (password/email/delete need current password).
+//   GET /auth/account/photo          Own profile photo (data URL) or null.
+//   GET /auth/billing                Own GHL subscriptions + payments (needs payments read scopes on the GHL token).
 //   GET  /auth/me       With X-Member-Token. Answers the member's name, plan, allowances and use this
 //                       month, plus a fresh token when the current one has under 10 days left.
 //   POST /admin/member  (ADMIN_KEY) Add or change a member by hand: { id, email, name, plan, status }.
@@ -4664,14 +4668,126 @@ async function handleAuth(request, env, url, cors, ctx) {
     if (!who.ok) return json({ error: who.error }, who.status, cors);
     const key = "progress:" + who.id;
     let old = null; try { old = JSON.parse((await env.USAGE.get(key)) || "null"); } catch (e) { old = null; }
-    if (request.method === "GET") return json({ ok: true, done: (old && old.done) || {}, at: (old && old.at) || null }, 200, cors);
+    if (request.method === "GET") return json({ ok: true, done: (old && old.done) || {}, recent: (old && old.recent) || [], at: (old && old.at) || null }, 200, cors);
     const b = await body();
     if (!b || typeof b.done !== "object" || !b.done || Array.isArray(b.done)) return json({ error: "Invalid request." }, 400, cors);
     const done = cleanProgress(b.done);
-    if (old && JSON.stringify(old.done || {}) === JSON.stringify(done)) return json({ ok: true, done, at: old.at, unchanged: true }, 200, cors);
+    const recent = Array.isArray(b.recent) ? cleanRecent(b.recent) : (old && old.recent) || [];
+    if (old && JSON.stringify(old.done || {}) === JSON.stringify(done) && JSON.stringify(old.recent || []) === JSON.stringify(recent)) return json({ ok: true, done, recent, at: old.at, unchanged: true }, 200, cors);
     const at = new Date().toISOString();
-    await env.USAGE.put(key, JSON.stringify({ done, at }));
-    return json({ ok: true, done, at }, 200, cors);
+    await env.USAGE.put(key, JSON.stringify({ done, recent, at }));
+    return json({ ok: true, done, recent, at }, 200, cors);
+  }
+
+  // ---- Member account area: each route only ever reads or changes the signed-in member's own record. ----
+  if (url.pathname.startsWith("/auth/account")) {
+    const who = await verifyMember(request, env);
+    if (!who.ok) return json({ error: who.error }, who.status, cors);
+    const m = await getMember(env, who.id);
+    if (!m) return json({ error: "We couldn't find your membership. Please contact us." }, 404, cors);
+    const save = async (rec) => { await env.USAGE.put("member:" + rec.id, JSON.stringify(rec)); return rec; };
+
+    if (request.method === "GET" && url.pathname === "/auth/account") {
+      const prog = await env.USAGE.get("progress:" + who.id).then((v) => JSON.parse(v || "null")).catch(() => null);
+      return json({ ok: true, account: accountView(m), progress: { done: (prog && prog.done) || {}, recent: (prog && prog.recent) || [], at: (prog && prog.at) || null } }, 200, cors);
+    }
+    if (request.method === "GET" && url.pathname === "/auth/account/photo") {
+      const p = await env.USAGE.get("photo:" + who.id);
+      return json({ ok: true, photo: p || null }, 200, cors);
+    }
+    if (request.method !== "POST") return json({ error: "Not found." }, 404, cors);
+    const b = await body();
+    if (!b || typeof b !== "object") return json({ error: "Invalid request." }, 400, cors);
+    if (!(await underLimit(env, "acctw:" + who.id, 120, 3600))) return json({ error: "Too many changes in a short time. Please try again in an hour." }, 429, cors);
+
+    if (url.pathname === "/auth/account/profile") {
+      const r = cleanProfile(b.profile || {});
+      if (r.error) return json({ error: r.error }, 400, cors);
+      const next = { ...m, profile: r.profile, privacy: cleanPrivacy(b.privacy || m.privacy || {}), updated: new Date().toISOString() };
+      const name = [r.profile.first, r.profile.last].filter(Boolean).join(" ");
+      if (name) next.name = name;
+      await save(next);
+      // Keep the GHL contact in step (name and phone), so emails greet them correctly.
+      if (env.GHL_API_TOKEN && !m.test) {
+        const up = {};
+        if (r.profile.first) up.firstName = r.profile.first;
+        if (r.profile.last) up.lastName = r.profile.last;
+        if (r.profile.phone) up.phone = r.profile.phone;
+        if (Object.keys(up).length) await ghl(env, "PUT", "/contacts/" + encodeURIComponent(m.id), up).catch(() => {});
+      }
+      return json({ ok: true, account: accountView(next) }, 200, cors);
+    }
+    if (url.pathname === "/auth/account/photo") {
+      if (b.photo === null || b.photo === "") { await env.USAGE.delete("photo:" + who.id); await save({ ...m, hasPhoto: false }); return json({ ok: true, photo: null }, 200, cors); }
+      if (typeof b.photo !== "string" || !/^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/.test(b.photo)) return json({ error: "Please choose a JPG, PNG or WebP image." }, 400, cors);
+      if (b.photo.length > 300000) return json({ error: "That photo is too large. Please choose a smaller one." }, 400, cors);
+      await env.USAGE.put("photo:" + who.id, b.photo);
+      await save({ ...m, hasPhoto: true, photoAt: new Date().toISOString() });
+      return json({ ok: true, photo: b.photo }, 200, cors);
+    }
+    if (url.pathname === "/auth/account/prefs") {
+      const prefs = cleanPrefs(b.prefs || {});
+      const next = await save({ ...m, prefs });
+      // Marketing choice goes to GHL as a tag, so campaigns can leave them out.
+      if (env.GHL_API_TOKEN && !m.test && (!m.prefs || !!m.prefs.marketing !== prefs.marketing)) {
+        const cid = encodeURIComponent(m.id);
+        if (prefs.marketing) await ghl(env, "DELETE", `/contacts/${cid}/tags`, { tags: ["vs-marketing-optout"] }).catch(() => {});
+        else await ghl(env, "POST", `/contacts/${cid}/tags`, { tags: ["vs-marketing-optout"] }).catch(() => {});
+      }
+      return json({ ok: true, account: accountView(next) }, 200, cors);
+    }
+    // Password and email changes need the current password.
+    const pwOk = async () => !!(m.pw && typeof b.current === "string" && sameKey(await pwHash(b.current.slice(0, 200), m.pw.salt, m.pw.iter || PW_ITERATIONS), m.pw.hash));
+    if (url.pathname === "/auth/account/password") {
+      if (!(await underLimit(env, "acctpw:" + who.id, 10, 3600))) return json({ error: "Too many tries. Please wait an hour." }, 429, cors);
+      if (!(await pwOk())) return json({ error: "Your current password isn't right." }, 401, cors);
+      const problem = passwordProblem(b.password, m.email);
+      if (problem) return json({ error: problem }, 400, cors);
+      const salt = hex(crypto.getRandomValues(new Uint8Array(16)));
+      await save({ ...m, pw: { salt, iter: PW_ITERATIONS, hash: await pwHash(b.password, salt, PW_ITERATIONS), set: new Date().toISOString() } });
+      return json({ ok: true }, 200, cors);
+    }
+    if (url.pathname === "/auth/account/email") {
+      if (!(await underLimit(env, "acctpw:" + who.id, 10, 3600))) return json({ error: "Too many tries. Please wait an hour." }, 429, cors);
+      if (!(await pwOk())) return json({ error: "Your current password isn't right." }, 401, cors);
+      const email = cleanEmail(b.email);
+      if (!email) return json({ error: "Please enter a valid email address." }, 400, cors);
+      if (email === m.email) return json({ ok: true, account: accountView(m) }, 200, cors);
+      const other = await memberByEmail(env, email);
+      if (other && other.id !== m.id) return json({ error: "That email is already used by another membership." }, 409, cors);
+      if (env.GHL_API_TOKEN && !m.test) {
+        try { await ghl(env, "PUT", "/contacts/" + encodeURIComponent(m.id), { email }); }
+        catch (e) { return json({ error: "We couldn't update your email just now. Please try again or contact us." }, 502, cors); }
+      }
+      const next = await saveMember(env, { ...m, email });
+      return json({ ok: true, account: accountView(next) }, 200, cors);
+    }
+    if (url.pathname === "/auth/account/delete") {
+      if (b.cancel) { const { deleteRequest, ...rest } = m; await save(rest); return json({ ok: true, account: accountView(rest) }, 200, cors); }
+      if (!(await pwOk())) return json({ error: "Your current password isn't right." }, 401, cors);
+      if (String(b.confirm || "").trim().toUpperCase() !== "DELETE") return json({ error: "Please type DELETE to confirm." }, 400, cors);
+      const next = await save({ ...m, deleteRequest: { at: new Date().toISOString(), reason: String(b.reason || "").slice(0, 500) } });
+      if (env.GHL_API_TOKEN && !m.test) await ghl(env, "POST", `/contacts/${encodeURIComponent(m.id)}/tags`, { tags: ["vs-delete-request"] }).catch(() => {});
+      return json({ ok: true, account: accountView(next) }, 200, cors);
+    }
+    return json({ error: "Not found." }, 404, cors);
+  }
+
+  // Billing: the member's own subscription and payments from GHL (needs the payments read permissions on the GHL token).
+  if (request.method === "GET" && url.pathname === "/auth/billing") {
+    const who = await verifyMember(request, env);
+    if (!who.ok) return json({ error: who.error }, who.status, cors);
+    const m = await getMember(env, who.id);
+    if (!m) return json({ error: "We couldn't find your membership." }, 404, cors);
+    if (!env.GHL_API_TOKEN || m.test) return json({ ok: true, available: false, reason: "not-connected" }, 200, cors);
+    const loc = env.GHL_LOCATION_ID || GHL_LOCATION;
+    const q = `altId=${loc}&altType=location&contactId=${encodeURIComponent(m.id)}&limit=50`;
+    const get = (p) => fetch(GHL_API + p, { headers: { Authorization: "Bearer " + env.GHL_API_TOKEN, Version: GHL_API_VERSION, Accept: "application/json" } });
+    const [s, t] = await Promise.all([get("/payments/subscriptions?" + q), get("/payments/transactions?" + q)]);
+    if (s.status === 401 || s.status === 403 || t.status === 401 || t.status === 403) return json({ ok: true, available: false, reason: "permissions" }, 200, cors);
+    if (!s.ok || !t.ok) return json({ ok: true, available: false, reason: "error" }, 200, cors);
+    const sj = await s.json().catch(() => ({})), tj = await t.json().catch(() => ({}));
+    return json({ ok: true, available: true, subscriptions: billingSubs(sj), payments: billingPayments(tj) }, 200, cors);
   }
 
   if (request.method === "POST" && url.pathname === "/auth/logout") return json({ ok: true }, 200, cors);
@@ -4679,6 +4795,94 @@ async function handleAuth(request, env, url, cors, ctx) {
 }
 
 // Lesson ticks from the site: { "lesson-1": true, ... }. Keeps up to 200 short keys, sorted, values 1.
+// ---- Member account area helpers ----
+const PROFILE_TEXT = { first: 60, last: 60, display: 60, phone: 30, city: 60, country: 60, bio: 600, company: 100, role: 100, website: 200, linkedin: 200 };
+export const INTERESTS = ["Buy to let", "HMO", "Flips", "BRRR / refinance", "Serviced accommodation", "Commercial", "Development", "Land", "Lease options", "Deal sourcing"];
+export const PRIVACY_FIELDS = ["bio", "city", "company", "role", "website", "linkedin", "years", "interests", "expertise"];
+const strip = (s, n) => String(s == null ? "" : s).replace(/[<>]/g, "").replace(/\s+/g, " ").trim().slice(0, n);
+export function cleanProfile(p) {
+  const out = {};
+  for (const [k, n] of Object.entries(PROFILE_TEXT)) out[k] = k === "bio" ? String(p[k] == null ? "" : p[k]).replace(/[<>]/g, "").trim().slice(0, n) : strip(p[k], n);
+  for (const k of ["website", "linkedin"]) {
+    if (!out[k]) continue;
+    if (!/^https?:\/\//i.test(out[k])) out[k] = "https://" + out[k];
+    try { const u = new URL(out[k]); if (!/^https?:$/.test(u.protocol) || !u.hostname.includes(".")) throw 0; out[k] = u.href; } catch (e) { return { error: k === "website" ? "Please check your website address." : "Please check your LinkedIn address." }; }
+  }
+  if (out.linkedin && !/(^|\.)linkedin\.com$/i.test(new URL(out.linkedin).hostname)) return { error: "Your LinkedIn address should be a linkedin.com link." };
+  if (out.phone && !/^\+?[0-9 ()-]{7,20}$/.test(out.phone)) return { error: "Please check your contact number." };
+  const y = p.years === "" || p.years == null ? null : Number(p.years);
+  out.years = y == null || !Number.isFinite(y) ? null : Math.max(0, Math.min(60, Math.round(y)));
+  out.interests = (Array.isArray(p.interests) ? p.interests : []).filter((x) => INTERESTS.includes(x)).slice(0, INTERESTS.length);
+  out.expertise = (Array.isArray(p.expertise) ? p.expertise : []).map((x) => strip(x, 40)).filter(Boolean).slice(0, 12);
+  return { profile: out };
+}
+export function cleanPrivacy(p) {
+  const show = {};
+  PRIVACY_FIELDS.forEach((k) => { show[k] = !!(p.show && p.show[k]); });
+  return { visible: !!p.visible, show };
+}
+export function cleanPrefs(p) {
+  const n = p.notify || {};
+  let tz = strip(p.tz, 60);
+  try { if (tz) new Intl.DateTimeFormat("en-GB", { timeZone: tz }); } catch (e) { tz = ""; }
+  return {
+    notify: { account: true, product: n.product !== false, training: n.training !== false, valuations: n.valuations !== false },
+    marketing: !!p.marketing,
+    tz: tz || "Europe/London",
+    contact: ["email", "phone", "whatsapp"].includes(p.contact) ? p.contact : "email",
+  };
+}
+// Everything the member area shows about the member's own record. Never includes the password hash.
+export function accountView(m) {
+  const firstActive = (Array.isArray(m.history) ? m.history : []).find((h) => statusOn(h.status));
+  const p = m.profile || {};
+  const parts = (m.name || "").split(" ");
+  const profile = { first: p.first || parts[0] || "", last: p.last || parts.slice(1).join(" "), display: p.display || "", phone: p.phone || "", city: p.city || "", country: p.country || "", bio: p.bio || "", company: p.company || "", role: p.role || "", website: p.website || "", linkedin: p.linkedin || "", years: p.years == null ? null : p.years, interests: p.interests || [], expertise: p.expertise || [] };
+  return {
+    ...memberView(m),
+    joined: m.joined || null,
+    memberSince: (firstActive && firstActive.t) || m.joined || null,
+    billing: m.billing || "",
+    trial: /trial/i.test(m.status || ""),
+    history: (Array.isArray(m.history) ? m.history : []).filter((h) => !h.test).map((h) => ({ t: h.t, plan: h.plan, status: h.status, billing: h.billing })),
+    profile,
+    privacy: cleanPrivacy(m.privacy || {}),
+    prefs: cleanPrefs(m.prefs || { marketing: true }),
+    hasPhoto: !!m.hasPhoto,
+    passwordSet: (m.pw && m.pw.set) || null,
+    deleteRequest: m.deleteRequest || null,
+  };
+}
+const money = (v) => { const n = Number(v); return Number.isFinite(n) ? Math.round(n * 100) / 100 : null; };
+export function billingSubs(j) {
+  const list = Array.isArray(j && j.data) ? j.data : [];
+  return list.slice(0, 20).map((s) => ({
+    id: String(s._id || s.id || ""),
+    name: strip(s.entitySourceName || (s.entitySource && s.entitySource.name) || s.name || "Subscription", 120),
+    status: strip(s.status || "", 30),
+    amount: money(s.amount), currency: strip(s.currency || "GBP", 5).toUpperCase(),
+    interval: strip((s.recurring && s.recurring.interval) || (s.subscriptionSnapshot && s.subscriptionSnapshot.interval) || s.interval || "", 20),
+    started: s.startDate || s.createdAt || null,
+    next: s.nextBillingDate || (s.subscriptionSnapshot && (s.subscriptionSnapshot.nextBillingDate || s.subscriptionSnapshot.current_period_end)) || null,
+    cancelled: s.cancelledAt || s.canceledAt || null,
+  }));
+}
+export function billingPayments(j) {
+  const list = Array.isArray(j && j.data) ? j.data : [];
+  return list.slice(0, 50).map((t) => ({
+    id: String(t._id || t.id || ""),
+    name: strip(t.entitySourceName || (t.entitySource && t.entitySource.name) || t.description || "Payment", 120),
+    status: strip(t.status || "", 30),
+    amount: money(t.amount), currency: strip(t.currency || "GBP", 5).toUpperCase(),
+    date: t.createdAt || t.updatedAt || null,
+    receipt: /^https:\/\//.test(t.receiptUrl || "") ? t.receiptUrl : (/^https:\/\//.test(t.invoiceUrl || "") ? t.invoiceUrl : null),
+  }));
+}
+
+export function cleanRecent(a) {
+  const seen = new Set();
+  return a.filter((x) => x && /^[A-Za-z0-9_.:-]{1,60}$/.test(x.k) && !isNaN(Date.parse(x.at))).filter((x) => !seen.has(x.k) && seen.add(x.k)).slice(0, 10).map((x) => ({ k: x.k, at: new Date(x.at).toISOString() }));
+}
 export function cleanProgress(o) {
   const out = {};
   Object.keys(o || {}).filter((k) => /^[A-Za-z0-9_.:-]{1,60}$/.test(k) && o[k]).sort().slice(0, 200).forEach((k) => { out[k] = 1; });
