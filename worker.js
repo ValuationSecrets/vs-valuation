@@ -3475,7 +3475,10 @@ async function avmForPropertyLevel(env, pc, p, base, address, v2On, sold, area) 
   let last = null;
   if (address) { try { last = await avmLastSale(env, address + ", " + pc, pc, new Date()); } catch (e) {} }
   // AVM_STREET_W (e.g. 0.6) turns on the same-street anchor: the subject postcode's own Land Registry sales.
-  const streetWeight = parseFloat(env.AVM_STREET_W) || 0;
+  // AVM_RETUNE=1 (Vincent approved 4 Dec 2026): retuned comparable model. Back-test on 3,741 sales in 25 areas:
+  // median error 9.7% -> 9.0%, within 10% 51.9% -> 54.2%, detached 13.5% -> 11.3%. Unset the var to go back.
+  const RT = env.AVM_RETUNE === "1" ? { sizeBeta: 0.6, maxMonths: 60, trimPsf: 0.5, recencyV2: 24, calibration: 0.97, streetWeight: 0.15, distScale: 0.05 } : {};
+  const streetWeight = RT.streetWeight || parseFloat(env.AVM_STREET_W) || 0;
   let streetSales;
   if (streetWeight && address) {
     try {
@@ -3494,9 +3497,9 @@ async function avmForPropertyLevel(env, pc, p, base, address, v2On, sold, area) 
       if (here) soldV2 = sold.map((r) => { const m = geoMiles(here, geo[avmPostcodeOf(r.address)]); if (m === null) return r; geoN++; return { ...r, distance: m.toFixed(3) + " mi" }; });
     } catch (e) {}
   }
-  let w = avmValueV2({ subject: { type: p.property_type, sqft: p.internal_area, bedrooms: p.bedrooms || null, areaTrusted: !!p.areaTrusted, neighbourSqft: p.neighbourSqft || null, address: address ? address + ", " + pc : pc }, sold: soldV2, area, lastSale: last, calibration: parseFloat(env.AVM_V2_CALIBRATION) || undefined, streetWeight, streetSales, distScale: parseFloat(env.AVM_DIST_SCALE) || undefined,
+  let w = avmValueV2({ subject: { type: p.property_type, sqft: p.internal_area, bedrooms: p.bedrooms || null, areaTrusted: !!p.areaTrusted, neighbourSqft: p.neighbourSqft || null, address: address ? address + ", " + pc : pc }, sold: soldV2, area, lastSale: last, calibration: RT.calibration || parseFloat(env.AVM_V2_CALIBRATION) || undefined, streetWeight, streetSales, distScale: RT.distScale || parseFloat(env.AVM_DIST_SCALE) || undefined,
     // Retune (4 Dec 2026, back-test on 3,741 sales): vars AVM_SIZE_BETA, AVM_MAX_MONTHS, AVM_TRIM, AVM_RECENCY. Unset = old behaviour.
-    sizeBeta: parseFloat(env.AVM_SIZE_BETA) || undefined, maxMonths: parseFloat(env.AVM_MAX_MONTHS) || undefined, trimPsf: parseFloat(env.AVM_TRIM) || undefined, recencyV2: parseFloat(env.AVM_RECENCY) || undefined });
+    sizeBeta: RT.sizeBeta || parseFloat(env.AVM_SIZE_BETA) || undefined, maxMonths: RT.maxMonths || parseFloat(env.AVM_MAX_MONTHS) || undefined, trimPsf: RT.trimPsf || parseFloat(env.AVM_TRIM) || undefined, recencyV2: RT.recencyV2 || parseFloat(env.AVM_RECENCY) || undefined });
   if (w.ok) w.parts.located = geoN;
   if (w.ok && env.AVM_NATIONAL === "1") {
     try {
