@@ -1,0 +1,76 @@
+<!-- VS PAP invite page (GHL page /pap-join, one Custom HTML element). Calls the Worker's /pap/invite and /pap/join. -->
+<style>
+  html,body{margin:0;background:#EAF0F2}
+  #vsPap{font-family:system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;color:#0B2530;min-height:100vh;display:flex;flex-direction:column;align-items:center;padding:0 16px 48px;box-sizing:border-box}
+  #vsPap *{box-sizing:border-box}
+  #vsPap .top{width:100%;max-width:520px;display:flex;align-items:center;gap:10px;padding:28px 0 18px;color:#063F58;font-weight:800;font-size:20px;letter-spacing:-.01em}
+  #vsPap .top b{color:#9FA725}
+  #vsPap .card{width:100%;max-width:520px;background:#fff;border:1px solid #D6E2E7;border-top:4px solid #9FA725;border-radius:16px;padding:28px 28px 24px;box-shadow:0 6px 18px rgba(11,37,48,.08)}
+  #vsPap .eyebrow{display:inline-block;font-size:11.5px;font-weight:800;letter-spacing:.1em;text-transform:uppercase;color:#063F58;background:#F1F3DA;border-radius:999px;padding:4px 10px;margin-bottom:12px}
+  #vsPap h1{font-size:26px;line-height:1.2;margin:0 0 8px;color:#063F58;letter-spacing:-.015em}
+  #vsPap p{font-size:15.5px;line-height:1.5;margin:0 0 14px;color:#33505C}
+  #vsPap ul{margin:0 0 18px;padding-left:20px;color:#33505C;font-size:15px;line-height:1.6}
+  #vsPap label{display:block;font-size:13.5px;font-weight:700;color:#4D6470;margin:14px 0 6px}
+  #vsPap input{width:100%!important;font:inherit;font-size:16px;padding:12px 14px;min-height:46px;border:1px solid #BFD0D7;border-radius:10px;background:#fff;color:#0B2530;margin:0!important}
+  #vsPap input:focus{outline:none;border-color:#074F6E;box-shadow:0 0 0 3px rgba(7,79,110,.18)}
+  #vsPap button{width:100%;margin-top:20px;font:inherit;font-size:16px;font-weight:800;color:#0B2530;background:#9FA725;border:0;border-radius:999px;padding:14px 18px;cursor:pointer}
+  #vsPap button:hover{background:#B2BA34}
+  #vsPap button:disabled{opacity:.6;cursor:wait}
+  #vsPap .err{color:#B3261E;font-weight:600;font-size:14.5px;margin-top:12px;min-height:1px}
+  #vsPap .small{font-size:13px;color:#4D6470;margin:16px 0 0}
+  #vsPap .done{border-left:4px solid #9FA725;background:#F7F9EC;border-radius:10px;padding:14px 16px;margin:6px 0 0;font-size:15.5px;line-height:1.5;color:#0B2530}
+  #vsPap .signin{display:inline-block;margin-top:16px;color:#074F6E;font-weight:700}
+  #vsPap .hide{display:none!important}
+</style>
+<div id="vsPap">
+  <div class="top"><svg width="30" height="30" viewBox="0 0 32 32" aria-hidden="true"><path d="M4 15.5 16 5l12 10.5" fill="none" stroke="#063F58" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/><path d="M7.5 13.5V27h17V13.5" fill="none" stroke="#063F58" stroke-width="2.6" stroke-linejoin="round"/><rect x="11" y="19" width="2.8" height="5.5" rx=".6" fill="#9FA725"/><rect x="14.6" y="16.5" width="2.8" height="8" rx=".6" fill="#9FA725"/><rect x="18.2" y="14" width="2.8" height="10.5" rx=".6" fill="#9FA725"/></svg><span>Valuation <b>Secrets</b></span></div>
+  <div class="card">
+    <div id="vpLoading"><p>Checking your invite link…</p></div>
+    <div id="vpClosed" class="hide"><span class="eyebrow">PAP members</span><h1>This link isn't working</h1><p id="vpClosedMsg"></p><a class="signin" href="/#signin">Already have an account? Sign in</a></div>
+    <form id="vpForm" class="hide" novalidate>
+      <span class="eyebrow">PAP members</span>
+      <h1>Create your Valuation Secrets account</h1>
+      <p>As a PAP franchise partner you get the Partner plan free for the length of your franchise licence. There's no payment and no trial.</p>
+      <ul><li>100 valuations a month</li><li>8 Equity X-Rays a month</li><li>Saved Properties, Deal Stacker and all the calculators</li></ul>
+      <label for="vpName">Full name</label>
+      <input id="vpName" autocomplete="name" maxlength="60" required>
+      <label for="vpEmail">Email (the one you use for your franchise)</label>
+      <input id="vpEmail" type="email" autocomplete="email" required>
+      <button type="submit" id="vpGo">Create my account</button>
+      <div class="err" id="vpErr" role="alert"></div>
+      <p class="small">We'll email you a link to set your password. Using a different email from the one on your franchise record means the team has to check it first.</p>
+    </form>
+    <div id="vpDone" class="hide"><span class="eyebrow">PAP members</span><h1 id="vpDoneH">Check your email</h1><div class="done" id="vpDoneMsg"></div><a class="signin" href="/#signin">Go to sign in</a></div>
+  </div>
+</div>
+<script>
+(function(){
+  if (window.__vsPapJoin) return; window.__vsPapJoin = 1;
+  var W = "https://vs-valuation.still-bonus-0cfa.workers.dev";
+  var code = (location.hash || "").replace(/^#/, "").replace(/[^a-zA-Z0-9]/g, "");
+  function $(id){ return document.getElementById(id); }
+  function show(id){ ["vpLoading","vpClosed","vpForm","vpDone"].forEach(function(x){ $(x).classList.toggle("hide", x !== id); }); }
+  function closed(m){ $("vpClosedMsg").textContent = m || "Please ask the team in your PAP group for the latest link."; show("vpClosed"); }
+  if (!code) { closed("This page needs the full invite link. Please copy the whole link from your PAP group."); return; }
+  fetch(W + "/pap/invite?c=" + encodeURIComponent(code)).then(function(r){ return r.json(); }).then(function(d){
+    if (d && d.open) { show("vpForm"); $("vpName").focus(); } else closed(d && d.message);
+  }).catch(function(){ closed("We couldn't check your link just now. Please refresh the page in a minute."); });
+  $("vpForm").addEventListener("submit", function(e){
+    e.preventDefault();
+    var name = $("vpName").value.trim(), email = $("vpEmail").value.trim();
+    $("vpErr").textContent = "";
+    if (name.length < 2) { $("vpErr").textContent = "Please enter your full name."; return; }
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) { $("vpErr").textContent = "Please enter a valid email address."; return; }
+    $("vpGo").disabled = true; $("vpGo").textContent = "Creating your account…";
+    fetch(W + "/pap/join", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ c: code, name: name, email: email }) })
+      .then(function(r){ return r.json().then(function(d){ return { s: r.status, d: d }; }); })
+      .then(function(x){
+        if (x.s === 410) return closed(x.d.error);
+        if (!x.d.ok) throw new Error(x.d.error || "Something went wrong. Please try again.");
+        $("vpDoneH").textContent = x.d.status === "pending" ? "Thanks, we've got your details" : x.d.status === "paying" ? "You already have a plan" : "Check your email";
+        $("vpDoneMsg").textContent = x.d.message; show("vpDone");
+      })
+      .catch(function(err){ $("vpErr").textContent = err.message || "Something went wrong. Please try again."; $("vpGo").disabled = false; $("vpGo").textContent = "Create my account"; });
+  });
+})();
+</script>
