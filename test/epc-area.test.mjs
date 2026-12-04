@@ -43,3 +43,15 @@ test("neighbours' size replaces the typical-size guess for a home with no certif
   const r = avmCheckFloorArea({ type: "terraced_house", sqft: 400, bedrooms: 3, neighbourSqft: 730 }, sold);
   assert.equal(r.sqft, 730); assert.equal(r.reason, "small_for_neighbours");
 });
+
+import { epcMatchComp, epcAgeText } from "../worker.js";
+test("comparable sale address matches its certificate", () => {
+  const homes = [{ address: "12 Foo Road, Townsville", cert: "a" }, { address: "Flat 2, 10 Foo Road", cert: "b" }, { address: "120 Foo Road", cert: "c" }];
+  assert.equal(epcMatchComp(homes, "12, Foo Road, Townsville, AB1 2CD").cert, "a");
+  assert.equal(epcMatchComp(homes, "12 Foo Road, AB1 2CD").cert, "a");
+  assert.equal(epcMatchComp(homes, "Flat 2, 10 Foo Road, Townsville, AB1 2CD").cert, "b");
+  assert.equal(epcMatchComp(homes, "14 Foo Road, AB1 2CD"), null);
+  assert.equal(epcAgeText("England and Wales: 1967-1975"), "1967 to 1975");
+  assert.equal(epcAgeText("before 1900"), "Before 1900");
+  assert.equal(epcAgeText("2012 onwards"), "2012 onwards");
+});

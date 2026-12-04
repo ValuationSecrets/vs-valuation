@@ -1482,6 +1482,7 @@ async function handleAdminXray(request, env, url, cors) {
 //   GET  /pd/status         this member's allowance, recent valuations and area trend
 //   GET  /pd/epc?postcode=   homes with an energy certificate at a postcode, free
 //   GET  /pd/epc/home?cert=  floor area, type and age from one certificate, free
+//   GET  /pd/comp-facts?address=&postcode=  one sale's certificate facts and own sale history (side-by-side), free
 //   POST /pd/value           one valuation: sale value, range and refinance value (optional askingPrice)
 //   POST /pd/listing-read    reads listing screenshots (floor plan, photos, price) to fill in the form
 // Uses PROPERTYDATA_API_KEY, and EPC_API_TOKEN or EPC_API_KEY (get-energy-performance-data bearer token). Allowance per member per
@@ -1743,7 +1744,35 @@ function epcFacts(doc) {
     builtForm: /end/i.test(form) ? "end" : /mid/i.test(form) ? "mid" : null,
     constructionDate: epcAge(ageBand),
     rooms: rooms > 0 ? rooms : null,
+    // For the comparable side-by-side (4 Dec 2026): build era as words, built form, energy rating.
+    ageBand: epcAgeText(ageBand),
+    form: /end/i.test(form) ? "End terrace" : /mid/i.test(form) ? "Mid terrace" : /semi/i.test(form) ? "Semi-detached" : /^detached/i.test(form) ? "Detached" : null,
+    rating: (() => { const r = String(epcFind(doc, ["current_energy_rating", "currentEnergyRating", "energy_rating_current", "currentEnergyEfficiencyBand", "current_energy_efficiency_band"]) ?? "").trim().toUpperCase(); return /^[A-G]$/.test(r) ? r : null; })(),
   };
+}
+// "1950-1966", "England and Wales: 1967-1975", "before 1900", "2007 onwards" -> "1967 to 1975" style words, else null.
+export function epcAgeText(band) {
+  const s = String(band || "");
+  if (/before\s*1900/i.test(s)) return "Before 1900";
+  const r = s.match(/(\d{4})\s*-\s*(\d{4})/);
+  if (r) return r[1] + " to " + r[2];
+  const o = s.match(/(\d{4})\s*onwards/i);
+  if (o) return o[1] + " onwards";
+  const y = s.match(/^\s*(\d{4})\s*$/);
+  return y ? "Around " + y[1] : null;
+}
+// Matches a comparable's sale address ("12, Foo Road, Town, AB1 2CD") to an energy certificate: tries the
+// address without the postcode, then shorter, keeping at least a number and a street name.
+export function epcMatchComp(homes, address) {
+  const pc = avmPostcodeOf(address);
+  const parts = String(address || "").split(",").map((x) => x.trim()).filter((x) => x && (!pc || x.toUpperCase().replace(/\s+/g, "") !== pc.replace(" ", "")));
+  for (let n = parts.length; n >= 1; n--) {
+    const a = parts.slice(0, n).join(", ");
+    if (!/\d/.test(a) || !/[a-z]{3}/i.test(a.replace(/^(flat|apartment)\b/i, ""))) continue;
+    const h = epcMatchHome(homes, a);
+    if (h) return h;
+  }
+  return null;
 }
 
 // The home's own energy certificate, found by postcode and address (4 Dec 2026, Vincent: floor area should come
@@ -1788,6 +1817,47 @@ async function epcForAddress(env, pc, address) {
     } catch (e) { return null; }
   }
   return facts && facts.floorAreaSqft ? { sqft: facts.floorAreaSqft, date: h.date, cert: h.cert } : null;
+}
+// One comparable's facts for the side-by-side (4 Dec 2026, Vincent): its energy certificate (size, era, form, rooms,
+// rating) and its own Land Registry sale history. Free open data, cached (postcode list 30 days, certificate 1 year).
+async function compFacts(env, address, postcodeHint) {
+  const pc = pdPostcode(avmPostcodeOf(address) || postcodeHint || "");
+  if (!pc) return { found: false };
+  const out = { postcode: pc, epc: null, history: [] };
+  try {
+    const own = (await lrHistory(env, pc)).filter((t) => t.cat !== "B" && avmMatchLrAddress(address, t))
+      .map((t) => ({ date: t.date, price: t.price, tenure: t.tenure || null, type: t.type || null })).sort((a, b) => b.date.localeCompare(a.date));
+    const seen = new Set(); out.history = own.filter((t) => { const k = t.date + t.price; if (seen.has(k)) return false; seen.add(k); return true; }).slice(0, 8);
+  } catch (e) {}
+  if (!(env.EPC_API_TOKEN || env.EPC_API_KEY)) return out;
+  const auth = { Accept: "application/json", Authorization: "Bearer " + (env.EPC_API_TOKEN || env.EPC_API_KEY) };
+  const lk = "epcaddr1:" + pc.replace(" ", "");
+  let homes = JSON.parse(await env.USAGE.get(lk) || "null");
+  if (!homes) {
+    try {
+      const res = await fetch(`${EPC_BASE}/api/domestic/search?postcode=${encodeURIComponent(pc)}&page_size=500`, { headers: auth });
+      if (!res.ok) return out;
+      homes = (((await res.json()) || {}).data || []).filter((r) => r.certificateNumber).map((r) => ({
+        address: [r.addressLine1, r.addressLine2, r.addressLine3, r.addressLine4].filter(Boolean).join(", ").trim().slice(0, 120),
+        cert: String(r.certificateNumber), date: String(r.registrationDate || "").slice(0, 10) }));
+      await env.USAGE.put(lk, JSON.stringify(homes), { expirationTtl: PD_CACHE_TTL });
+    } catch (e) { return out; }
+  }
+  const h = epcMatchComp(homes, address);
+  if (!h) return out;
+  const ck = "pdcert3:" + h.cert;
+  let facts = JSON.parse(await env.USAGE.get(ck) || "null");
+  if (!facts) {
+    try {
+      const res = await fetch(`${EPC_BASE}/api/certificate?certificate_number=${encodeURIComponent(h.cert)}`, { headers: auth });
+      const doc = res.ok ? ((await res.json()) || {}).data : null;
+      if (!doc) return out;
+      facts = epcFacts(doc);
+      await env.USAGE.put(ck, JSON.stringify(facts), { expirationTtl: PD_CACHE_TTL * 12 });
+    } catch (e) { return out; }
+  }
+  out.epc = { date: h.date || null, sqft: facts.floorAreaSqft || null, ageBand: facts.ageBand || null, form: facts.form || null, rooms: facts.rooms || null, rating: facts.rating || null, type: facts.propertyType || null };
+  return out;
 }
 // Next-door homes on the same street (house numbers 1 to 4 either side, nearest first), for a home with no
 // certificate of its own. Returns the median floor area of up to 3 found, or null.
@@ -1911,6 +1981,13 @@ async function handlePd(request, env, url, cors, ctx, testId) {
       const out = epcFacts(doc);
       await env.USAGE.put(ck, JSON.stringify(out), { expirationTtl: PD_CACHE_TTL * 12 });
       return json(out, 200, cors);
+    }
+
+    if (request.method === "GET" && url.pathname === "/pd/comp-facts") {
+      // One comparable (or the member's own home) for the side-by-side pop-up. Free, no allowance used.
+      const address = String(url.searchParams.get("address") || "").replace(/[<>]/g, "").trim().slice(0, 200);
+      if (!address || !/\d/.test(address)) return json({ error: "Address needed." }, 400, cors);
+      return json(await compFacts(env, address, url.searchParams.get("postcode") || ""), 200, cors);
     }
 
     if (request.method === "POST" && url.pathname === "/pd/lender-figure") {
@@ -2393,7 +2470,7 @@ export function avmValue(input) {
   const rq = (p) => rawPsf[Math.min(rawPsf.length - 1, Math.floor(p * rawPsf.length))];
   const r25 = rq(0.25), r75 = rq(0.75);
   const topComps = [...comps].sort((a, b) => b.w - a.w).slice(0, 12)
-    .map((c) => { const psf = c.price / c.sqf; return { address: c.address || null, date: c.date, price: c.price, sqft: c.sqf, type: c.t, miles: c.miles,
+    .map((c) => { const psf = c.price / c.sqf; return { address: c.address || null, date: c.date, price: c.price, sqft: c.sqf, type: c.t, miles: c.miles, bedrooms: Number(c.bedrooms) > 0 ? Number(c.bedrooms) : null,
       psf: Math.round(psf), band: psf < r25 ? "needs_work" : psf > r75 ? "high_end" : "refreshed" }; });
 
   return {
@@ -2614,7 +2691,7 @@ export function avmValueV2(input) {
     const withArea = pool.filter((r) => Number(r.sqf) >= 150);
     const idx = (r) => Math.pow(1 + (growthRate || 0), avmMonthsBetween(new Date(r.date), asOf) / 12);
     streetList = pool.slice().sort((a, b) => String(b.date).localeCompare(String(a.date))).slice(0, 6)
-      .map((r) => ({ address: r.address || null, date: r.date, price: Number(r.price), sqft: Number(r.sqf) >= 150 ? Number(r.sqf) : null, type: subject.type, miles: avmMiles(r.distance), psf: Number(r.sqf) >= 150 ? Math.round(Number(r.price) / Number(r.sqf)) : null, sameStreet: true }));
+      .map((r) => ({ address: r.address || null, date: r.date, price: Number(r.price), sqft: Number(r.sqf) >= 150 ? Number(r.sqf) : null, type: subject.type, miles: avmMiles(r.distance), psf: Number(r.sqf) >= 150 ? Math.round(Number(r.price) / Number(r.sqf)) : null, bedrooms: Number(r.bedrooms) > 0 ? Number(r.bedrooms) : null, sameStreet: true }));
     if (withArea.length >= 3) streetValue = avmMedian(withArea.map((r) => Number(r.price) * idx(r) / Number(r.sqf))) * subject.sqft;
     else if (pool.length >= 3) streetValue = avmMedian(pool.map((r) => Number(r.price) * idx(r)));
     streetN = withArea.length >= 3 ? withArea.length : pool.length;
@@ -2643,7 +2720,7 @@ export function avmValueV2(input) {
         const med = qs.length ? qs[Math.floor(qs.length / 2)] : null; out["r" + R] = { n: qs.length, spread: qs.length >= 2 ? Math.round(((qs[qs.length - 1] - qs[0]) / med) * 1000) / 1000 : null, value: med ? Math.round(med * subject.sqft) : null }; } return out; })(),
       nearMiles: (() => { const m = comps.filter((c) => c.t === subject.type && c.miles !== null).map((c) => c.miles).sort((a, b) => a - b); return m.length >= 5 ? Math.round(m[4] * 1000) / 1000 : null; })(), likeForLike: likeSet.length, tierMiles, mixedTypes: mixed, street, streetList: streetValue ? streetList : [],
       topComps: (() => { const ps = comps.map((c) => c.price / c.sqf).sort((a, b) => a - b); const q = (x) => ps[Math.min(ps.length - 1, Math.floor(x * ps.length))];
-        return [...comps].sort((a, b) => b.w - a.w).slice(0, 12).map((c) => { const psf = c.price / c.sqf; return { address: c.address || null, date: c.date, price: c.price, sqft: c.sqf, type: c.t, miles: c.miles, psf: Math.round(psf), band: psf < q(0.25) ? "needs_work" : psf > q(0.75) ? "high_end" : "refreshed" }; }); })(),
+        return [...comps].sort((a, b) => b.w - a.w).slice(0, 12).map((c) => { const psf = c.price / c.sqf; return { address: c.address || null, date: c.date, price: c.price, sqft: c.sqf, type: c.t, miles: c.miles, bedrooms: Number(c.bedrooms) > 0 ? Number(c.bedrooms) : null, psf: Math.round(psf), band: psf < q(0.25) ? "needs_work" : psf > q(0.75) ? "high_end" : "refreshed" }; }); })(),
       streetValue: avmRound(streetValue), streetValueCal: avmRound(streetValue ? streetValue * cal : null), streetW: Math.round(streetW * 100) / 100, streetExcluded: streetValue ? streetExcluded : 0, streetName: streetValue ? street : null, streetSales: streetN, compBeforeStreet: avmRound(compBeforeStreet),
     },
   };
