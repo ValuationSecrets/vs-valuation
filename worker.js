@@ -2317,7 +2317,7 @@ export function avmValueV2(input) {
   // (5 years by default) brought up to date. Neighbouring streets can sell for half as much again per sq ft, so the street's own
   // sales say most about its level. Weight grows with the number of sales (full weight from 5).
   const sw = input.streetWeight > 0 ? input.streetWeight : 0;
-  let streetValue = null, streetN = 0, compBeforeStreet = null;
+  let streetValue = null, streetN = 0, compBeforeStreet = null, streetList = [];
   if (sw && street) {
     const pool = (input.streetSales || input.sold || []).filter((r) => {
       const d = new Date(r.date), price = Number(r.price);
@@ -2329,6 +2329,8 @@ export function avmValueV2(input) {
     });
     const withArea = pool.filter((r) => Number(r.sqf) >= 150);
     const idx = (r) => Math.pow(1 + (growthRate || 0), avmMonthsBetween(new Date(r.date), asOf) / 12);
+    streetList = pool.slice().sort((a, b) => String(b.date).localeCompare(String(a.date))).slice(0, 6)
+      .map((r) => ({ address: r.address || null, date: r.date, price: Number(r.price), sqft: Number(r.sqf) >= 150 ? Number(r.sqf) : null, type: subject.type, miles: avmMiles(r.distance), psf: Number(r.sqf) >= 150 ? Math.round(Number(r.price) / Number(r.sqf)) : null, sameStreet: true }));
     if (withArea.length >= 3) streetValue = avmMedian(withArea.map((r) => Number(r.price) * idx(r) / Number(r.sqf))) * subject.sqft;
     else if (pool.length >= 3) streetValue = avmMedian(pool.map((r) => Number(r.price) * idx(r)));
     streetN = withArea.length >= 3 ? withArea.length : pool.length;
@@ -2349,7 +2351,10 @@ export function avmValueV2(input) {
     parts: {
       psfValue: avmRound(psfValue), priceValue: avmRound(priceValue), lastValue: avmRound(lastValue), compValue: avmRound(compValue),
       lastWeight, lastYears: lastYears === null ? null : Math.round(lastYears * 10) / 10,
-      floorArea: fa, comparables: comps.length, nearMiles: (() => { const m = comps.filter((c) => c.t === subject.type && c.miles !== null).map((c) => c.miles).sort((a, b) => a - b); return m.length >= 5 ? Math.round(m[4] * 1000) / 1000 : null; })(), likeForLike: likeSet.length, mixedTypes: mixed, street, streetValue: avmRound(streetValue), streetSales: streetN, compBeforeStreet: avmRound(compBeforeStreet),
+      floorArea: fa, comparables: comps.length, nearMiles: (() => { const m = comps.filter((c) => c.t === subject.type && c.miles !== null).map((c) => c.miles).sort((a, b) => a - b); return m.length >= 5 ? Math.round(m[4] * 1000) / 1000 : null; })(), likeForLike: likeSet.length, mixedTypes: mixed, street, streetList: streetValue ? streetList : [],
+      topComps: (() => { const ps = comps.map((c) => c.price / c.sqf).sort((a, b) => a - b); const q = (x) => ps[Math.min(ps.length - 1, Math.floor(x * ps.length))];
+        return [...comps].sort((a, b) => b.w - a.w).slice(0, 12).map((c) => { const psf = c.price / c.sqf; return { address: c.address || null, date: c.date, price: c.price, sqft: c.sqf, type: c.t, miles: c.miles, psf: Math.round(psf), band: psf < q(0.25) ? "needs_work" : psf > q(0.75) ? "high_end" : "refreshed" }; }); })(),
+      streetValue: avmRound(streetValue), streetSales: streetN, compBeforeStreet: avmRound(compBeforeStreet),
     },
   };
 }
@@ -2947,6 +2952,7 @@ export function avmLowReasons(a, asOf) {
   const far = miles.length ? miles[Math.min(miles.length - 1, Math.floor(miles.length * 0.75))] : null;
   const agree = ev.spread <= 0.22 ? "prices agree closely" : ev.spread <= 0.35 ? "prices broadly agree" : "prices vary widely";
   if (ev.comparables) r.push(`${ev.comparables} similar sales nearby${far !== null ? `, most within ${far < 0.1 ? "0.1" : (Math.round(far * 10) / 10).toFixed(1)} miles` : ""}${recent.length ? `, ${recent.length} of the closest in the last 12 months` : ""}; ${agree}.`);
+  if (a.streetNote) r.push(a.streetNote);
   if (ev.disagreement && ev.disagreement.length) {
     for (const d of ev.disagreement) r.push(d.check === "lastSale"
       ? "This home's own last sale, brought up to today's prices, is more than 20% away from our figure."
@@ -2962,7 +2968,7 @@ export function avmLowReasons(a, asOf) {
   if (ev.effective < 4) r.push("There are only a few recent sales of similar homes nearby.");
   if (ev.mixed) r.push("Few sales of exactly this type of home nearby, so we also used other types of home.");
   if (ev.gdvLimited) r.push("Fewer than 3 refreshed homes like this have sold nearby in the last 12 months.");
-  return { ...a, reasons: r.slice(0, 4) };
+  return { ...a, reasons: r.slice(0, a.streetNote ? 5 : 4) };
 }
 export function avmDisagreement(a, checks) {
   if (!a || !a.ok || !(a.asIsValue > 0)) return a;
@@ -3231,7 +3237,7 @@ async function avmForPropertyLevel(env, pc, p, base, address, v2On, sold, area) 
   let streetSales;
   if (streetWeight && address) {
     try {
-      streetSales = [...(await lrHistory(env, pc)).filter((t) => !avmMatchLrAddress(address + ", " + pc, t)).map((t) => ({ address: [t.saon, t.paon, t.street, pc].filter(Boolean).join(", "), price: t.price, date: t.date, cat: t.cat, type: t.type || "" })),
+      streetSales = [...(await lrHistory(env, pc)).filter((t) => !avmMatchLrAddress(address + ", " + pc, t)).map((t) => ({ address: [t.saon, t.paon, t.street, pc].filter(Boolean).join(", "), price: t.price, date: t.date, cat: t.cat, type: t.type || "", distance: "0 mi" })),
         ...sold.filter((r) => Number(r.sqf) >= 150)];
     } catch (e) {}
   }
@@ -3276,15 +3282,24 @@ export function avmApplyV2(a, v1Mid, w, type, opts = {}) {
   const ev = a.evidence || {};
   const reasons = [...(a.reasons || [])];
   const st = w.parts.streetSales >= 4 && w.parts.streetValue && w.parts.compBeforeStreet ? { n: w.parts.streetSales, vsComp: Math.log(w.parts.streetValue / w.parts.compBeforeStreet) } : null;
+  let streetNote = null;
   if (st && opts.streetConf) {
     const pc = Math.round(Math.abs(Math.exp(st.vsComp) - 1) * 100);
-    reasons.splice(1, 0, Math.abs(st.vsComp) <= 0.1
+    streetNote = (Math.abs(st.vsComp) <= 0.1
       ? `${st.n} recent sales of the same type of home on this street back up our figure.`
       : `${st.n} recent sales on this street are about ${pc}% ${st.vsComp < 0 ? "lower" : "higher"} than similar homes in the wider area, so we've given the street extra weight.`);
+    reasons.splice(1, 0, streetNote);
+  }
+  // Sales shown to the member (Vincent, 4 Dec 2026): this street's own sales first, then the sales that weigh most
+  // in the figure (real distance, same street and postcode count most), not the old model's list.
+  let shown = a.comparables;
+  if (opts.streetConf && w.parts.topComps && w.parts.topComps.length) {
+    const seen = new Set(), key = (c) => String(c.address || "").toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 14) + "|" + String(c.date).slice(0, 10);
+    shown = [...(w.parts.streetList || []).slice(0, 4), ...w.parts.topComps].filter((c) => { const k = key(c); if (seen.has(k)) return false; seen.add(k); return true; }).slice(0, 12);
   }
   return {
     ...a,
-    reasons: reasons.slice(0, 5),
+    reasons: reasons.slice(0, 5), streetNote, comparables: shown,
     confidence: conf,
     refinanceConfidence: cap(ev.refiOwn || a.refinanceConfidence), resaleConfidence: cap(ev.resaleOwn || a.resaleConfidence),
     asIsValue: r(a.asIsValue), low: r(a.low), high: r(a.high),
