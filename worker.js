@@ -2269,7 +2269,7 @@ export function avmValueV2(input) {
   const growthRate = input.growthRate !== undefined ? input.growthRate : avmGrowthRate(input.area);
   const fa = avmCheckFloorArea(s0, input.sold);
   const subject = { ...s0, sqft: fa.sqft };
-  const { comps, mixed } = avmComparables(input.sold, subject, asOf, growthRate);
+  let { comps, mixed } = avmComparables(input.sold, subject, asOf, growthRate);
   if (comps.length < 4) return { ok: false, reason: "few_comparables", count: comps.length };
   const street = avmStreetKey(s0.address || s0.exclude);
   const pc = avmPostcodeOf(s0.address || s0.exclude);
@@ -2278,6 +2278,16 @@ export function avmValueV2(input) {
   // that postcode (the back-test), they say nothing about closeness to it, so only the
   // same-postcode and same-street bonuses apply.
   const distUsable = !(input.subjectMiles > 0.1);
+  // Surveyor-style tiers (Vincent, 4 Dec 2026): widen the search ring by ring (20 m, 50 m, 100 m, 200 m, then
+  // 400 m, 800 m) and stop at the first ring holding enough same-type sales (input.tierMin). Being tested.
+  let tierMiles = null;
+  if (input.tierMin > 0 && distUsable) {
+    const rings = input.tierRings || [0.0125, 0.031, 0.062, 0.124, 0.25, 0.5];
+    for (const r of rings) {
+      const inRing = comps.filter((c) => c.miles !== null && c.miles <= r + 1e-9);
+      if (inRing.filter((c) => c.t === subject.type).length >= input.tierMin) { comps = inRing; tierMiles = r; break; }
+    }
+  }
   for (const c of comps) {
     const recency = Math.exp(-c.months / 18);
     const dist = !distUsable ? 0.5 : c.miles === null ? 0.3 : 1 / (1 + Math.pow(c.miles / distScale, 1.5));
@@ -2353,7 +2363,7 @@ export function avmValueV2(input) {
     parts: {
       psfValue: avmRound(psfValue), priceValue: avmRound(priceValue), lastValue: avmRound(lastValue), compValue: avmRound(compValue),
       lastWeight, lastYears: lastYears === null ? null : Math.round(lastYears * 10) / 10,
-      floorArea: fa, comparables: comps.length, nearMiles: (() => { const m = comps.filter((c) => c.t === subject.type && c.miles !== null).map((c) => c.miles).sort((a, b) => a - b); return m.length >= 5 ? Math.round(m[4] * 1000) / 1000 : null; })(), likeForLike: likeSet.length, mixedTypes: mixed, street, streetList: streetValue ? streetList : [],
+      floorArea: fa, comparables: comps.length, nearMiles: (() => { const m = comps.filter((c) => c.t === subject.type && c.miles !== null).map((c) => c.miles).sort((a, b) => a - b); return m.length >= 5 ? Math.round(m[4] * 1000) / 1000 : null; })(), likeForLike: likeSet.length, tierMiles, mixedTypes: mixed, street, streetList: streetValue ? streetList : [],
       topComps: (() => { const ps = comps.map((c) => c.price / c.sqf).sort((a, b) => a - b); const q = (x) => ps[Math.min(ps.length - 1, Math.floor(x * ps.length))];
         return [...comps].sort((a, b) => b.w - a.w).slice(0, 12).map((c) => { const psf = c.price / c.sqf; return { address: c.address || null, date: c.date, price: c.price, sqft: c.sqf, type: c.t, miles: c.miles, psf: Math.round(psf), band: psf < q(0.25) ? "needs_work" : psf > q(0.75) ? "high_end" : "refreshed" }; }); })(),
       streetValue: avmRound(streetValue), streetValueCal: avmRound(streetValue ? streetValue * cal : null), streetW: Math.round(streetW * 100) / 100, streetExcluded: streetValue ? streetExcluded : 0, streetName: streetValue ? street : null, streetSales: streetN, compBeforeStreet: avmRound(compBeforeStreet),
@@ -2606,12 +2616,12 @@ export function avmBacktest(sold, area, opts = {}) {
         soldT = sold.map((r) => { const m = geoMiles(here, opts.geo[avmPostcodeOf(r.address)]); return { ...r, distance: m === null ? null : m.toFixed(3) + " mi" }; });
         subjMiles = 0; geoUsed = true;
       } else if (opts.geoOnly) { rows.push({ date: t.date, type: avmType(t.type), price: Number(t.price), skipped: "no_location" }); continue; }
-      const w = avmValueV2({ subject: { type: avmType(t.type), sqft: Number(t.sqf), bedrooms: Number(t.bedrooms) || null, address: t.address, exclude: t.address }, sold: soldT, asOf: t.date, growthRate, subjectMiles: subjMiles, calibration: opts.calibration, distScale: opts.distScale, streetBonus: opts.streetBonus, postcodeBonus: opts.postcodeBonus, streetWeight: opts.streetWeight, streetMonths: opts.streetMonths, streetStrongWeight: opts.streetStrongWeight, streetStrongGap: opts.streetStrongGap, streetStrongN: opts.streetStrongN });
+      const w = avmValueV2({ subject: { type: avmType(t.type), sqft: Number(t.sqf), bedrooms: Number(t.bedrooms) || null, address: t.address, exclude: t.address }, sold: soldT, asOf: t.date, growthRate, subjectMiles: subjMiles, calibration: opts.calibration, distScale: opts.distScale, streetBonus: opts.streetBonus, postcodeBonus: opts.postcodeBonus, streetWeight: opts.streetWeight, streetMonths: opts.streetMonths, streetStrongWeight: opts.streetStrongWeight, streetStrongGap: opts.streetStrongGap, streetStrongN: opts.streetStrongN, tierMin: opts.tierMin });
       if (!w.ok) { rows.push({ date: t.date, type: avmType(t.type), price: Number(t.price), skipped: w.reason }); continue; }
       // The confidence label members would see comes from the v1 spread (avmApplyV2 keeps it).
       const v1 = avmValue({ subject: { type: avmType(t.type), sqft: Number(t.sqf), exclude: t.address }, sold, asOf: t.date, growthRate, condition: 3 });
       rows.push({ date: t.date, type: avmType(t.type), sqft: Number(t.sqf), price: Number(t.price), asIs: w.value, error: Math.round((w.value / Number(t.price) - 1) * 1000) / 1000, floorAdjusted: w.parts.floorArea.adjusted, source: t.source === "lr" ? "lr" : "pd", confidence: avmConfidenceV2(avmConfFeatures(w, v1), avmType(t.type), { streetConf: opts.streetConf }), oldConfidence: v1.ok ? v1.confidence : "low",
-        feat: avmConfFeatures(w, v1), geo: geoUsed, near: geoUsed ? w.parts.nearMiles ?? null : undefined });
+        feat: avmConfFeatures(w, v1), geo: geoUsed, near: geoUsed ? w.parts.nearMiles ?? null : undefined, tier: w.parts.tierMiles });
       continue;
     }
     const v = avmValue({ subject: { type: avmType(t.type), sqft: Number(t.sqf), exclude: t.address }, sold, asOf: t.date, growthRate, condition: 3, calibration: opts.calibration, beta: opts.beta, dist: opts.dist, recency: opts.recency });
@@ -3491,7 +3501,7 @@ export function parseListingRead(text) {
 async function handleAvmTest(env, url, cors) {
   try {
     const num = (k) => { const x = parseFloat(url.searchParams.get(k)); return isFinite(x) ? x : undefined; };
-    const tuning = { beta: num("beta"), dist: num("dist"), recency: num("recency"), calibration: num("cal"), v2: url.searchParams.get("v2") === "1" || undefined, distScale: num("ds"), streetBonus: num("street"), postcodeBonus: num("pcb"), streetWeight: num("sw"), streetMonths: num("sm"), streetStrongWeight: num("swx"), streetStrongGap: num("sdx"), streetStrongN: num("snx"), streetConf: url.searchParams.get("sc") === "1" || undefined };
+    const tuning = { beta: num("beta"), dist: num("dist"), recency: num("recency"), calibration: num("cal"), v2: url.searchParams.get("v2") === "1" || undefined, distScale: num("ds"), streetBonus: num("street"), postcodeBonus: num("pcb"), streetWeight: num("sw"), streetMonths: num("sm"), streetStrongWeight: num("swx"), streetStrongGap: num("sdx"), streetStrongN: num("snx"), streetConf: url.searchParams.get("sc") === "1" || undefined, tierMin: num("tier") };
     if (url.pathname === "/avm-test/summary" && Object.values(tuning).some((x) => x !== undefined)) {
       // Re-run every tested area with other settings, from cached data only (no credits).
       const rows = [], areas = [];
@@ -3518,7 +3528,7 @@ async function handleAvmTest(env, url, cors) {
       for (const r of rows) if (r.confidence) (byConf[r.confidence] = byConf[r.confidence] || []).push(r);
       const btOut = { at: new Date().toISOString(), tuning, areas: areas.length, overall: avmSummary(rows), byConfidence: Object.fromEntries(Object.entries(byConf).map(([k, v]) => [k, avmSummary(v)])) };
       if (!url.searchParams.get("pc")) { try { await env.USAGE.put("avmstats:backtest", JSON.stringify(btOut)); } catch (e) {} }
-      return json({ tuning, areas, overall: avmSummary(rows), byConfidence: Object.fromEntries(Object.entries(byConf).map(([k, v]) => [k, avmSummary(v)])), rows: url.searchParams.get("rows") === "1" ? rows.map((r) => ({ type: r.type, price: r.price, error: r.error, confidence: r.confidence, source: r.source, feat: r.feat, geo: r.geo, near: r.near })) : undefined,
+      return json({ tuning, areas, overall: avmSummary(rows), byConfidence: Object.fromEntries(Object.entries(byConf).map(([k, v]) => [k, avmSummary(v)])), rows: url.searchParams.get("rows") === "1" ? rows.map((r) => ({ type: r.type, price: r.price, error: r.error, confidence: r.confidence, source: r.source, feat: r.feat, geo: r.geo, near: r.near, tier: r.tier })) : undefined,
         byPrice: Object.fromEntries([["under120k", (r) => r.price < 120000], ["under120kTerraced", (r) => r.price < 120000 && r.type === "terraced_house"], ["120to250k", (r) => r.price >= 120000 && r.price < 250000], ["over250k", (r) => r.price >= 250000]].map(([k, f]) => [k, avmSummary(rows.filter(f))])), byType: Object.fromEntries(Object.entries(byType).map(([k, v]) => [k, avmSummary(v)])) }, 200, cors);
     }
     if (url.pathname === "/avm-test/live") {
