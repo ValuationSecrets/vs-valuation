@@ -90,7 +90,7 @@ export default {
       if (!originOk) return json({ error: "This website is not allowed to send X-Ray requests." }, 403, cors);
       return handleXray(request, env, url, cors);
     }
-    if (request.method === "GET" && (url.pathname === "/avm-test" || url.pathname === "/avm-test/summary" || url.pathname === "/avm-test/repeat" || url.pathname === "/avm-test/vs-pd" || url.pathname === "/avm-test/h2h" || url.pathname === "/avm-test/db")) {
+    if (request.method === "GET" && (url.pathname === "/avm-test" || url.pathname === "/avm-test/summary" || url.pathname === "/avm-test/repeat" || url.pathname === "/avm-test/vs-pd" || url.pathname === "/avm-test/h2h" || url.pathname === "/avm-test/db" || url.pathname === "/avm-test/national")) {
       if (env.AVM_TEST_OPEN !== "1" || !env.USAGE) return json({ error: "Not found" }, 404, cors);
       return handleAvmTest(env, url, cors);
     }
@@ -2098,7 +2098,7 @@ export function avmValueV2(input) {
     ok: true,
     value: avmRound(value),
     parts: {
-      psfValue: avmRound(psfValue), priceValue: avmRound(priceValue), lastValue: avmRound(lastValue),
+      psfValue: avmRound(psfValue), priceValue: avmRound(priceValue), lastValue: avmRound(lastValue), compValue: avmRound(compValue),
       lastWeight, lastYears: lastYears === null ? null : Math.round(lastYears * 10) / 10,
       floorArea: fa, comparables: comps.length, likeForLike: likeSet.length, mixedTypes: mixed, street,
     },
@@ -2422,6 +2422,27 @@ async function avmSold(env, pc) {
   await env.USAGE.put(key, JSON.stringify(rows), { expirationTtl: PD_CACHE_TTL });
   return rows;
 }
+// Forward test: sold STC listings with their asking price, kept for a year. When the sale reaches
+// Land Registry (2 to 6 months later) we compare our figure, with and without the asking price, to
+// what it sold for. No addresses beyond the street and postcode the listing shows.
+export function avmForwardMerge(prev, raw, at) {
+  const list = (prev && Array.isArray(prev.list)) ? prev.list : [];
+  const seen = new Set(list.map((x) => x.id));
+  const add = [];
+  for (const r of raw || []) {
+    if (Number(r.sstc) !== 1 || !(Number(r.price) > 0)) continue;
+    const id = String(r.url || "").split("/").slice(-2).join(":") || normAddr(r.address) + ":" + r.price;
+    if (seen.has(id)) continue;
+    seen.add(id);
+    add.push({ id, at, address: r.address, price: Number(r.price), type: r.type, sqf: Number(r.sqf) || null, beds: Number(r.bedrooms) || null, dom: Number(r.days_on_market) || null, lat: r.lat, lng: r.lng });
+  }
+  return add.length ? { list: [...list, ...add].slice(-300) } : null;
+}
+async function avmForwardKeep(env, pc, raw) {
+  const key = "avmfwd:" + pc.replace(" ", "");
+  const next = avmForwardMerge(JSON.parse(await env.USAGE.get(key) || "null"), raw, new Date().toISOString().slice(0, 10));
+  if (next) await env.USAGE.put(key, JSON.stringify(next), { expirationTtl: 60 * 60 * 24 * 400 });
+}
 async function avmAsking(env, pc) {
   const key = "avmask2:" + pc.replace(" ", "");
   const hit = await env.USAGE.get(key);
@@ -2429,7 +2450,9 @@ async function avmAsking(env, pc) {
   let rows = [];
   try {
     const d = await pdGet(env, "prices-per-sqf", { postcode: pc });
-    rows = ((d.data && d.data.raw_data) || []).map((r) => ({ type: r.type, price_per_sqf: r.price_per_sqf, sqf: r.sqf, dom: Number(r.days_on_market) || null, sstc: Number(r.sstc) === 1, miles: parseFloat(r.distance) || null }));
+    const raw = (d.data && d.data.raw_data) || [];
+    rows = raw.map((r) => ({ type: r.type, price_per_sqf: r.price_per_sqf, sqf: r.sqf, dom: Number(r.days_on_market) || null, sstc: Number(r.sstc) === 1, miles: parseFloat(r.distance) || null }));
+    try { await avmForwardKeep(env, pc, raw); } catch (e) {}
   } catch (e) { console.error("asking prices failed", pc, e && e.message); return []; }
   await env.USAGE.put(key, JSON.stringify(rows), { expirationTtl: PD_CACHE_TTL });
   return rows;
@@ -2462,6 +2485,7 @@ async function avmDbCron(env) {
     r = await avmDbStep(env, pc);
     if (r.done || r.error) break;
   }
+  if (r && r.done) { try { await avmNatTrainArea(env, pc); } catch (e) {} }
   if (r && (r.done || r.error)) {
     // Finished (or Land Registry refused it): take it off the queue; a failed area can be queued again later.
     await env.USAGE.put(AVM_DBQ, JSON.stringify({ list: q.list.slice(1), day, doneToday: doneToday + 1, last: { pc, at: new Date().toISOString(), rows: r.rows || 0, error: r.error || null } }));
@@ -2481,6 +2505,221 @@ export function avmDisagreement(a, checks) {
   }
   if (!out.length) return a;
   return { ...a, confidence: "low", refinanceConfidence: "low", resaleConfidence: "low", evidence: { ...a.evidence, disagreement: out } };
+}
+
+// ---------------------------------------------------------------------------
+// National trained model (4 Dec 2026). Our comparables method leaves patterns in its errors that
+// repeat across the country (e.g. it under-values homes much bigger than their neighbours and
+// over-values those with a floor area it had to correct). We learn those patterns from Land Registry
+// sales in every area we have a database for: each sale is valued as at the day before it sold,
+// using only earlier sales, and a small regression (Huber-weighted ridge) learns the correction
+// log(sold price / our figure) from a few facts about the valuation. Applied only with AVM_NATIONAL=1,
+// limited to +/-12%, and only after leave-areas-out testing shows it helps.
+
+export const AVM_NAT_FEATURES = ["flat", "terraced", "semi", "lsize", "lpsf", "lpp", "hasPp", "lcomps", "floorAdj", "hasLast", "lastDiff", "llike"];
+const clampN = (x, a) => Math.max(-a, Math.min(a, x));
+const normAddr = (a) => String(a || "").toUpperCase().replace(/[^A-Z0-9]/g, "");
+
+// The home's previous standard sale from the same rows (Land Registry since 2020), at least 31 days before.
+export function avmLastSaleFromRows(rows, address, before) {
+  const k = normAddr(address);
+  const cut = new Date(before).getTime() - 31 * 864e5;
+  let best = null;
+  for (const r of rows || []) {
+    if (normAddr(r.address) !== k || !(Number(r.price) > 20000)) continue;
+    const t = new Date(r.date).getTime();
+    if (!(t < cut)) continue;
+    if (!best || String(r.date) > String(best.date)) best = { price: Number(r.price), date: r.date };
+  }
+  return best;
+}
+
+export function avmRegionOf(pc) {
+  const m = String(pc || "").toUpperCase().match(/^([A-Z]{1,2})[0-9]/);
+  return m ? m[1] : "";
+}
+
+// Facts about one valuation, all available live and in testing. sold: rows before the valuation date.
+export function avmNatFeatures({ subject, parts, sold, asOf }) {
+  const when = asOf ? new Date(asOf) : new Date();
+  const from = new Date(when.getTime() - 3 * 365 * 864e5);
+  const sameType = [], psfs = [];
+  for (const r of sold || []) {
+    const d = new Date(r.date), sq = Number(r.sqf), p = Number(r.price);
+    if (!(d < when) || d < from || !(sq >= 150 && sq <= 20000) || !(p > 10000)) continue;
+    psfs.push(p / sq);
+    if (avmType(r.type) === subject.type) sameType.push(sq);
+  }
+  const medSq = avmMedian(sameType), medPsf = avmMedian(psfs);
+  const comp = parts.compValue || parts.psfValue;
+  const t = subject.type;
+  return [
+    t === "flat" ? 1 : 0, t === "terraced_house" ? 1 : 0, t === "semi-detached_house" ? 1 : 0,
+    medSq ? clampN(Math.log(subject.sqft / medSq), 1) : 0,
+    medPsf ? clampN(Math.log(medPsf / 250), 1.5) : 0,
+    parts.priceValue && parts.psfValue ? clampN(Math.log(parts.psfValue / parts.priceValue), 0.5) : 0,
+    parts.priceValue ? 1 : 0,
+    Math.log(1 + (parts.comparables || 0)) / 5,
+    parts.floorArea && parts.floorArea.adjusted ? 1 : 0,
+    parts.lastValue ? 1 : 0,
+    parts.lastValue && comp ? clampN(Math.log(parts.lastValue / comp), 0.5) : 0,
+    Math.log(1 + (parts.likeForLike || 0)) / 4,
+  ];
+}
+
+export function avmNatPredict(model, x, region) {
+  if (!model || !Array.isArray(model.coef)) return 0;
+  let s = model.intercept || 0;
+  for (let i = 0; i < model.coef.length; i++) s += model.coef[i] * (x[i] || 0);
+  s += (model.region && model.region[region]) || 0;
+  return clampN(s, model.cap || 0.12);
+}
+
+// Solve A b = y (A symmetric positive definite, small) by Gaussian elimination with pivoting.
+function solveLinear(A, y) {
+  const n = y.length, M = A.map((row, i) => [...row, y[i]]);
+  for (let c = 0; c < n; c++) {
+    let p = c;
+    for (let r = c + 1; r < n; r++) if (Math.abs(M[r][c]) > Math.abs(M[p][c])) p = r;
+    [M[c], M[p]] = [M[p], M[c]];
+    const d = M[c][c] || 1e-12;
+    for (let r = 0; r < n; r++) {
+      if (r === c) continue;
+      const f = M[r][c] / d;
+      if (f) for (let k = c; k <= n; k++) M[r][k] -= f * M[c][k];
+    }
+  }
+  return M.map((row, i) => row[n] / (row[i] || 1e-12));
+}
+
+// rows: [{ x: [...features], region, y: log(price / value) }]
+export function avmNatFit(rows, opts = {}) {
+  const lambda = opts.lambda ?? 2, regionLambda = opts.regionLambda ?? 40, delta = opts.delta ?? 0.1, cap = opts.cap ?? 0.12;
+  const nf = AVM_NAT_FEATURES.length;
+  const regions = [...new Set(rows.map((r) => r.region).filter(Boolean))].sort();
+  const ri = new Map(regions.map((r, i) => [r, 1 + nf + i]));
+  const dim = 1 + nf + regions.length;
+  let w = rows.map(() => 1), b = new Array(dim).fill(0);
+  for (let it = 0; it < (opts.iterations ?? 4); it++) {
+    const A = Array.from({ length: dim }, () => new Array(dim).fill(0)), v = new Array(dim).fill(0);
+    rows.forEach((r, n) => {
+      const idx = [0, ...AVM_NAT_FEATURES.map((_, i) => 1 + i)], val = [1, ...r.x];
+      if (ri.has(r.region)) { idx.push(ri.get(r.region)); val.push(1); }
+      const y = clampN(r.y, 0.5);
+      for (let i = 0; i < idx.length; i++) {
+        v[idx[i]] += w[n] * val[i] * y;
+        for (let j = 0; j < idx.length; j++) A[idx[i]][idx[j]] += w[n] * val[i] * val[j];
+      }
+    });
+    for (let i = 1; i < dim; i++) A[i][i] += i <= nf ? lambda : regionLambda;
+    b = solveLinear(A, v);
+    // Huber weights: big misses (wrong floor area, a ruin, a mansion) count less.
+    w = rows.map((r) => {
+      let s = b[0];
+      for (let i = 0; i < nf; i++) s += b[1 + i] * r.x[i];
+      if (ri.has(r.region)) s += b[ri.get(r.region)];
+      const e = Math.abs(clampN(r.y, 0.5) - s);
+      return e <= delta ? 1 : delta / e;
+    });
+  }
+  const round = (x) => Math.round(x * 10000) / 10000;
+  return {
+    version: 1, features: AVM_NAT_FEATURES, intercept: round(b[0]), coef: b.slice(1, 1 + nf).map(round),
+    region: Object.fromEntries(regions.map((r) => [r, round(b[ri.get(r)])])), cap, lambda, regionLambda, trainedOn: rows.length,
+  };
+}
+
+function avmNatErrStats(errs) {
+  const a = errs.map(Math.abs).sort((x, y) => x - y);
+  if (!a.length) return { n: 0 };
+  const pct = (t) => Math.round((a.filter((e) => e <= t).length / a.length) * 1000) / 10;
+  return { n: a.length, medianAbsError: Math.round(a[Math.floor(a.length / 2)] * 1000) / 10, within5: pct(0.05), within10: pct(0.1), within15: pct(0.15), within20: pct(0.2), meanError: Math.round((errs.reduce((s, e) => s + e, 0) / errs.length) * 1000) / 10 };
+}
+
+// Leave-areas-out test: areas split into k groups; each group is valued by a model trained on the others.
+export function avmNatCrossValidate(rows, opts = {}) {
+  const k = opts.folds ?? 5;
+  const areas = [...new Set(rows.map((r) => r.pc))].sort();
+  const fold = new Map(areas.map((a, i) => [a, i % k]));
+  const before = [], after = [];
+  for (let f = 0; f < k; f++) {
+    const train = rows.filter((r) => fold.get(r.pc) !== f), test = rows.filter((r) => fold.get(r.pc) === f);
+    if (!train.length || !test.length) continue;
+    const m = avmNatFit(train, opts);
+    for (const r of test) {
+      before.push(Math.exp(-r.y) - 1); // value / price - 1
+      after.push(Math.exp(avmNatPredict(m, r.x, r.region) - r.y) - 1);
+    }
+  }
+  return { areas: areas.length, before: avmNatErrStats(before), after: avmNatErrStats(after) };
+}
+
+// Training rows for one area from its own database (Land Registry + EPC sales).
+export function avmNatTrainRows(sold, area, pc, opts = {}) {
+  const growthRate = avmGrowthRate(area);
+  const region = avmRegionOf(pc);
+  const tests = (sold || [])
+    .filter((r) => r.source === "lr" && avmStandard(r) && avmType(r.type) && Number(r.sqf) >= 150 && Number(r.price) > 10000 && !isNaN(new Date(r.date)))
+    .sort((a, b) => String(b.date).localeCompare(String(a.date)))
+    .slice(0, opts.tests || 250);
+  const out = [];
+  for (const t of tests) {
+    const subject = { type: avmType(t.type), sqft: Number(t.sqf), bedrooms: Number(t.bedrooms) || null, address: t.address, exclude: t.address };
+    const lastSale = avmLastSaleFromRows(sold, t.address, t.date);
+    const w = avmValueV2({ subject, sold, asOf: t.date, growthRate, subjectMiles: avmMiles(t.distance), lastSale });
+    if (!w.ok) continue;
+    const x = avmNatFeatures({ subject: { type: subject.type, sqft: w.parts.floorArea.sqft || subject.sqft }, parts: w.parts, sold, asOf: t.date });
+    out.push({ pc, region, type: subject.type, price: Number(t.price), value: w.value, y: Math.round(Math.log(Number(t.price) / w.value) * 10000) / 10000, x: x.map((v) => Math.round(v * 10000) / 10000) });
+  }
+  return out;
+}
+
+async function avmNatTrainArea(env, pc) {
+  const pcKey = pc.replace(" ", "");
+  const lr = JSON.parse(await env.USAGE.get("avmlr:" + pcKey) || "null");
+  if (!lr) return { error: "no database" };
+  const area = await pdGrowth(env, pdDistrict(pc), true);
+  const rows = avmNatTrainRows(lr, area, pc);
+  await env.USAGE.put("avmtrain:" + pcKey, JSON.stringify(rows), { expirationTtl: 60 * 60 * 24 * 120 });
+  return { rows: rows.length };
+}
+async function avmNatAllRows(env) {
+  const rows = [];
+  let cursor;
+  do {
+    const page = await env.USAGE.list({ prefix: "avmtrain:", cursor, limit: 1000 });
+    const vals = await Promise.all(page.keys.map((k) => env.USAGE.get(k.name)));
+    for (const v of vals) { try { rows.push(...JSON.parse(v)); } catch (e) {} }
+    cursor = page.list_complete ? null : page.cursor;
+  } while (cursor);
+  return rows;
+}
+let avmNatCache = null;
+async function avmNatModel(env) {
+  if (avmNatCache && Date.now() - avmNatCache.at < 10 * 60 * 1000) return avmNatCache.model;
+  const model = JSON.parse(await env.USAGE.get("avmnat:model") || "null");
+  avmNatCache = { at: Date.now(), model };
+  return model;
+}
+
+// Seed an area for the national model: postcodes within about 800m (postcodes.io, free), then queued
+// for the background database build. Also takes today's asking prices (1 PropertyData credit), which
+// keeps the sold STC listings for the forward test.
+async function avmNatSeed(env, pc) {
+  const pcKey = pc.replace(" ", "");
+  if (await env.USAGE.get("avmlr:" + pcKey)) return { already: true };
+  if (!(await env.USAGE.get("avmdb:" + pcKey))) {
+    const r = await fetch(`https://api.postcodes.io/postcodes/${encodeURIComponent(pc)}/nearest?radius=800&limit=100`);
+    if (!r.ok) return { error: "postcodes " + r.status };
+    const d = await r.json();
+    const pcs = [...new Set([pc, ...((d.result || []).map((x) => x.postcode).filter(Boolean))])];
+    await env.USAGE.put("avmdb:" + pcKey, JSON.stringify({ postcodes: pcs, sales: null, epcTodo: [...pcs], homes: [], certTodo: [], log: [] }), { expirationTtl: PD_CACHE_TTL });
+  }
+  try { await avmAsking(env, pc); } catch (e) {}
+  const q = JSON.parse(await env.USAGE.get(AVM_DBQ) || "null");
+  const next = avmQueueAdd(q, pc, 500);
+  if (next) await env.USAGE.put(AVM_DBQ, JSON.stringify(next));
+  return { queued: !!next, position: next ? next.list.length : null };
 }
 
 async function avmForProperty(env, pc, p, crossCheck, address, askingPrice) {
@@ -2507,7 +2746,17 @@ async function avmForPropertyLevel(env, pc, p, base, address, v2On, sold, area) 
   // needs work, refreshed and high-end, so every figure is scaled by the same factor.
   let last = null;
   if (address) { try { last = await avmLastSale(env, address + ", " + pc, pc, new Date()); } catch (e) {} }
-  const w = avmValueV2({ subject: { type: p.property_type, sqft: p.internal_area, bedrooms: p.bedrooms || null, address: address ? address + ", " + pc : pc }, sold, area, lastSale: last, calibration: parseFloat(env.AVM_V2_CALIBRATION) || undefined });
+  let w = avmValueV2({ subject: { type: p.property_type, sqft: p.internal_area, bedrooms: p.bedrooms || null, address: address ? address + ", " + pc : pc }, sold, area, lastSale: last, calibration: parseFloat(env.AVM_V2_CALIBRATION) || undefined });
+  if (w.ok && env.AVM_NATIONAL === "1") {
+    try {
+      const model = await avmNatModel(env);
+      if (model) {
+        const x = avmNatFeatures({ subject: { type: p.property_type, sqft: w.parts.floorArea.sqft || p.internal_area }, parts: w.parts, sold });
+        const adj = avmNatPredict(model, x, avmRegionOf(pc));
+        w = { ...w, value: avmRound(w.value * Math.exp(adj)), parts: { ...w.parts, national: Math.round(Math.exp(adj) * 1000) / 1000 } };
+      }
+    } catch (e) {}
+  }
   const mid = avmValue({ ...base, condition: 3 });
   return avmApplyV2(a, mid.ok ? mid.asIsValue : null, w);
 }
@@ -2522,7 +2771,7 @@ export function avmApplyV2(a, v1Mid, w) {
     asIsValue: r(a.asIsValue), low: r(a.low), high: r(a.high),
     refinanceValue: r(a.refinanceValue), refinanceRange: a.refinanceRange.map(r),
     resaleValue: r(a.resaleValue), resaleRange: a.resaleRange.map(r),
-    evidence: { ...a.evidence, v2: { value: w.value, factor: Math.round(k * 1000) / 1000, lastSale: w.parts.lastValue, lastWeight: w.parts.lastWeight, floorArea: w.parts.floorArea, comparables: w.parts.comparables } },
+    evidence: { ...a.evidence, v2: { value: w.value, factor: Math.round(k * 1000) / 1000, lastSale: w.parts.lastValue, lastWeight: w.parts.lastWeight, floorArea: w.parts.floorArea, comparables: w.parts.comparables, national: w.parts.national || null } },
   };
 }
 
@@ -2638,6 +2887,44 @@ async function handleAvmTest(env, url, cors) {
       const byConf = {};
       for (const r of rows) if (r.confidence) (byConf[r.confidence] = byConf[r.confidence] || []).push(r);
       return json({ tuning, areas, overall: avmSummary(rows), byConfidence: Object.fromEntries(Object.entries(byConf).map(([k, v]) => [k, avmSummary(v)])), rows: url.searchParams.get("rows") === "1" ? rows.map((r) => ({ type: r.type, error: r.error, confidence: r.confidence, source: r.source })) : undefined, byType: Object.fromEntries(Object.entries(byType).map(([k, v]) => [k, avmSummary(v)])) }, 200, cors);
+    }
+    if (url.pathname === "/avm-test/national") {
+      // ?seed=PC        queue an area for the national model (postcodes.io + 1 PropertyData credit)
+      // ?train=PC       (re)make the training rows for an area with a database
+      // ?status=1       queue and training rows so far
+      // ?fit=1          leave-areas-out test (&lambda= &rl= &cap=); &save=1 stores the model
+      const g = (k) => url.searchParams.get(k);
+      if (g("seed")) { const pc = pdPostcode(g("seed")); if (!pc) return json({ error: "postcode" }, 400, cors); return json({ postcode: pc, ...(await avmNatSeed(env, pc)) }, 200, cors); }
+      if (g("train")) { const pc = pdPostcode(g("train")); if (!pc) return json({ error: "postcode" }, 400, cors); return json({ postcode: pc, ...(await avmNatTrainArea(env, pc)) }, 200, cors); }
+      if (g("trainall")) {
+        // Areas with a database but no training rows yet, a few per call.
+        const have = new Set((await env.USAGE.list({ prefix: "avmtrain:", limit: 1000 })).keys.map((k) => k.name.slice(9)));
+        const todo = (await env.USAGE.list({ prefix: "avmlr:", limit: 1000 })).keys.map((k) => k.name.slice(6)).filter((k) => !have.has(k));
+        const done = [];
+        for (const k of todo.slice(0, parseInt(g("trainall"), 10) || 3)) { const pc = pdPostcode(k); if (pc) done.push({ pc, ...(await avmNatTrainArea(env, pc)) }); }
+        return json({ done, left: Math.max(0, todo.length - done.length) }, 200, cors);
+      }
+      if (g("status")) {
+        const q = JSON.parse(await env.USAGE.get(AVM_DBQ) || "null");
+        const page = await env.USAGE.list({ prefix: "avmtrain:", limit: 1000 });
+        const fwd = await env.USAGE.list({ prefix: "avmfwd:", limit: 1000 });
+        return json({ queue: q ? { left: q.list.length, next: q.list.slice(0, 3), day: q.day, doneToday: q.doneToday, last: q.last } : null, trainedAreas: page.keys.length, forwardAreas: fwd.keys.length, model: !!(await env.USAGE.get("avmnat:model")) }, 200, cors);
+      }
+      if (g("fit")) {
+        const rows = await avmNatAllRows(env);
+        const opts = { lambda: num("lambda"), regionLambda: num("rl"), cap: num("cap") };
+        for (const k of Object.keys(opts)) if (opts[k] === undefined) delete opts[k];
+        const cv = avmNatCrossValidate(rows, opts);
+        const model = avmNatFit(rows, opts);
+        const byType = {};
+        for (const t of ["flat", "terraced_house", "semi-detached_house", "detached_house"]) {
+          const rs = rows.filter((r) => r.type === t);
+          if (rs.length > 30) byType[t] = avmNatCrossValidate(rs, opts);
+        }
+        if (g("save") === "1") { model.cv = cv; model.savedAt = new Date().toISOString(); await env.USAGE.put("avmnat:model", JSON.stringify(model)); }
+        return json({ rows: rows.length, cv, byType, model }, 200, cors);
+      }
+      return json({ error: "seed, train, status or fit" }, 400, cors);
     }
     if (url.pathname === "/avm-test/db") {
       // Build our own sales database for one area a step at a time (?postcode=), or list areas (no postcode).
