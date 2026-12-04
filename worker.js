@@ -1762,6 +1762,8 @@ async function handlePd(request, env, url, cors, ctx) {
         const text = (d.content || []).filter((c) => c.type === "text").map((c) => c.text).join("\n");
         const out = parseListingRead(text);
         assertNoLeak(out);
+        // What the photos said, so the valuation can tell the member (and we can check) whether it was used.
+        try { await env.USAGE.put("lreadlast:" + id, JSON.stringify({ at: Date.now(), finish: out.finishQuality || null, notes: out.conditionNotes.length }), { expirationTtl: 3600 }); } catch (e) {}
         return json({ ...out, screenshots: images.length }, 200, cors);
       } catch (e) {
         console.error("listing read failed", e && e.message);
@@ -1790,7 +1792,8 @@ async function handlePd(request, env, url, cors, ctx) {
       };
       const missing = Object.keys(p).filter((k) => p[k] === "" || p[k] === null);
       if (missing.length) return json({ error: missing.includes("internal_area") ? "Please enter the floor area in square feet (300 or more)." : "Please fill in every property detail." }, 400, cors);
-      const address = String(b.address || "").replace(/[<>]/g, "").trim().slice(0, 120);
+      // The EPC address list already ends in the postcode; drop it so the card doesn't show it twice (4 Dec 2026).
+      const address = String(b.address || "").replace(/[<>]/g, "").trim().slice(0, 120).replace(/,?\s*[A-Z]{1,2}[0-9][0-9A-Z]?\s*[0-9][A-Z]{2}\s*$/i, "").trim();
       const askingPrice = int(String(b.askingPrice == null ? "" : b.askingPrice).replace(/[£,\s]/g, ""), 10000, 20000000);
       const firstAsking = int(String(b.originalAskingPrice == null ? "" : b.originalAskingPrice).replace(/[£,\s]/g, ""), 10000, 20000000);
       const extra = { refurbMonths: int(b.refurbMonths, 0, 24), subjectCutPct: askingPrice && firstAsking && firstAsking > askingPrice ? Math.round((1 - askingPrice / firstAsking) * 1000) / 10 : null };
@@ -1876,6 +1879,7 @@ async function handlePd(request, env, url, cors, ctx) {
         applyTenure(out, { tenure, tenureSource, leaseYears: int(b.leaseYears, 1, 999), groundRent: int(b.groundRent, 0, 100000), endTerrace: b.endTerrace === true || b.endTerrace === "1" || b.builtForm === "end", type: p.property_type });
       } catch (e) { console.error("tenure failed", e && e.message); }
       avmGdvFloor(out);
+      try { const lr = JSON.parse(await env.USAGE.get("lreadlast:" + id) || "null"); if (lr && Date.now() - lr.at < 30 * 60000) out.photoRead = { finish: lr.finish, minutesAgo: Math.round((Date.now() - lr.at) / 60000) }; } catch (e) {}
       if (env.AVM_EXPLAIN === "1") { try { out.explain = avmExplain(out); } catch (e) {} }
       if (!repeat) {
         const item = { key: cacheKey, at: new Date().toISOString(), postcode: pc, address, saleValue: out.saleValue, refinanceValue: out.refinanceValue, low, high };
@@ -2971,7 +2975,12 @@ export function avmExplain(out) {
   if (ev.asking && ev.asking.used) lines.push(`The asking price is taken into account too, as homes usually sell a little below it.`);
   const fin = out.details && out.details.finish_quality;
   const finName = { unmodernised: "needs full modernisation", below_average: "below average, needs some work", average: "average", high: "high, recently refurbished", very_high: "very high, high-end finish" }[fin];
-  if (finName) lines.unshift(`Condition: ${finName}, ${out.conditionSource === "screenshots" || out.conditionSource === "photos" ? "read from your photos" : "as you chose"}.`);
+  const fromPhotos = out.conditionSource === "screenshots" || out.conditionSource === "photos";
+  if (finName) lines.unshift(`Condition: ${finName}, ${fromPhotos ? "read from your photos" : "as you chose"}.`);
+  if (!fromPhotos && out.photoRead) {
+    if (!out.photoRead.finish) lines.splice(1, 0, "Your photos didn't show enough of the inside to judge the condition, so we used the condition you chose.");
+    else if (out.photoRead.finish !== fin) lines.splice(1, 0, `Your photos suggested ${String(out.photoRead.finish).replace("_", " ")} condition, but the condition was set differently when you pressed Value.`);
+  }
   if (ev.condCapped) lines.push("Valued below the typical sale price because few nearby sales were of homes needing this much work.");
   for (const n of (out.tenure && out.tenure.notes) || []) lines.push(n);
   if (x.excluded > 0) lines.push(`Not used: ${x.excluded} sale${x.excluded === 1 ? "" : "s"} on this street that Land Registry marks as non-standard, such as repossessions or sales to companies.`);
@@ -3313,7 +3322,7 @@ async function avmForPropertyLevel(env, pc, p, base, address, v2On, sold, area) 
     } catch (e) {}
   }
   const mid = avmValue({ ...base, condition: 3 });
-  return avmApplyV2(a, mid.ok ? mid.asIsValue : null, w, avmType(p.property_type), { streetConf: env.AVM_STREET_CONF === "1" });
+  return avmApplyV2(a, mid.ok ? mid.asIsValue : null, w, avmType(p.property_type), { streetConf: env.AVM_STREET_CONF === "1", gdvConf: env.AVM_GDV_CONF === "1" });
 }
 
 // Scale every v1 figure so its average-condition value matches v2's (factor limited to 0.7 to 1.4).
@@ -3349,7 +3358,15 @@ export function avmApplyV2(a, v1Mid, w, type, opts = {}) {
     ...a,
     reasons: reasons.slice(0, 5), streetNote, comparables: shown,
     confidence: conf,
-    refinanceConfidence: cap(ev.refiOwn || a.refinanceConfidence), resaleConfidence: cap(ev.resaleOwn || a.resaleConfidence),
+    ...(() => {
+      // AVM_GDV_CONF=1 (proposed 4 Dec 2026): GDV and resale come from the same sales as today's value, so they take its
+      // confidence, one level lower only when evidence is thin (fewer than 3 refreshed sales in 12 months for GDV; fewer
+      // than 5 similar homes for sale to read demand for resale). The old rule judged the width of the refreshed band.
+      if (!opts.gdvConf) return { refinanceConfidence: cap(ev.refiOwn || a.refinanceConfidence), resaleConfidence: cap(ev.resaleOwn || a.resaleConfidence) };
+      const down = (c) => lv[Math.max(0, lv.indexOf(c) - 1)];
+      const refi = ev.gdvSales12m < 3 ? down(conf) : conf;
+      return { refinanceConfidence: refi, resaleConfidence: ev.resaleMarket && ev.resaleMarket.listings >= 5 ? refi : down(refi) };
+    })(),
     asIsValue: r(a.asIsValue), low: r(a.low), high: r(a.high),
     refinanceValue: r(a.refinanceValue), refinanceRange: a.refinanceRange.map(r),
     resaleValue: r(a.resaleValue), resaleRange: a.resaleRange.map(r),
@@ -4545,6 +4562,7 @@ async function logValuation(env, member, item, out) {
       avmAsIs: out.avm && out.avm.ok ? out.avm.asIsValue : null,
       avmAverage: out.avm && out.avm.ok && out.avm.evidence && out.avm.evidence.v2 ? out.avm.evidence.v2.value : null,
       conditionSource: out.conditionSource || null,
+      photoFinish: out.photoRead ? out.photoRead.finish || "none" : null,
     };
     await env.USAGE.put(key, JSON.stringify(rec), { expirationTtl: HISTORY_TTL });
   } catch (e) { console.error("valuation log failed", e && e.message); }
