@@ -1660,7 +1660,7 @@ async function handlePd(request, env, url, cors, ctx) {
           headers: { "x-api-key": env.ANTHROPIC_API_KEY, "anthropic-version": API_VERSION, "content-type": "application/json" },
           body: JSON.stringify({ model: env.MODEL || "claude-sonnet-5-5", max_tokens: 1500, system: LISTING_SYSTEM, messages: [{ role: "user", content: [
             ...images.map((im) => ({ type: "image", source: { type: "base64", media_type: im.media_type, data: im.data } })),
-            { type: "text", text: `${images.length} screenshot(s) of one property listing are attached above. Read them and reply with the JSON only.` },
+            { type: "text", text: `${images.length} screenshot(s) or photo(s) of one property are attached above. Read them and reply with the JSON only.` },
           ] }] }),
         });
         if (!res.ok) throw new Error("api " + res.status + " " + (await res.text()).slice(0, 200));
@@ -3051,7 +3051,7 @@ export function avmConditionFromText(text) {
 }
 
 // Listing screenshots: read the floor plan, photos and listing text into the valuation form's fields.
-const LISTING_SYSTEM = `You read screenshots of one UK residential property listing (floor plan, photos, the listing page) and pull out facts for a valuation form.
+const LISTING_SYSTEM = `You read screenshots of one UK residential property listing, or photos of the property taken by the seller (floor plan, room photos, the listing page), and pull out facts for a valuation form.
 
 Rules:
 - Only report what you can actually see. Use null when something is not shown. Never guess a floor area: give it only when a floor plan or the listing text states a total, or every room on a floor plan has dimensions you can add up (then say "rooms added").
