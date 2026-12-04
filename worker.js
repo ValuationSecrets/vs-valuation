@@ -1285,6 +1285,21 @@ async function handleXray(request, env, url, cors) {
       files.push({ key, name: meta.name, type: meta.type, size: meta.size, kind: meta.kind });
     }
     delete rec.fileIds;
+    // Monthly X-Ray allowance (Investor 3, Partner 8, plus bonus/promo). Over it, an X-Ray top-up is used if the
+    // member has one; otherwise the request is refused with the top-up offer. Tokens with no member record keep the old behaviour.
+    const xrLimit = await planLimit(env, who.id, "xray");
+    const xrKey = `xrm:${new Date().toISOString().slice(0, 7)}:${who.id}`;
+    const xrUsed = parseInt((await env.USAGE.get(xrKey)) || "0", 10);
+    if (xrLimit != null && xrUsed >= xrLimit) {
+      if (!(await spendTopup(env, who.id, "xray"))) {
+        const none = xrLimit === 0;
+        return json({ error: none
+          ? "Equity X-Rays are included on the Investor and Partner plans. Please upgrade to send this request."
+          : `You've used all ${xrLimit} Equity X-Rays in your plan this month. They reset on ${new Date(pdResetDate() + "T00:00:00Z").toLocaleDateString("en-GB", { day: "numeric", month: "long" })}. If you need another one this month, please contact us at info@wealthdragons.co.uk.`,
+          xrayLimitReached: true, used: xrUsed, limit: xrLimit }, 429, cors);
+      }
+    }
+    await env.USAGE.put(xrKey, String(xrUsed + 1), { expirationTtl: 60 * 60 * 24 * 40 });
     const now = Date.now();
     const ref = "XR-" + new Date(now).toISOString().slice(2, 10).replace(/-/g, "") + "-" + xrayId(5).toUpperCase();
     const key = `xray:${String(9999999999999 - now).padStart(13, "0")}:${xrayId(6)}`;
@@ -4508,7 +4523,7 @@ async function handleAvmTest(env, url, cors) {
 //   POST /auth/login    { email, password } Answers { token, member }. 10 wrong tries per email per hour.
 //   GET|POST /auth/progress  With X-Member-Token. The member's training ticks { done: { key: 1 } }; POST replaces them.
 //   GET /auth/account                Signed-in member's own account (profile, privacy, prefs, plan, history) + lesson progress.
-//   POST /auth/account/profile|photo|prefs|password|email|delete  Change own record (password/email/delete need current password).
+//   POST /auth/account/profile|photo|prefs|password|email|delete|cancel  Change own record (password/email/delete need current password).
 //   GET /auth/account/photo          Own profile photo (data URL) or null.
 //   GET /auth/billing                Own GHL subscriptions + payments (needs payments read scopes on the GHL token).
 //   GET  /auth/me       With X-Member-Token. Answers the member's name, plan, allowances and use this
@@ -5008,8 +5023,8 @@ async function handleAuth(request, env, url, cors, ctx) {
     const m = await getMember(env, who.id);
     const p = effectivePlan(m);
     const month = new Date().toISOString().slice(0, 7);
-    const [pdUsed, aiUsed] = await Promise.all([
-      env.USAGE.get(`pdv:${month}:${who.id}`), env.USAGE.get(`month:${month}:${who.id}`),
+    const [pdUsed, aiUsed, xrUsed] = await Promise.all([
+      env.USAGE.get(`pdv:${month}:${who.id}`), env.USAGE.get(`month:${month}:${who.id}`), env.USAGE.get(`xrm:${month}:${who.id}`),
     ]);
     const out = {
       ok: true,
@@ -5018,7 +5033,7 @@ async function handleAuth(request, env, url, cors, ctx) {
       promo: promoView(await promoFor(env, m)),
       topups: await topupBalance(env, who.id),
       upgrade: nextPlan(m),
-      used: { ...(SHARED ? { valuations: parseInt(pdUsed || "0", 10) + parseInt(aiUsed || "0", 10) } : {}), pd: parseInt(pdUsed || "0", 10), ai: parseInt(aiUsed || "0", 10) },
+      used: { ...(SHARED ? { valuations: parseInt(pdUsed || "0", 10) + parseInt(aiUsed || "0", 10) } : {}), pd: parseInt(pdUsed || "0", 10), ai: parseInt(aiUsed || "0", 10), xray: parseInt(xrUsed || "0", 10) },
       resets: pdResetDate(),
     };
     const exp = Number((request.headers.get("X-Member-Token") || "").split(".")[1] || 0);
@@ -5179,6 +5194,26 @@ async function handleAuth(request, env, url, cors, ctx) {
       const next = await saveMember(env, { ...m, email });
       return json({ ok: true, account: accountView(next) }, 200, cors);
     }
+    // Cancel membership: the member asks to stop renewing. Saved on the member record and tagged in GHL
+    // ("vs-cancel-request"), where a workflow emails the member a confirmation and alerts the team, who cancel
+    // the subscription in GHL Payments. Access carries on until the end of the period already paid for.
+    if (url.pathname === "/auth/account/cancel") {
+      const tag = "vs-cancel-request";
+      if (b.undo) {
+        const { cancelRequest, ...rest } = m;
+        await save(rest);
+        if (env.GHL_API_TOKEN && !m.test) await ghl(env, "DELETE", `/contacts/${encodeURIComponent(m.id)}/tags`, { tags: [tag] }).catch(() => {});
+        return json({ ok: true, account: accountView(rest) }, 200, cors);
+      }
+      if (papOn(m)) return json({ error: "Your plan is included with your franchise licence, so there is nothing to cancel." }, 400, cors);
+      if (m.cancelRequest) return json({ ok: true, account: accountView(m) }, 200, cors);
+      const next = await save({ ...m, cancelRequest: { at: new Date().toISOString(), reason: String(b.reason || "").replace(/[\u0000-\u001f]/g, " ").trim().slice(0, 500) } });
+      if (env.GHL_API_TOKEN && !m.test) {
+        await ghl(env, "DELETE", `/contacts/${encodeURIComponent(m.id)}/tags`, { tags: [tag] }).catch(() => {});
+        await ghl(env, "POST", `/contacts/${encodeURIComponent(m.id)}/tags`, { tags: [tag] }).catch((e) => console.error("cancel tag failed", e && e.message));
+      }
+      return json({ ok: true, account: accountView(next) }, 200, cors);
+    }
     if (url.pathname === "/auth/account/delete") {
       if (b.cancel) { const { deleteRequest, ...rest } = m; await save(rest); return json({ ok: true, account: accountView(rest) }, 200, cors); }
       if (!(await pwOk())) return json({ error: "Your current password isn't right." }, 401, cors);
@@ -5274,6 +5309,7 @@ export function accountView(m) {
     hasPhoto: !!m.hasPhoto,
     passwordSet: (m.pw && m.pw.set) || null,
     deleteRequest: m.deleteRequest || null,
+    cancelRequest: m.cancelRequest ? { at: m.cancelRequest.at } : null,
   };
 }
 const money = (v) => { const n = Number(v); return Number.isFinite(n) ? Math.round(n * 100) / 100 : null; };
