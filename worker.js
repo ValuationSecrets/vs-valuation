@@ -257,7 +257,16 @@ async function verifyMember(request, env) {
   if (!sameKey(sig, await hmacHex(env.MEMBER_SECRET, `${id}.${exp}`))) {
     return { ok: false, status: 401, error: "Your sign-in could not be checked. Please sign in again." };
   }
-  if (await env.USAGE.get("blocked:" + id)) return { ok: false, status: 403, error: "This membership is not active." };
+  const blk = await env.USAGE.get("blocked:" + id);
+  if (blk) {
+    // "at:<ms>" = the member cancelled; access ends by itself when the paid period (or trial) runs out.
+    const until = /^at:\d+$/.test(blk) ? Number(blk.slice(3)) : 0;
+    if (!until) return { ok: false, status: 403, error: "This membership is not active." };
+    if (Date.now() >= until) {
+      try { await endCancelled(env, id); } catch (e) { console.error("cancel end failed", e && e.message); }
+      return { ok: false, status: 403, error: "Your membership has ended. You can rejoin at any time." };
+    }
+  }
   return { ok: true, id };
 }
 
@@ -4635,7 +4644,7 @@ function cleanEmail(s) {
 }
 async function getMember(env, id) {
   if (!env.USAGE || !id) return null;
-  try { return papNow(JSON.parse((await env.USAGE.get("member:" + id)) || "null")); } catch (e) { return null; }
+  try { return pendingPlanNow(papNow(JSON.parse((await env.USAGE.get("member:" + id)) || "null"))); } catch (e) { return null; }
 }
 async function memberByEmail(env, email) {
   const id = email && (await env.USAGE.get("memberemail:" + email));
@@ -4846,8 +4855,11 @@ async function saveMember(env, rec) {
   await env.USAGE.put("member:" + m.id, JSON.stringify(m));
   if (old && old.email && old.email !== m.email) await env.USAGE.delete("memberemail:" + old.email);
   if (m.email) await env.USAGE.put("memberemail:" + m.email, m.id);
-  // The existing switch that every member route already checks.
-  if (m.active) await env.USAGE.delete("blocked:" + m.id);
+  // The existing switch that every member route already checks. A pending cancellation keeps a timed block
+  // ("at:<ms>"), so access still ends by itself at the end of the paid period.
+  const endsAt = m.cancelRequest && Date.parse(m.cancelRequest.endsAt || "");
+  if (m.active && endsAt) await env.USAGE.put("blocked:" + m.id, "at:" + endsAt);
+  else if (m.active) await env.USAGE.delete("blocked:" + m.id);
   else await env.USAGE.put("blocked:" + m.id, "1");
   return m;
 }
@@ -4855,6 +4867,60 @@ async function saveMember(env, rec) {
 function memberView(m) {
   const p = effectivePlan(m);
   return { id: m.id, name: m.name || "", email: m.email || "", plan: m.plan || "", planName: p ? PLAN_LIMITS[p].name : "", status: m.status || "", active: !!m.active, hasPassword: !!m.pw, pap: papView(m) };
+}
+
+// ---- Stripe (restricted key STRIPE_KEY: Subscriptions write; Prices, Products, Customers, Invoices read) ----
+const STRIPE_API = "https://api.stripe.com/v1";
+async function stripeCall(env, method, path, params) {
+  const body = params ? new URLSearchParams(params).toString() : undefined;
+  const r = await fetch(STRIPE_API + path + (method === "GET" && body ? "?" + body : ""), {
+    method, headers: { Authorization: "Bearer " + env.STRIPE_KEY, ...(method !== "GET" ? { "Content-Type": "application/x-www-form-urlencoded" } : {}) },
+    body: method !== "GET" ? body : undefined,
+  });
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error((j.error && (j.error.code || j.error.message)) || "stripe " + r.status);
+  return j;
+}
+const VS_PRODUCT = /valuation secrets/i;
+// The member's live Valuation Secrets subscriptions (the Stripe account also holds other businesses' products).
+async function vsSubscriptions(env, email) {
+  if (!email) return [];
+  const cs = await stripeCall(env, "GET", "/customers", { email, limit: "10" });
+  const out = [];
+  for (const c of cs.data || []) {
+    const ss = await stripeCall(env, "GET", "/subscriptions", { customer: c.id, status: "all", limit: "20", "expand[]": "data.items.data.price.product" });
+    for (const x of ss.data || []) {
+      if (!["active", "trialing", "past_due"].includes(x.status)) continue;
+      const pr = x.items && x.items.data && x.items.data[0] && x.items.data[0].price;
+      const name = pr && pr.product && typeof pr.product === "object" ? pr.product.name : "";
+      if (VS_PRODUCT.test(name) && planFrom(name)) out.push(x);
+    }
+  }
+  return out.sort((a, b) => (b.created || 0) - (a.created || 0));
+}
+// Active plan prices: [{ id, plan, interval }].
+async function vsPrices(env) {
+  const ps = await stripeCall(env, "GET", "/prices", { active: "true", type: "recurring", limit: "100", "expand[]": "data.product" });
+  return (ps.data || []).map((x) => ({ id: x.id, name: x.product && x.product.name, interval: x.recurring && x.recurring.interval }))
+    .filter((x) => VS_PRODUCT.test(x.name || "") && planFrom(x.name)).map((x) => ({ id: x.id, plan: planFrom(x.name), interval: x.interval }));
+}
+// End of what has been paid for (or of the trial), in seconds. Newer Stripe API versions keep it on the item.
+export function subPeriodEnd(sub) {
+  if (!sub) return 0;
+  const item = sub.items && sub.items.data && sub.items.data[0];
+  return Math.max(Number(sub.status === "trialing" && sub.trial_end) || 0, Number(sub.current_period_end) || 0, Number(item && item.current_period_end) || 0);
+}
+// A downgrade booked for the next renewal takes over once that date passes.
+export function pendingPlanNow(m, now = Date.now()) {
+  if (!m || !m.pendingPlan || !(Date.parse(m.pendingPlan.from) <= now)) return m;
+  const { pendingPlan, ...rest } = m;
+  return { ...rest, plan: pendingPlan.plan };
+}
+// The paid period of a cancelled member has run out: switch them off (Stripe has stopped the subscription).
+async function endCancelled(env, id) {
+  const m = await getMember(env, id);
+  if (!m || !m.cancelRequest || !m.active) { await env.USAGE.put("blocked:" + id, "1"); return; }
+  await saveMember(env, { id, status: "cancelled", cancelRequest: null, cancelled: { ...m.cancelRequest, ended: new Date().toISOString() } });
 }
 
 async function underLimit(env, key, max, ttl) {
@@ -4940,6 +5006,10 @@ async function handleGhlHook(request, env, cors) {
   // A PAP member's free Partner access is only changed in the Admin Dashboard. A cancelled or failed payment
   // can't switch it off; a new paid subscription takes over (they're then a paying member like anyone else).
   if (papOn(old) && !statusOn(status)) return json({ ok: true, ignored: "PAP member", member: memberView(old) }, 200, cors);
+  // Plans changed in place in Stripe (upgrade/downgrade from My Account): GHL may still name the old product.
+  if (old && old.planSource === "stripe" && statusOn(status) && incoming && incoming !== old.plan) {
+    return json({ ok: true, ignored: "plan managed in Stripe", member: memberView(old) }, 200, cors);
+  }
   const upgraded = !!(old && old.active && incoming && rank(incoming) > rank(old.plan) && statusOn(status));
   const m = await saveMember(env, {
     id, plan, status,
@@ -5140,7 +5210,7 @@ async function handleAuth(request, env, url, cors, ctx) {
 
     if (request.method === "GET" && url.pathname === "/auth/account") {
       const prog = await env.USAGE.get("progress:" + who.id).then((v) => JSON.parse(v || "null")).catch(() => null);
-      return json({ ok: true, account: accountView(m), progress: { done: (prog && prog.done) || {}, recent: (prog && prog.recent) || [], at: (prog && prog.at) || null } }, 200, cors);
+      return json({ ok: true, account: accountView(m), planChange: env.STRIPE_PLAN_CHANGE === "1" && !!env.STRIPE_KEY, autoCancel: !!env.STRIPE_KEY, progress: { done: (prog && prog.done) || {}, recent: (prog && prog.recent) || [], at: (prog && prog.at) || null } }, 200, cors);
     }
     if (request.method === "GET" && url.pathname === "/auth/account/photo") {
       const p = await env.USAGE.get("photo:" + who.id);
@@ -5218,24 +5288,82 @@ async function handleAuth(request, env, url, cors, ctx) {
       const next = await saveMember(env, { ...m, email });
       return json({ ok: true, account: accountView(next) }, 200, cors);
     }
-    // Cancel membership: the member asks to stop renewing. Saved on the member record and tagged in GHL
-    // ("vs-cancel-request"), where a workflow emails the member a confirmation and alerts the team, who cancel
-    // the subscription in GHL Payments. Access carries on until the end of the period already paid for.
+    // Cancel membership. With STRIPE_KEY: the member's Valuation Secrets subscription is set to stop at the end
+    // of the paid period (or trial) in Stripe, and access ends by itself then (timed block). Without a key, or if
+    // no subscription is found, the request is saved and tagged for the team. Undo turns renewal back on.
     if (url.pathname === "/auth/account/cancel") {
       const tag = "vs-cancel-request";
+      const ghlTag = async (method) => { if (env.GHL_API_TOKEN && !m.test) await ghl(env, method, `/contacts/${encodeURIComponent(m.id)}/tags`, { tags: [tag] }).catch(() => {}); };
       if (b.undo) {
+        if (!m.cancelRequest) return json({ ok: true, account: accountView(m) }, 200, cors);
+        if (m.cancelRequest.endsAt && Date.parse(m.cancelRequest.endsAt) <= Date.now()) return json({ error: "Your membership has already ended. Please choose a plan to rejoin." }, 400, cors);
+        for (const sid of m.cancelRequest.subs || []) {
+          try { await stripeCall(env, "POST", `/subscriptions/${encodeURIComponent(sid)}`, { cancel_at_period_end: "false" }); }
+          catch (e) { return json({ error: "We couldn't restart your membership just now. Please try again or contact us." }, 502, cors); }
+        }
         const { cancelRequest, ...rest } = m;
-        await save(rest);
-        if (env.GHL_API_TOKEN && !m.test) await ghl(env, "DELETE", `/contacts/${encodeURIComponent(m.id)}/tags`, { tags: [tag] }).catch(() => {});
-        return json({ ok: true, account: accountView(rest) }, 200, cors);
+        const next = await save(rest);
+        if (next.active) await env.USAGE.delete("blocked:" + m.id);
+        await ghlTag("DELETE");
+        return json({ ok: true, account: accountView(next) }, 200, cors);
       }
       if (papOn(m)) return json({ error: "Your plan is included with your franchise licence, so there is nothing to cancel." }, 400, cors);
       if (m.cancelRequest) return json({ ok: true, account: accountView(m) }, 200, cors);
-      const next = await save({ ...m, cancelRequest: { at: new Date().toISOString(), reason: String(b.reason || "").replace(/[\u0000-\u001f]/g, " ").trim().slice(0, 500) } });
-      if (env.GHL_API_TOKEN && !m.test) {
-        await ghl(env, "DELETE", `/contacts/${encodeURIComponent(m.id)}/tags`, { tags: [tag] }).catch(() => {});
-        await ghl(env, "POST", `/contacts/${encodeURIComponent(m.id)}/tags`, { tags: [tag] }).catch((e) => console.error("cancel tag failed", e && e.message));
+      const reason = String(b.reason || "").replace(/[\u0000-\u001f]/g, " ").trim().slice(0, 500);
+      let req = { at: new Date().toISOString(), reason, auto: false };
+      if (env.STRIPE_KEY && !m.test) {
+        let subs;
+        try { subs = await vsSubscriptions(env, m.email); }
+        catch (e) { console.error("stripe lookup failed", e && e.message); return json({ error: "We couldn't reach our payment provider just now. Please try again in a minute." }, 502, cors); }
+        if (subs.length) {
+          let end = 0;
+          for (const sub of subs) {
+            try { await stripeCall(env, "POST", `/subscriptions/${encodeURIComponent(sub.id)}`, { cancel_at_period_end: "true" }); }
+            catch (e) { console.error("stripe cancel failed", e && e.message); return json({ error: "We couldn't cancel just now. Please try again in a minute, or email info@wealthdragons.co.uk." }, 502, cors); }
+            end = Math.max(end, subPeriodEnd(sub));
+          }
+          req = { ...req, auto: true, subs: subs.map((x) => x.id), endsAt: end ? new Date(end * 1000).toISOString() : undefined };
+        }
       }
+      const next = await save({ ...m, cancelRequest: req });
+      if (req.endsAt) await env.USAGE.put("blocked:" + m.id, "at:" + Date.parse(req.endsAt));
+      await ghlTag("DELETE"); await ghlTag("POST");
+      return json({ ok: true, account: accountView(next) }, 200, cors);
+    }
+    // Change plan in place (STRIPE_PLAN_CHANGE=1): upgrades swap the price on the existing Stripe subscription and
+    // charge the prorated difference now; downgrades take effect at the next renewal with no refund.
+    if (url.pathname === "/auth/account/plan") {
+      if (env.STRIPE_PLAN_CHANGE !== "1" || !env.STRIPE_KEY) return json({ error: "Not found." }, 404, cors);
+      const to = PLAN_ORDER.includes(b.plan) ? b.plan : "";
+      if (!to) return json({ error: "Please choose a plan." }, 400, cors);
+      if (papOn(m)) return json({ error: "Your plan is included with your franchise licence." }, 400, cors);
+      if (m.cancelRequest) return json({ error: "Please choose Keep my membership first, then change plan." }, 400, cors);
+      const from = m.plan;
+      if (!PLAN_ORDER.includes(from)) return json({ error: "Please choose a plan to join first." }, 400, cors);
+      if (to === from && !m.pendingPlan) return json({ ok: true, account: accountView(m) }, 200, cors);
+      let subs, prices;
+      try { [subs, prices] = await Promise.all([vsSubscriptions(env, m.email), vsPrices(env)]); }
+      catch (e) { console.error("stripe lookup failed", e && e.message); return json({ error: "We couldn't reach our payment provider just now. Please try again in a minute." }, 502, cors); }
+      const sub = subs[0];
+      if (!sub) return json({ error: "We couldn't find your subscription. Please contact us and we'll change your plan." }, 404, cors);
+      const item = sub.items && sub.items.data && sub.items.data[0];
+      const interval = (item && item.price && item.price.recurring && item.price.recurring.interval) || "month";
+      const price = prices.find((x) => x.plan === to && x.interval === interval);
+      if (!item || !price) return json({ error: "That plan isn't available to switch to online. Please contact us." }, 400, cors);
+      const up = PLAN_ORDER.indexOf(to) > PLAN_ORDER.indexOf(from);
+      const params = { "items[0][id]": item.id, "items[0][price]": price.id, cancel_at_period_end: "false" };
+      if (to === from) Object.assign(params, { proration_behavior: "none" }); // undo a pending downgrade
+      else if (up) Object.assign(params, { proration_behavior: "always_invoice", payment_behavior: "error_if_incomplete", ...(sub.status === "trialing" ? { trial_end: "now" } : {}) });
+      else Object.assign(params, { proration_behavior: "none" });
+      try { await stripeCall(env, "POST", `/subscriptions/${encodeURIComponent(sub.id)}`, params); }
+      catch (e) {
+        console.error("stripe plan change failed", e && e.message);
+        return json({ error: up ? "Your card was declined or needs checking, so your plan hasn't changed. Please update your card and try again." : "We couldn't change your plan just now. Please try again." }, 402, cors);
+      }
+      const now = new Date().toISOString();
+      const next = to === from ? await saveMember(env, { id: m.id, planSource: "stripe", pendingPlan: null })
+        : up ? await saveMember(env, { id: m.id, plan: to, status: "active", planSource: "stripe", upgradedAt: now, previousPlan: from, pendingPlan: null })
+        : await saveMember(env, { id: m.id, planSource: "stripe", pendingPlan: { plan: to, from: new Date(subPeriodEnd(sub) * 1000).toISOString(), at: now } });
       return json({ ok: true, account: accountView(next) }, 200, cors);
     }
     if (url.pathname === "/auth/account/delete") {
@@ -5333,7 +5461,8 @@ export function accountView(m) {
     hasPhoto: !!m.hasPhoto,
     passwordSet: (m.pw && m.pw.set) || null,
     deleteRequest: m.deleteRequest || null,
-    cancelRequest: m.cancelRequest ? { at: m.cancelRequest.at } : null,
+    cancelRequest: m.cancelRequest ? { at: m.cancelRequest.at, endsAt: m.cancelRequest.endsAt || null, auto: !!m.cancelRequest.auto } : null,
+    pendingPlan: m.pendingPlan ? { plan: m.pendingPlan.plan, from: m.pendingPlan.from } : null,
   };
 }
 const money = (v) => { const n = Number(v); return Number.isFinite(n) ? Math.round(n * 100) / 100 : null; };

@@ -352,7 +352,7 @@ body.vah-on .me,body.vah-on .vsli-out{display:none!important}
     '<section class="vac-card"><h2><span class="ic">'+ic('lock')+'</span>Payment method</h2><p class="sub">Card payments are handled securely by Stripe. We never see or store your card number.</p><div class="vac-note">To change the card you pay with, reply to any of our emails and our team will help.</div></section>')+
     '<section class="vac-card wide"><h2><span class="ic">'+ic('chart')+'</span>Invoices and payment history</h2>'+body+'</section>'+
     cancelCard(a)+
-    '<section class="vac-card wide"'+(papOn(a)?' style="display:none"':'')+'><h2><span class="ic">'+ic('star')+'</span>Change plan</h2><p class="sub">Upgrades start straight away. Moving to a smaller plan starts at your next renewal.</p><div class="vac-plans">'+PL.map(function(p){var cur=p.id===a.plan;return '<div class="vac-plan'+(cur?' cur':'')+'"><h3>'+p.name+'</h3><div class="pr">&pound;'+p.price+' <small>a month</small></div><ul>'+p.f.map(function(x){return '<li>'+esc(x)+'</li>'}).join('')+'</ul>'+(cur?'<span class="vac-chip st-active">Your plan</span>':(!plan(a)||PL.indexOf(p)>PL.indexOf(plan(a))?'<a class="vac-btn" href="'+LINK[p.id]+'">Choose '+p.name+'</a>':'<div class="hint">To move down to '+p.name+', reply to any of our emails. It starts at your next renewal.</div>'))+'</div>'}).join('')+'</div></section></div>';
+    '<section class="vac-card wide"'+(papOn(a)?' style="display:none"':'')+'><h2><span class="ic">'+ic('star')+'</span>Change plan</h2><p class="sub">'+(FLAGS.planChange?'Upgrades start straight away: we charge the difference for the rest of this month, and your new allowance is ready at once. Moving to a smaller plan starts at your next renewal, with no refund.':'Upgrades start straight away. Moving to a smaller plan starts at your next renewal.')+'</p><span class="vac-msg" id="vac-plan-msg"></span><div class="vac-plans">'+PL.map(function(p){var cur=p.id===a.plan;return '<div class="vac-plan'+(cur?' cur':'')+'"><h3>'+p.name+'</h3><div class="pr">&pound;'+p.price+' <small>a month</small></div><ul>'+p.f.map(function(x){return '<li>'+esc(x)+'</li>'}).join('')+'</ul>'+(cur?'<span class="vac-chip st-active">Your plan</span>'+(a.pendingPlan?'<div class="hint">Moving to '+esc(planName(a.pendingPlan.plan))+' on '+esc(fmtDate(a.pendingPlan.from,a.prefs.tz))+'. <a href="#" data-plan="'+p.id+'">Stay on '+p.name+'</a></div>':''):a.pendingPlan&&a.pendingPlan.plan===p.id?'<span class="vac-chip st-trial">From '+esc(fmtDate(a.pendingPlan.from,a.prefs.tz))+'</span>':FLAGS.planChange&&plan(a)&&!a.cancelRequest?'<button type="button" class="vac-btn'+(PL.indexOf(p)>PL.indexOf(plan(a))?'':' sec')+'" data-plan="'+p.id+'">'+(PL.indexOf(p)>PL.indexOf(plan(a))?'Upgrade to ':'Move to ')+p.name+'</button>':(!plan(a)||PL.indexOf(p)>PL.indexOf(plan(a))?'<a class="vac-btn" href="'+LINK[p.id]+'">Choose '+p.name+'</a>':'<div class="hint">To move down to '+p.name+', reply to any of our emails. It starts at your next renewal.</div>'))+'</div>'}).join('')+'</div></section></div>';
   }
 
   // Cancel membership: one click to start, one to confirm. The team cancels the subscription in GHL and emails a confirmation.
@@ -360,7 +360,7 @@ body.vah-on .me,body.vah-on .vsli-out{display:none!important}
     if(papOn(a)||!plan(a)||/cancel/i.test(a.status||''))return '';
     var cr=a.cancelRequest;
     return '<section class="vac-card wide" id="vac-cancel"><h2><span class="ic">'+ic('card')+'</span>Cancel membership</h2>'+
-      (cr?'<div class="vac-note warn">You asked to cancel on '+esc(fmtDate(cr.at,a.prefs.tz))+'. You won\u2019t be charged again, and our team will confirm by email. You keep access until the end of the period you\u2019ve paid for.</div><div class="vac-actions"><button type="button" class="vac-btn sec" id="vac-can-undo">Keep my membership</button><span class="vac-msg" id="vac-can-msg"></span></div>':
+      (cr?'<div class="vac-note warn">'+(cr.endsAt?'Your membership is cancelled. You won\u2019t be charged again, and you keep full access until '+esc(fmtDate(cr.endsAt,a.prefs.tz))+'.':'You asked to cancel on '+esc(fmtDate(cr.at,a.prefs.tz))+'. You won\u2019t be charged again, and our team will confirm by email. You keep access until the end of the period you\u2019ve paid for.')+'</div><div class="vac-actions"><button type="button" class="vac-btn sec" id="vac-can-undo">Keep my membership</button><span class="vac-msg" id="vac-can-msg"></span></div>':
       '<p class="sub">You can cancel at any time. You keep access until the end of the period you\u2019ve paid for, and you won\u2019t be charged again.'+(a.trial?' Cancel before your free trial ends and you won\u2019t be charged at all.':' If you joined in the last 14 days, you can also ask for a refund, less a fair amount for anything you\u2019ve used.')+'</p>'+
       '<button type="button" class="vac-btn sec" id="vac-can-open">Cancel my membership</button>'+
       '<form id="vac-can-form" hidden style="margin-top:14px"><div class="vac-f">'+field('can-reason','Why are you leaving? (optional)','','text',{full:1})+'</div>'+
@@ -375,6 +375,9 @@ body.vah-on .me,body.vah-on .vsli-out{display:none!important}
       $('vac-can-form').addEventListener('submit',function(ev){ev.preventDefault();var b=this.querySelector('button[type=submit]');busy(b,true);
         api('/auth/account/cancel',{reason:val('can-reason')}).then(function(d){setA(d.account);render()}).catch(function(e){busy(b,false);msg('vac-can-msg',e.message)})});
     }
+    [].forEach.call(document.querySelectorAll('#v-account [data-plan]'),function(b){b.addEventListener('click',function(ev){ev.preventDefault();var to=b.getAttribute('data-plan'),up=PL.map(function(x){return x.id}).indexOf(to)>PL.indexOf(plan(A));
+      if(up&&!confirm('Upgrade to '+planName(to)+' now? We\u2019ll charge the difference for the rest of this month to your card.'))return;
+      busy(b,true);api('/auth/account/plan',{plan:to}).then(function(d){setA(d.account);render();try{api('/auth/me').then(function(){})}catch(e){}}).catch(function(e){busy(b,false);msg('vac-plan-msg',e.message)})})});
     if($('vac-can-undo'))$('vac-can-undo').addEventListener('click',function(){var b=this;busy(b,true);api('/auth/account/cancel',{undo:true}).then(function(d){setA(d.account);render()}).catch(function(e){busy(b,false);msg('vac-can-msg',e.message)})});
   }
 
@@ -391,6 +394,8 @@ body.vah-on .me,body.vah-on .vsli-out{display:none!important}
   function val(id){var e=document.getElementById('vac-'+id);return e?e.value.trim():''}
   function chk(id){var e=document.getElementById(id);return !!(e&&e.checked)}
   function busy(btn,on){if(btn){btn.disabled=on}}
+  var FLAGS={planChange:false,autoCancel:false};
+  function planName(id){var p=PL.filter(function(x){return x.id===id})[0];return p?p.name:id}
   function setA(a){A=a;paintAvatar();papBanner()}
 
   function wire(){
@@ -468,7 +473,7 @@ body.vah-on .me,body.vah-on .vsli-out{display:none!important}
   }
   function load(){
     if(!tok())return;
-    api('/auth/account').then(function(d){setA(d.account);PROG=d.progress||PROG;paintHead();place();if(isOn())render()}).catch(function(e){if(isOn()&&root)root.innerHTML='<div class="vac-load">'+esc(e.message)+'</div>'});
+    api('/auth/account').then(function(d){FLAGS={planChange:!!d.planChange,autoCancel:!!d.autoCancel};setA(d.account);PROG=d.progress||PROG;paintHead();place();if(isOn())render()}).catch(function(e){if(isOn()&&root)root.innerHTML='<div class="vac-load">'+esc(e.message)+'</div>'});
     api('/auth/account/photo').then(function(d){PHOTO=d.photo||null;paintAvatar();paintHead();place();if(isOn())render()}).catch(function(){});
     api('/auth/me').then(function(d){ME=d;if(isOn()&&tab==='membership')render()}).catch(function(){});
     api('/pd/status').then(function(d){STAT=d;if(isOn()&&tab==='membership')render()}).catch(function(){});
