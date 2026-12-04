@@ -17,9 +17,14 @@ test("condition 1 is capped at 75% of the average-condition value", () => {
   assert.ok(tired.asIsValue <= Math.round(avg.asIsValue * 0.88 / 1000) * 1000 + 1000);
   assert.equal(poor.refinanceValue, avg.refinanceValue);
 });
-test("low reasons are plain and capped at 3", () => {
-  const r = avmLowReasons({ ok: true, confidence: "low", evidence: { disagreement: [{ check: "propertyData" }], spread: 0.5, effective: 2, gdvLimited: true, v2: {} } });
-  assert.equal(r.reasons.length, 3);
+test("reasons on every confidence level", () => {
+  const comps = [1,2,3,4,5].map((i) => ({ date: "2026-0" + i + "-01", miles: 0.1 * i, sqft: 700 + i * 20 }));
+  const r = avmLowReasons({ ok: true, confidence: "low", comparables: comps, evidence: { comparables: 22, disagreement: [{ check: "propertyData" }], spread: 0.5, effective: 2, condCapped: true, v2: { floorArea: { sqft: 614, adjusted: false } } } }, "2026-12-04");
+  assert.ok(r.reasons.length <= 4 && r.reasons.length >= 3);
+  assert.match(r.reasons[0], /^22 similar sales nearby, most within 0\.4 miles, 5 of the closest in the last 12 months; prices vary widely\.$/);
+  assert.ok(r.reasons.some((x) => /smaller than all/.test(x)));
   assert.ok(!r.reasons.join(" ").includes("PropertyData"));
-  assert.deepEqual(avmLowReasons({ ok: true, confidence: "high", evidence: {} }).reasons, []);
+  const h = avmLowReasons({ ok: true, confidence: "high", comparables: comps, evidence: { comparables: 30, spread: 0.18, effective: 12, v2: {} } }, "2026-12-04");
+  assert.equal(h.reasons.length, 1);
+  assert.match(h.reasons[0], /agree closely/);
 });

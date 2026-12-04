@@ -2674,22 +2674,32 @@ async function avmDbCron(env) {
 // Disagreement check: when our as-is figure is more than 20% from the home's own last sale (brought up to
 // today) or from PropertyData's figure, something is probably off (floor area, an extension, the wrong
 // comparables), so every figure drops to Low confidence and the comparables are shown.
-// Plain reasons behind a Low (or Medium) confidence, for the member (Vincent, 4 Dec 2026).
-export function avmLowReasons(a) {
+// Plain reasons behind every confidence level, for the member (Vincent, 4 Dec 2026): a short line on the evidence,
+// then what (if anything) held the confidence back.
+export function avmLowReasons(a, asOf) {
   if (!a || !a.ok) return a;
   const ev = a.evidence || {}, v2 = ev.v2 || {}, r = [];
+  const now = asOf ? new Date(asOf) : new Date();
+  const comps = a.comparables || [];
+  const recent = comps.filter((c) => c.date && (now - new Date(c.date)) / 864e5 <= 366);
+  const miles = comps.map((c) => Number(c.miles)).filter((m) => m >= 0).sort((x, y) => x - y);
+  const far = miles.length ? miles[Math.min(miles.length - 1, Math.floor(miles.length * 0.75))] : null;
+  const agree = ev.spread <= 0.22 ? "prices agree closely" : ev.spread <= 0.35 ? "prices broadly agree" : "prices vary widely";
+  if (ev.comparables) r.push(`${ev.comparables} similar sales nearby${far !== null ? `, most within ${far < 0.1 ? "0.1" : (Math.round(far * 10) / 10).toFixed(1)} miles` : ""}${recent.length ? `, ${recent.length} of the closest in the last 12 months` : ""}; ${agree}.`);
   if (ev.disagreement && ev.disagreement.length) {
     for (const d of ev.disagreement) r.push(d.check === "lastSale"
       ? "This home's own last sale, brought up to today's prices, is more than 20% away from our figure."
       : "A second valuation model we check against is more than 20% away from our figure.");
   }
   if (v2.floorArea && v2.floorArea.adjusted) r.push("The floor area looks small for this type of home, so we used a typical size for similar homes nearby. Please check it.");
-  if (ev.spread > 0.35) r.push("Prices per sq ft of similar homes nearby vary a lot, so the condition of this home matters more than usual.");
+  const sizes = comps.map((c) => Number(c.sqft)).filter((x) => x > 0);
+  const subj = Number((v2.floorArea && v2.floorArea.sqft) || 0);
+  if (subj && sizes.length >= 4 && (subj < Math.min(...sizes) || subj > Math.max(...sizes))) r.push(`This home is ${subj < Math.min(...sizes) ? "smaller" : "larger"} than all the closest sales.`);
+  if (ev.condCapped) r.push("Few nearby sales were of homes needing this much work, so we valued it below the typical sale price.");
   if (ev.effective < 4) r.push("There are only a few recent sales of similar homes nearby.");
-  if (ev.gdvLimited) r.push("Fewer than 3 refreshed homes like this have sold nearby in the last 12 months.");
   if (ev.mixed) r.push("Few sales of exactly this type of home nearby, so we also used other types of home.");
-  if (!r.length && a.confidence !== "high") r.push("The recent sales of similar homes nearby are a little mixed in type, size or price.");
-  return { ...a, reasons: a.confidence === "high" ? [] : r.slice(0, 3) };
+  if (ev.gdvLimited) r.push("Fewer than 3 refreshed homes like this have sold nearby in the last 12 months.");
+  return { ...a, reasons: r.slice(0, 4) };
 }
 export function avmDisagreement(a, checks) {
   if (!a || !a.ok || !(a.asIsValue > 0)) return a;
