@@ -62,8 +62,13 @@ main { max-width: 1240px; margin: 0 auto; padding: 26px 24px 64px; }
 .tile { background: var(--card); border: 1px solid var(--line); border-top: 3px solid var(--teal); border-radius: var(--radius); padding: 16px 18px 18px; box-shadow: var(--shadow); display: flex; flex-direction: column-reverse; justify-content: flex-end; gap: 6px; min-height: 108px; }
 .tile .n { font-size: 30px; line-height: 1.1; font-weight: 750; color: var(--deep); font-variant-numeric: tabular-nums; letter-spacing: -.02em; }
 .tile .l { font-size: 11.5px; font-weight: 700; letter-spacing: .07em; text-transform: uppercase; color: var(--muted); line-height: 1.35; }
-.tiles:first-of-type .tile:nth-child(-n+3) { border-top-color: var(--olive); }
-.tiles:first-of-type .tile:nth-child(-n+3) .n { font-size: 34px; }
+.tiles.keys { grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); }
+.tile.key { border-top: 4px solid var(--olive); min-height: 124px; padding: 18px 22px 20px; }
+.tile.key .n { font-size: 38px; }
+.tile.key .l { font-size: 12px; color: var(--deep); }
+.tiles:not(.keys) { grid-template-columns: repeat(auto-fill, minmax(165px, 1fr)); }
+.tiles:not(.keys) .tile { min-height: 96px; padding: 14px 16px 16px; }
+.tiles:not(.keys) .tile .n { font-size: 26px; }
 
 /* Tables */
 .wrap { overflow-x: auto; border: 1px solid var(--line); border-radius: var(--radius-sm); -webkit-overflow-scrolling: touch; }
@@ -188,7 +193,10 @@ details > summary:focus-visible { outline: none; box-shadow: var(--focus); }
   .card { padding: 18px 16px; }
   .tiles { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
   .tile { min-height: 96px; padding: 14px; }
-  .tile .n, .tiles:first-of-type .tile:nth-child(-n+3) .n { font-size: 24px; }
+  .tile .n, .tiles:not(.keys) .tile .n { font-size: 24px; }
+  .tiles.keys { grid-template-columns: 1fr; }
+  .tile.key { min-height: 0; }
+  .tile.key .n { font-size: 30px; }
   .kv { grid-template-columns: 1fr; }
   .kv div:nth-child(odd) { margin-top: 6px; }
   .bar > input:not([type=checkbox]):not([type=radio]), .bar > select { flex: 1 1 100%; min-width: 0 !important; width: 100% !important; }
@@ -531,15 +539,15 @@ document.querySelectorAll('#login input[type=password]').forEach(function(inp){
       sec.textContent = "";
       var m = d.members, t = d.thisMonth;
       var monthName = new Date(d.month + "-01T00:00:00Z").toLocaleDateString("en-GB", { month: "long", year: "numeric", timeZone: "UTC" });
-      function tile(n, l) { return el("div", { cls: "tile" }, [el("div", { cls: "n", text: String(n) }), el("div", { cls: "l", text: l })]); }
-      sec.appendChild(el("div", { cls: "tiles" }, [
-        tile(m.paying, "Paying members"), tile(m.trialing, "On free trial"), tile(gbp(d.revenue.monthly), "Estimated monthly revenue"),
-        tile(m.newThisMonth, "New in " + monthName), tile(m.offThisMonth, "Cancelled or lapsed in " + monthName),
-      ]));
-      sec.appendChild(el("div", { cls: "tiles" }, [
-        tile(t.valuations, "Instant Valuations in " + monthName), tile(t.aiChecks, "HMO, commercial and renovation checks in " + monthName),
-        tile(gbp(t.aiCostGbp, 2), "AI check cost in " + monthName), tile(t.xrays, "Equity X-Ray requests in " + monthName),
-      ]));
+      function tile(n, l, key) { return el("div", { cls: "tile" + (key ? " key" : "") }, [el("div", { cls: "n", text: String(n) }), el("div", { cls: "l", text: l })]); }
+      var T = {
+        paying: [m.paying, "Paying members"], revenue: [gbp(d.revenue.monthly), "Estimated monthly revenue"], valuations: [t.valuations, "Instant Valuations in " + monthName],
+        trial: [m.trialing, "On free trial"], newm: [m.newThisMonth, "New in " + monthName], off: [m.offThisMonth, "Cancelled or lapsed in " + monthName],
+        checks: [t.aiChecks, "HMO, commercial and renovation checks in " + monthName], cost: [gbp(t.aiCostGbp, 2), "AI check cost in " + monthName], xrays: [t.xrays, "Equity X-Ray requests in " + monthName]
+      };
+      var KEY = ["paying", "revenue", "valuations"]; // the three headline figures
+      sec.appendChild(el("div", { cls: "tiles keys" }, KEY.map(function (k) { return tile(T[k][0], T[k][1], true); })));
+      sec.appendChild(el("div", { cls: "tiles" }, ["trial", "newm", "off", "checks", "cost", "xrays"].filter(function (k) { return KEY.indexOf(k) < 0; }).map(function (k) { return tile(T[k][0], T[k][1]); })));
       sec.appendChild(trendsCard());
       var rows = Object.keys(m.byPlan).map(function (k) {
         var b = m.byPlan[k];
