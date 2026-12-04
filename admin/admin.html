@@ -726,7 +726,19 @@ document.querySelectorAll('#login input[type=password]').forEach(function(inp){
       el("div", { text: "This month" }), el("div", { text: m.used.pd + " Instant Valuations, " + m.used.ai + " HMO, commercial or renovation checks" }),
       el("div", { text: "Allowance" }), el("div", { text: m.allowances ? (m.allowances.valuations ? m.allowances.pd + " valuations (any tool) and " : m.allowances.pd + " valuations, " + m.allowances.ai + " AI checks, ") + m.allowances.xray + " X-Rays a month" : "None (not active)" }),
       el("div", { text: "Monthly value" }), el("div", { text: gbp(m.monthly, 2) }),
-    ]));
+    ].concat(m.brand ? [
+      el("div", { text: "Own branding" + (m.brand.on ? "" : " (off)") }),
+      el("div", null, [
+        m.brand.name, [m.brand.phone, m.brand.email, m.brand.web].filter(Boolean).length ? el("div", { cls: "muted", text: [m.brand.phone, m.brand.email, m.brand.web].filter(Boolean).join(" · ") }) : null,
+        el("div", { cls: "muted", text: "Colours " + m.brand.colour + (m.brand.accent && m.brand.accent !== m.brand.colour ? " and " + m.brand.accent : "") }),
+        m.brand.hasLogo ? el("a", { href: "#", text: "Download logo", onclick: function (ev) {
+          ev.preventDefault();
+          fetch("/admin/brand-logo?id=" + encodeURIComponent(m.id), { headers: { Authorization: "Bearer " + key } }).then(function (r) { if (!r.ok) throw new Error("No logo"); return r.blob(); }).then(function (b) {
+            var a = document.createElement("a"); a.href = URL.createObjectURL(b); a.download = "logo-" + m.id + ".jpg"; document.body.appendChild(a); a.click(); a.remove();
+          }).catch(function (e) { alert(e.message); });
+        } }) : el("div", { cls: "muted", text: "No logo uploaded" }),
+      ]),
+    ] : [])));
     kids.push(el("div", { cls: "grid2" }, [
       isNew ? field("GHL contact id", idIn) : null, field("Name", nameIn), field("Email", emailIn), field("Plan", planIn), field("Status", statusIn), field("Billing", billIn),
       el("div", null, [el("label", { text: "Test account" }), el("label", { style: "color:inherit" }, [testIn, " Leave out of numbers and revenue"])]),
@@ -783,7 +795,7 @@ document.querySelectorAll('#login input[type=password]').forEach(function(inp){
       }).concat(checks.map(function (c) {
         return { t: c.t, kind: TOOL_NAMES[c.tool] || c.tool, check: true, member: c.member || "", place: c.place, detail: c.detail, result: c.result, cost: c.cost && c.cost.gbp, confidence: c.confidence || "", test: !!c.test || !!testIds[c.member] };
       })).concat(xrays.map(function (x) {
-        return { t: x.t, kind: "Equity X-Ray request", member: x.member || "", place: [(x.property || {}).address, (x.property || {}).postcode].filter(Boolean).join(", ") || x.ref, detail: x.ref || "", result: "Request received", test: !!x.test || !!testIds[x.member] };
+        return { t: x.t, kind: "Equity X-Ray request", member: x.member || "", place: [(x.property || {}).address, (x.property || {}).postcode].filter(Boolean).join(", ") || x.ref, detail: x.ref || "", result: "Request received" + (x.brand && x.brand.name ? ". White-label: make it in " + x.brand.name + "'s branding (see the member's details)" : ""), test: !!x.test || !!testIds[x.member] };
       }));
 
       sec.textContent = "";

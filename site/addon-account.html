@@ -37,6 +37,15 @@
 .vac-card .sub{margin:0 0 16px;color:var(--ac-mu);font-size:13px}
 .vac-f{display:grid;grid-template-columns:1fr 1fr;gap:12px 14px}
 .vac-f .full{grid-column:1/-1}
+.vac-brand-prev{border:1px solid var(--ac-li);border-radius:10px;overflow:hidden;background:#fff;margin:4px 0 12px}
+.vac-brand-prev .bp-top{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:14px 16px;min-height:64px}
+.vac-brand-prev .bp-logo img{max-height:44px;max-width:180px;display:block}
+.vac-brand-prev .bp-name{font-weight:700;font-size:17px}
+.vac-brand-prev .bp-ttl{font-weight:700;font-size:14px;text-align:right}
+.vac-brand-prev .bp-rule{height:4px}
+.vac-brand-prev .bp-foot{padding:8px 16px;font-size:11px;color:var(--ac-mu);border-top:1px solid #EDF2F4}
+.vac-colour{display:flex;align-items:center;gap:8px}
+.vac-colour input[type=color]{width:44px;height:36px;padding:2px;border:1px solid var(--ac-li);border-radius:8px;background:#fff;cursor:pointer}
 .vac label{display:block;font-size:12px;font-weight:600;color:var(--ac-mu);margin:0 0 5px}
 .vac input[type=text],.vac input[type=email],.vac input[type=tel],.vac input[type=url],.vac input[type=number],.vac input[type=password],.vac select,.vac textarea{width:100%;font:inherit;font-size:14px;color:var(--ac-fg);background:#fff;border:1px solid #C3D3DA;border-radius:10px;padding:10px 12px;transition:border-color .15s,box-shadow .15s}
 .vac textarea{min-height:96px;resize:vertical}
@@ -200,7 +209,7 @@ body.vah-on .me,body.vah-on .vsli-out{display:none!important}
     return (catalogue.c=out);
   }
 
-  var A=null,ME=null,PROG={done:{},recent:[]},STAT=null,BILL=null,PHOTO=null,tab='profile',pending=null;
+  var A=null,ME=null,PROG={done:{},recent:[]},STAT=null,BILL=null,PHOTO=null,tab='profile',pending=null,LOGO=null,LOGO_LOADED=false;
   var sec,root;
 
   function status(a){
@@ -285,6 +294,7 @@ body.vah-on .me,body.vah-on .vsli-out{display:none!important}
       '<dt>Access level</dt><dd>'+esc(pl?pl.name+' member area':'Free member area')+'</dd>'+
       '<dt>Renewal date</dt><dd id="vac-renew">'+renewText()+'</dd></dl>'+
       '<div class="vac-actions">'+(nextPlan()?'<a class="vac-btn" href="'+LINK[nextPlan().id]+'">Upgrade to '+nextPlan().name+'</a>':'')+'<button type="button" class="vac-btn sec" data-go="billing">Billing</button></div></section>'+
+    brandCard(a)+
     '<section class="vac-card"><h2><span class="ic">'+ic('chart')+'</span>This month</h2><p class="sub">Each Instant Valuation, HMO Valuation, Commercial Valuation and Renovation Cost Estimate uses one valuation.</p>'+
       (lim!=null?'<div style="display:flex;justify-content:space-between;font-size:14px"><b>'+used+' of '+lim+' valuations used</b><span style="color:var(--ac-mu)">'+(resets?'resets '+esc(resets):'')+'</span></div><div class="vac-bar"><i style="width:'+Math.min(100,lim?used/lim*100:0)+'%"></i></div>'+(top?'<div class="hint">Plus '+top+' top-up valuation'+(top===1?'':'s')+'.</div>':''):'<div class="vac-note">Choose a plan to start valuing properties.</div>')+
       '<h3 style="font-size:14px;margin:18px 0 6px">Your benefits</h3><ul class="vac-list">'+benefits.map(function(b){return '<li><span class="dot on">'+ic('check')+'</span>'+esc(b)+'</li>'}).join('')+'</ul>'+
@@ -381,6 +391,66 @@ body.vah-on .me,body.vah-on .vsli-out{display:none!important}
     if($('vac-can-undo'))$('vac-can-undo').addEventListener('click',function(){var b=this;busy(b,true);api('/auth/account/cancel',{undo:true}).then(function(d){setA(d.account);render()}).catch(function(e){busy(b,false);msg('vac-can-msg',e.message)})});
   }
 
+  // Partner own branding: shown on their valuation report PDFs and used for their Equity X-Rays.
+  function brandCard(a){
+    if(!a.brandAllowed)return '<section class="vac-card wide"><h2><span class="ic">'+ic('award')+'</span>Your own branding</h2><p class="sub">Put your company name, logo and colours on your valuation reports, and get your Equity X-Rays made in your branding.</p><div class="vac-note">This is part of the Partner plan.</div>'+(LINK.partner?'<div class="vac-actions"><a class="vac-btn" href="'+LINK.partner+'">Upgrade to Partner</a></div>':'')+'</section>';
+    var b=a.brand||{on:true,name:'',phone:'',email:'',web:'',colour:'#063F58',accent:'#9FA725'};
+    return '<section class="vac-card wide" id="vac-brand"><h2><span class="ic">'+ic('award')+'</span>Your own branding</h2><p class="sub">Your company name, logo and colours go on your valuation report PDFs in place of ours. We also use them when we make your Equity X-Rays.</p>'+
+      '<div class="vac-sw"><div><b>Use my branding on reports</b><span>Reports you download or are emailed from now on.</span></div>'+toggle('vac-br-on',b.on!==false)+'</div>'+
+      '<div class="vac-brand-prev" id="vac-br-prev"></div>'+
+      '<div class="vac-f">'+
+        '<div class="full"><label>Logo</label><div class="vac-actions" style="margin-top:0"><button type="button" class="vac-btn sec" id="vac-br-pick">'+(a.brand&&a.brand.hasLogo?'Change logo':'Upload logo')+'</button>'+(a.brand&&a.brand.hasLogo?'<button type="button" class="vac-btn sec" id="vac-br-del">Remove logo</button>':'')+'</div><input type="file" id="vac-br-file" accept="image/png,image/jpeg,image/webp" hidden><div class="hint">PNG or JPG, ideally a wide logo on a white or clear background. Without a logo, your company name is shown.</div><div class="vac-msg" id="vac-br-lmsg"></div></div>'+
+        field('br-name','Company name',b.name,'text',{full:true,ac:'organization'})+
+        field('br-phone','Phone',b.phone,'tel',{ac:'tel'})+
+        field('br-email','Email',b.email,'email',{ac:'email'})+
+        field('br-web','Website',b.web,'text',{ph:'yourcompany.co.uk',ac:'url'})+
+        '<div></div>'+
+        '<div><label for="vac-br-colour">Main colour</label><div class="vac-colour"><input type="color" id="vac-br-colour" value="'+esc(b.colour||'#063F58')+'"><span class="hint" style="margin:0">Headings, boxes and table headers.</span></div></div>'+
+        '<div><label for="vac-br-accent">Accent colour</label><div class="vac-colour"><input type="color" id="vac-br-accent" value="'+esc(b.accent||b.colour||'#9FA725')+'"><span class="hint" style="margin:0">The line under your header.</span></div></div>'+
+      '</div><div class="vac-actions"><button type="button" class="vac-btn" id="vac-br-save">Save branding</button><span class="vac-msg" id="vac-br-msg"></span></div></section>';
+  }
+  function lum(h){var n=parseInt(String(h).slice(1),16);if(isNaN(n))return 0;return [n>>16,(n>>8)&255,n&255].map(function(v){v/=255;return v<=.03928?v/12.92:Math.pow((v+.055)/1.055,2.4)}).reduce(function(t,v,i){return t+v*[.2126,.7152,.0722][i]},0)}
+  function brandPreview(){
+    var e=document.getElementById('vac-br-prev');if(!e)return;
+    var g=function(id){var x=document.getElementById(id);return x?x.value.trim():''};
+    var main=g('vac-br-colour')||'#063F58',acc=g('vac-br-accent')||main,name=g('vac-br-name')||'Your company';
+    if(lum(main)>=.2)main='#1F2D33';
+    var foot=['Prepared by '+name,g('vac-br-phone'),g('vac-br-email'),g('vac-br-web')].filter(Boolean).join(' · ');
+    e.innerHTML='<div class="bp-top"><div class="bp-logo">'+(LOGO?'<img src="'+esc(LOGO)+'" alt="Your logo">':'<span class="bp-name" style="color:'+esc(main)+'">'+esc(name)+'</span>')+'</div><div class="bp-ttl" style="color:'+esc(main)+'">Property valuation report<div style="font-weight:400;font-size:12px;color:var(--ac-mu)">Preview</div></div></div><div class="bp-rule" style="background:'+esc(acc)+'"></div><div class="bp-foot">'+esc(foot)+'</div>';
+    var w=document.getElementById('vac-br-warn');
+    if(lum(g('vac-br-colour'))>=.2){if(!w){w=document.createElement('div');w.id='vac-br-warn';w.className='hint';e.parentNode.insertBefore(w,e.nextSibling)}w.textContent='Your main colour is quite light, so text will be shown in dark grey to stay readable.'}else if(w)w.remove();
+  }
+  // Fit within 600 x 200 on white and save as JPEG (PDFs show JPEG directly).
+  function prepLogo(f,done){
+    if(!/^image\/(jpeg|png|webp)$/.test(f.type)){done(new Error('Please choose a PNG or JPG image.'));return}
+    var url=URL.createObjectURL(f),img=new Image();
+    img.onload=function(){var sc=Math.min(1,600/img.naturalWidth,200/img.naturalHeight),w=Math.max(1,Math.round(img.naturalWidth*sc)),h=Math.max(1,Math.round(img.naturalHeight*sc)),c=document.createElement('canvas');c.width=w;c.height=h;var x=c.getContext('2d');x.fillStyle='#fff';x.fillRect(0,0,w,h);x.drawImage(img,0,0,w,h);URL.revokeObjectURL(url);
+      var q=.9,d=c.toDataURL('image/jpeg',q);while(d.length>380000&&q>.4){q-=.1;d=c.toDataURL('image/jpeg',q)}done(null,d)};
+    img.onerror=function(){URL.revokeObjectURL(url);done(new Error('We couldn\'t read that image. Please try another.'))};
+    img.src=url;
+  }
+  function wireBrand(){
+    var $=function(id){return document.getElementById(id)};
+    if(!$('vac-brand'))return;
+    if(A.brand&&A.brand.hasLogo&&!LOGO_LOADED){LOGO_LOADED=true;api('/auth/account/brand-logo').then(function(d){LOGO=d.logo;brandPreview()}).catch(function(){})}
+    ['vac-br-name','vac-br-phone','vac-br-email','vac-br-web','vac-br-colour','vac-br-accent'].forEach(function(id){$(id).addEventListener('input',brandPreview)});
+    brandPreview();
+    $('vac-br-pick').addEventListener('click',function(){$('vac-br-file').click()});
+    $('vac-br-file').addEventListener('change',function(){var f=this.files&&this.files[0];this.value='';if(!f)return;msg('vac-br-lmsg','Uploading…',true);
+      prepLogo(f,function(err,d){if(err){msg('vac-br-lmsg',err.message);return}
+        api('/auth/account/brand-logo',{logo:d}).then(function(r){LOGO=d;LOGO_LOADED=true;keepForm(function(){setA(r.account);render()});msg('vac-br-lmsg','Logo saved.',true)}).catch(function(e){msg('vac-br-lmsg',e.message)})})});
+    if($('vac-br-del'))$('vac-br-del').addEventListener('click',function(){var b=this;busy(b,true);api('/auth/account/brand-logo',{logo:null}).then(function(r){LOGO=null;keepForm(function(){setA(r.account);render()})}).catch(function(e){busy(b,false);msg('vac-br-lmsg',e.message)})});
+    $('vac-br-save').addEventListener('click',function(){var b=this;busy(b,true);msg('vac-br-msg','Saving…',true);
+      api('/auth/account/brand',{brand:{on:chk('vac-br-on'),name:val('br-name'),phone:val('br-phone'),email:val('br-email'),web:val('br-web'),colour:$('vac-br-colour').value,accent:$('vac-br-accent').value}})
+        .then(function(r){setA(r.account);render();msg('vac-br-msg','Branding saved.',true)}).catch(function(e){busy(b,false);msg('vac-br-msg',e.message)})});
+  }
+  // Re-render without losing branding fields the member hasn't saved yet.
+  function keepForm(fn){
+    var ids=['vac-br-name','vac-br-phone','vac-br-email','vac-br-web','vac-br-colour','vac-br-accent'],v={};
+    ids.forEach(function(i){var e=document.getElementById(i);if(e)v[i]=e.value});var on=chk('vac-br-on');
+    fn();
+    ids.forEach(function(i){var e=document.getElementById(i);if(e&&v[i]!=null)e.value=v[i]});var t=document.getElementById('vac-br-on');if(t)t.checked=on;brandPreview();
+  }
   function render(){
     if(!root)return;
     if(!tok()){root.innerHTML='<div class="vac-load">Please sign in to see your account.</div>';return}
@@ -389,6 +459,7 @@ body.vah-on .me,body.vah-on .vsli-out{display:none!important}
     root.innerHTML='<div class="vac">'+hero()+tabs()+'<div class="vac-pane on" role="tabpanel">'+h[tab]()+'</div></div>';
     wire();
     wireCancel();
+    if(tab==='membership')wireBrand();
   }
   function msg(id,t,ok){var e=document.getElementById(id);if(e){e.className='vac-msg '+(ok?'ok':'err');e.textContent=t}}
   function val(id){var e=document.getElementById('vac-'+id);return e?e.value.trim():''}
