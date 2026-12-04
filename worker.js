@@ -3545,11 +3545,13 @@ async function avmForProperty(env, pc, p, crossCheck, address, askingPrice) {
   if (env.AVM_LISTING === "1" && address) { try { listing = avmFindListing(asking, { type: p.property_type, sqft: p.internal_area, address: address + ", " + pc, postcode: pc }, sold); } catch (e) {} }
   const askSource = listing ? "listing" : askingPrice ? "seller" : null;
   const askUse = listing ? listing.price : askingPrice;
-  let a1 = env.AVM_ASKING === "1" && askUse ? avmAskingBlend(a0, askUse, { ratio: parseFloat(env.AVM_ASK_RATIO) || undefined, source: askSource, listing, sellerPrice: askingPrice || null, share: askSource === "seller" ? (parseFloat(env.AVM_SELLER_ASK_SHARE) || 0.5) : 1, all: env.AVM_ASK_ASIS_ONLY !== "1" })
+  let a1 = env.AVM_ASKING === "1" && askUse ? avmAskingBlend(a0, askUse, { ratio: parseFloat(env.AVM_ASK_RATIO) || undefined, source: askSource, listing, sellerPrice: askingPrice || null, share: askSource === "seller" ? (parseFloat(env.AVM_SELLER_ASK_SHARE) || (env.AVM_ASK_V2 === "1" ? 1 : 0.5)) : 1, all: !(env.AVM_ASK_ASIS_ONLY === "1" || env.AVM_ASK_V2 === "1") })
     : env.AVM_AREA_ASK === "1" ? avmAreaAskingBlend(a0, avmAreaAsking(asking, { type: p.property_type, sqft: p.internal_area }, { ratio: parseFloat(env.AVM_ASK_RATIO) || undefined }), parseFloat(env.AVM_AREA_ASK_WEIGHT) || undefined)
     : a0;
   // AVM_ASK_CAP=1 (Vincent, 4 Dec 2026: valuers rarely value above the asking price): value today never above it.
-  if (env.AVM_ASK_CAP === "1" && askUse) a1 = avmAskingCap(a1, askUse);
+  // AVM_ASK_V2=1 switches on together: the cap, asking price moving value today only, and a member's asking price
+  // (typed or read from listing screenshots) at full weight like a matched listing.
+  if ((env.AVM_ASK_CAP === "1" || env.AVM_ASK_V2 === "1") && askUse) a1 = avmAskingCap(a1, askUse);
   if (v2On) { try { await avmDbEnqueue(env, pc); } catch (e) {} }
   const last = a1 && a1.evidence && a1.evidence.v2 ? a1.evidence.v2.lastSale : null;
   return avmLowReasons(avmDisagreement(a1, { lastSale: last, propertyData: env.AVM_NO_PD_DOWN === "1" ? null : crossCheck }));
