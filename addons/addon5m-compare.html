@@ -1,0 +1,154 @@
+<style id="vs-iv5m">
+#ivSales .iv-row.iv-cmp{cursor:pointer;transition:border-color .15s,box-shadow .15s}
+#ivSales .iv-row.iv-cmp:hover{border-color:#074F6E;box-shadow:0 1px 6px rgba(7,79,110,.12)}
+#ivSales .iv-row.iv-picked{border-color:#9FA725;background:#fbfcf4}
+.iv-cmp-act{display:flex;gap:10px;align-items:center;margin-top:6px;font-size:13px;color:#074F6E}
+.iv-cmp-act label{display:inline-flex;gap:5px;align-items:center;cursor:pointer;color:#1f3a45}
+.iv-cmp-act input{width:16px;height:16px;accent-color:#9FA725;margin:0}
+.iv-cmp-btn{font:inherit;font-size:13px;font-weight:600;border:1px solid #074F6E;color:#074F6E;background:#fff;border-radius:6px;padding:3px 10px;cursor:pointer}
+.iv-cmp-btn:hover{background:#074F6E;color:#fff}
+.iv-cmp-hint{font-size:13px;color:#1f3a45;margin:-2px 0 10px}
+.iv-own{margin:6px 0 12px;padding:12px 14px;border:1px solid #d5dde1;border-left:4px solid #9FA725;border-radius:8px;background:#fbfcf4;font-size:14px;color:#1f3a45}
+.iv-own h4{margin:0 0 4px;font-size:15px;color:#063F58}
+.iv-own .fig{font-size:22px;font-weight:700;color:#063F58;margin:2px 0 4px}
+.iv-own .sm{font-size:13px}
+.iv-own button{font:inherit;font-size:13px;border:0;background:none;color:#074F6E;text-decoration:underline;cursor:pointer;padding:0}
+#ivCmpModal{position:fixed;inset:0;z-index:99999;background:rgba(6,63,88,.55);display:flex;align-items:flex-start;justify-content:center;overflow:auto;padding:24px 12px;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif}
+#ivCmpModal .box{background:#fff;border-radius:12px;max-width:760px;width:100%;box-shadow:0 10px 40px rgba(0,0,0,.25);color:#1f3a45;font-size:14px}
+#ivCmpModal .hd{display:flex;justify-content:space-between;align-items:flex-start;gap:12px;padding:16px 18px;border-bottom:1px solid #e3e9ec}
+#ivCmpModal .hd h3{margin:0;font-size:18px;color:#063F58}
+#ivCmpModal .hd .sub{font-size:13px;margin-top:3px}
+#ivCmpModal .x{font:inherit;font-size:22px;line-height:1;border:0;background:none;color:#063F58;cursor:pointer;padding:2px 6px}
+#ivCmpModal .bd{padding:14px 18px 18px}
+#ivCmpModal table{width:100%;border-collapse:collapse;font-size:14px}
+#ivCmpModal th,#ivCmpModal td{padding:8px 8px;border-bottom:1px solid #edf1f3;text-align:left;vertical-align:top}
+#ivCmpModal thead th{font-size:13px;color:#fff;background:#074F6E}
+#ivCmpModal thead th:first-child{background:#063F58;border-top-left-radius:8px}
+#ivCmpModal thead th:last-child{border-top-right-radius:8px}
+#ivCmpModal tbody th{font-weight:600;color:#063F58;width:28%}
+#ivCmpModal td.d{font-size:12px;color:#4a6470}
+#ivCmpModal .tag{display:inline-block;padding:1px 8px;border-radius:10px;font-size:12px;font-weight:600}
+#ivCmpModal .up{background:#eef1d0;color:#4f5410}#ivCmpModal .dn{background:#fbe9e0;color:#8a3b12}#ivCmpModal .eq{background:#e3f0f5;color:#074F6E}
+#ivCmpModal .says{margin:14px 0 0;padding:12px 14px;border-radius:8px;background:#f4f8fa;border-left:4px solid #074F6E}
+#ivCmpModal .says h4{margin:0 0 6px;font-size:15px;color:#063F58}
+#ivCmpModal .says ul{margin:6px 0 0;padding-left:18px}
+#ivCmpModal .says li{margin:3px 0}
+#ivCmpModal .ft{display:flex;flex-wrap:wrap;gap:10px;justify-content:space-between;align-items:center;margin-top:14px;font-size:13px}
+#ivCmpModal .ft a{color:#074F6E;font-weight:600}
+#ivCmpModal .pick{font:inherit;font-size:14px;font-weight:600;border:0;border-radius:8px;padding:9px 14px;background:#9FA725;color:#fff;cursor:pointer}
+#ivCmpModal .pick.on{background:#074F6E}
+#ivCmpModal .nav{font:inherit;font-size:13px;border:1px solid #b9c6cc;background:#fff;border-radius:6px;padding:6px 10px;cursor:pointer;color:#063F58}
+#ivCmpModal .ld{color:#4a6470;font-style:italic}
+@media (max-width:560px){#ivCmpModal{padding:0}#ivCmpModal .box{border-radius:0;min-height:100%}#ivCmpModal th,#ivCmpModal td{padding:7px 5px;font-size:13px}#ivCmpModal tbody th{width:30%}}
+</style>
+<script>
+/* VS add-on 5m (4 Dec 2026, Vincent): tap any sale behind a valuation to compare it side by side with the member's home,
+   and tick the sales they trust to see their own estimate. Facts per sale from GET /pd/comp-facts (free). */
+(function(){if(window.__vsIv5m)return;window.__vsIv5m=true;
+function el(i){return document.getElementById(i)}
+function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,function(c){return{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]})}
+function gbp(n){return '£'+Math.round(n).toLocaleString('en-GB')}
+function mon(d){var m=String(d||'').match(/^(\d{4})-(\d{2})/);if(!m)return '';return ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'][+m[2]-1]+' '+m[1]}
+function monthsAgo(d){var t=new Date(d);if(isNaN(t))return null;return Math.max(0,Math.round((Date.now()-t)/2629800000))}
+var LAST=null,REQ=null,of=window.fetch,FACTS={},PICK={},SALES=[];
+window.fetch=function(u,o){var p=of.apply(this,arguments);try{var s=String(u&&u.url||u);if(/\/pd\/value(\?|$)/.test(s)&&o&&String(o.method||'').toUpperCase()==='POST'){var body={};try{body=JSON.parse(o.body||'{}')}catch(e){}REQ={base:s.replace(/\/pd\/value.*$/,''),headers:o.headers,body:body};p.then(function(r){r.clone().json().then(function(d){if(d&&!d.error){LAST=d;PICK={};setTimeout(decorate,120)}}).catch(function(){})})}}catch(e){}return p};
+function hdrs(){var h={};try{var src=REQ.headers||{};if(src.forEach)src.forEach(function(v,k){h[k]=v});else for(var k in src)h[k]=src[k]}catch(e){}delete h['Content-Type'];delete h['content-type'];return h}
+function facts(addr,pc){var k=addr+'|'+(pc||'');if(FACTS[k])return FACTS[k];
+  FACTS[k]=of(REQ.base+'/pd/comp-facts?address='+encodeURIComponent(addr)+'&postcode='+encodeURIComponent(pc||''),{headers:hdrs()}).then(function(r){return r.json()}).catch(function(){return {}});return FACTS[k]}
+var TYPE={flat:'Flat','terraced_house':'Terraced house','semi-detached_house':'Semi-detached house','detached_house':'Detached house',Flat:'Flat',Terraced:'Terraced house','Semi-detached':'Semi-detached house',Detached:'Detached house',terraced:'Terraced house','semi-detached':'Semi-detached house',detached:'Detached house'};
+var FINISH={very_high:'Very high finish',high:'High finish',average:'Average',below_average:'Below average',unmodernised:'Needs work (unmodernised)'};
+var AGE={pre_1914:'Before 1914','1914_2000':'1914 to 2000','2000_onwards':'2000 onwards'};
+var BAND={needs_work:'Priced like a home needing work',refreshed:'Priced like a refreshed home',high_end:'Priced like a high-end home'};
+function salesOf(d){return ((d.sales&&d.sales.length?d.sales:d.comparables)||[]).slice(0,8)}
+function subj(){var d=LAST||{},p=d.details||{};return {address:d.address||(REQ&&REQ.body.address)||'Your home',postcode:d.postcode||p.postcode,type:p.property_type,sqft:p.internal_area,beds:p.bedrooms,baths:p.bathrooms,age:p.construction_date,finish:p.finish_quality,value:d.saleValue,gdv:d.refinanceValue,tenure:d.tenure&&typeof d.tenure==='object'?d.tenure.tenure:d.tenure}}
+function decorate(){
+  var d=LAST,box=el('ivSales');if(!d||!box)return;
+  SALES=salesOf(d);var rows=box.querySelectorAll('.iv-row');
+  if(!rows.length||!SALES.length)return;
+  if(!box.querySelector('.iv-cmp-hint')){var h4=null,hs=box.querySelectorAll('h4');for(var i=0;i<hs.length;i++)if(/sales behind/.test(hs[i].textContent))h4=hs[i];
+    if(h4){var hint=document.createElement('div');hint.className='iv-cmp-hint';hint.innerHTML='Tap any sale to compare it side by side with your home. Tick the ones that are most like yours to see your own estimate from them.';h4.parentNode.insertBefore(hint,h4.nextSibling);
+      var own=document.createElement('div');own.id='ivOwn';own.className='iv-own';own.style.display='none';hint.parentNode.insertBefore(own,hint.nextSibling)}}
+  for(var j=0;j<rows.length&&j<SALES.length;j++){(function(r,idx){if(r.__cmp)return;r.__cmp=1;r.classList.add('iv-cmp');
+    var a=document.createElement('div');a.className='iv-cmp-act';a.innerHTML='<button type="button" class="iv-cmp-btn">Compare</button><label><input type="checkbox"> Use in my estimate</label>';
+    (r.firstElementChild||r).appendChild(a);
+    var cb=a.querySelector('input');cb.checked=!!PICK[idx];
+    cb.addEventListener('click',function(e){e.stopPropagation();PICK[idx]=cb.checked;sync()});
+    a.querySelector('label').addEventListener('click',function(e){e.stopPropagation()});
+    r.addEventListener('click',function(){openCmp(idx)});})(rows[j],j)}
+  sync();
+}
+function sync(){var box=el('ivSales');if(!box)return;var rows=box.querySelectorAll('.iv-row');
+  for(var i=0;i<rows.length;i++){var on=!!PICK[i];rows[i].classList.toggle('iv-picked',on);var cb=rows[i].querySelector('.iv-cmp-act input');if(cb)cb.checked=on}
+  var own=el('ivOwn');if(!own)return;var s=subj(),ps=[];
+  for(var k in PICK)if(PICK[k]&&SALES[k]&&SALES[k].price>0&&(SALES[k].psf||SALES[k].sqft))ps.push(SALES[k].psf||Math.round(SALES[k].price/SALES[k].sqft));
+  if(!ps.length||!s.sqft){if(own.style.display!=='none')own.style.display='none';return}
+  var avg=ps.reduce(function(a,b){return a+b},0)/ps.length,fig=Math.round(avg*s.sqft/1000)*1000,v=s.value,diff=v?Math.round((fig/v-1)*100):null;
+  var html='<h4>Your own estimate from the '+(ps.length===1?'sale':ps.length+' sales')+' you picked</h4><div class="fig">'+gbp(fig)+'</div>'+
+   '<div class="sm">Average '+gbp(avg)+' per sq ft across your picks, times your '+Number(s.sqft).toLocaleString('en-GB')+' sq ft. Prices are as sold, not brought up to date, and not adjusted for condition.'+
+   (diff!==null?' That is '+(diff===0?'in line with':Math.abs(diff)+'% '+(diff>0?'above':'below'))+' our value today of '+gbp(v)+'.':'')+'</div>'+
+   '<div class="sm" style="margin-top:6px">This is your figure from the sales you chose, not our Instant Valuation. <button type="button" id="ivOwnClr">Clear picks</button></div>';
+  if(own.style.display)own.style.display='';
+  if(own.__h===html)return;own.__h=html;own.innerHTML=html;
+  el('ivOwnClr').onclick=function(){PICK={};sync()};
+}
+function pct(a,b){return Math.round((a/b-1)*100)}
+function cmpTag(a,b,unit,more,less){if(!(a>0&&b>0))return '';var p=pct(a,b);if(Math.abs(p)<5)return '<span class="tag eq">About the same</span>';return '<span class="tag '+(p>0?'up':'dn')+'">'+Math.abs(p)+'% '+(p>0?more:less)+'</span>'}
+function openCmp(idx){
+  var c=SALES[idx];if(!c)return;var s=subj(),old=el('ivCmpModal');if(old)old.remove();
+  var m=document.createElement('div');m.id='ivCmpModal';m.setAttribute('role','dialog');m.setAttribute('aria-modal','true');
+  m.innerHTML='<div class="box"><div class="hd"><div><h3>Your home vs '+esc(c.address||'this sale')+'</h3><div class="sub">Sale '+(idx+1)+' of '+SALES.length+' behind your valuation</div></div><button type="button" class="x" aria-label="Close">&times;</button></div><div class="bd" id="ivCmpBody"></div></div>';
+  document.body.appendChild(m);
+  m.addEventListener('click',function(e){if(e.target===m)close()});m.querySelector('.x').onclick=close;
+  document.addEventListener('keydown',esck);
+  render(idx,null,null);
+  Promise.all([facts(c.address||'',s.postcode),s.address&&s.address!=='Your home'?facts(s.address,s.postcode):Promise.resolve({})]).then(function(r){if(el('ivCmpModal')===m)render(idx,r[0]||{},r[1]||{})});
+}
+function esck(e){if(e.key==='Escape')close()}
+function close(){var m=el('ivCmpModal');if(m)m.remove();document.removeEventListener('keydown',esck)}
+function render(idx,cf,sf){
+  var c=SALES[idx],s=subj(),body=el('ivCmpBody');if(!body)return;
+  var ce=(cf&&cf.epc)||{},se=(sf&&sf.epc)||{},ld=cf===null?'<span class="ld">Looking up...</span>':'Not known';
+  var csq=c.sqft||ce.sqft,cpsf=c.psf||(csq?Math.round(c.price/csq):null),spsf=s.value&&s.sqft?Math.round(s.value/s.sqft):null,ago=monthsAgo(c.date);
+  var rows=[];
+  function row(label,mine,theirs,note){rows.push('<tr><th>'+label+'</th><td>'+mine+'</td><td>'+theirs+'</td><td class="d">'+(note||'')+'</td></tr>')}
+  row('Price',s.value?gbp(s.value)+'<br><small>our value today</small>':'-','<b>'+gbp(c.price)+'</b><br><small>sold '+esc(mon(c.date))+'</small>',ago!==null?(ago<1?'This month':ago+' month'+(ago===1?'':'s')+' ago'):'');
+  row('Floor area',s.sqft?Number(s.sqft).toLocaleString('en-GB')+' sq ft':'-',csq?Number(csq).toLocaleString('en-GB')+' sq ft':ld,cmpTag(csq,s.sqft,'','bigger','smaller'));
+  row('Price per sq ft',spsf?gbp(spsf):'-',cpsf?gbp(cpsf):'-',cmpTag(cpsf,spsf,'','higher','lower'));
+  var cb=c.bedrooms,sb=s.beds;row('Bedrooms',sb!=null?(sb>=5?'5+':sb):'-',cb?cb:(cf===null?ld:'Not on record'),cb&&sb!=null&&cb!==sb?'<span class="tag '+(cb>sb?'up':'dn')+'">'+Math.abs(cb-sb)+' '+(cb>sb?'more':'fewer')+'</span>':'');
+  if(se.rooms||ce.rooms)row('Main rooms',se.rooms||'-',ce.rooms||'-',se.rooms&&ce.rooms&&se.rooms!==ce.rooms?'<span class="tag '+(ce.rooms>se.rooms?'up':'dn')+'">'+Math.abs(ce.rooms-se.rooms)+' '+(ce.rooms>se.rooms?'more':'fewer')+'</span>':'<small>Bedrooms plus living rooms, from the energy certificate</small>');
+  row('Type',esc(TYPE[s.type]||s.type||'-')+(se.form?'<br><small>'+esc(se.form)+'</small>':''),esc(TYPE[c.type]||(cf&&cf.history&&cf.history[0]&&TYPE[cf.history[0].type])||c.type||'-')+(ce.form?'<br><small>'+esc(ce.form)+'</small>':''),'');
+  row('Built',esc(se.ageBand||AGE[s.age]||'-'),ce.ageBand?esc(ce.ageBand):ld,'');
+  row('Energy rating',se.rating||'-',ce.rating||ld,se.rating&&ce.rating&&se.rating!==ce.rating?(ce.rating<se.rating?'<span class="tag up">Better</span>':'<span class="tag dn">Worse</span>'):'');
+  row('Condition',esc(FINISH[s.finish]||'-')+'<br><small>what you told us</small>',c.band&&BAND[c.band]?esc(BAND[c.band])+'<br><small>compared with nearby sales</small>':'Not known','');
+  var hist=(cf&&cf.history)||[],earlier=hist.filter(function(h){return h.date<String(c.date).slice(0,10)&&!(h.price===c.price)})[0];
+  var tn=(cf&&cf.history||[]).filter(function(h){return h.tenure})[0];
+  if(tn||s.tenure)row('Tenure',esc(s.tenure?String(s.tenure).replace(/^./,function(x){return x.toUpperCase()}):'-'),tn?esc(tn.tenure.replace(/^./,function(x){return x.toUpperCase()})):'-','');
+  row('Distance','-',c.miles!=null&&c.miles!==''?(Number(c.miles)<0.1?'Under 0.1':Number(c.miles).toFixed(1))+' miles':(c.sameStreet?'Same street':'Not known'),c.sameStreet?'<span class="tag eq">Same street</span>':'');
+  var hrow='';
+  if(cf===null)hrow='<span class="ld">Looking up...</span>';
+  else if(hist.length>1)hrow=hist.slice(0,4).map(function(h){return gbp(h.price)+' in '+esc(mon(h.date))}).join('<br>');
+  else hrow='No earlier sale on record';
+  row('Sale history','-',hrow,'');
+  // What this sale says
+  var says=[];
+  if(cpsf&&s.sqft)says.push('At its price per sq ft, your home would be worth about <b>'+gbp(Math.round(cpsf*s.sqft/1000)*1000)+'</b>'+(s.value?' ('+(Math.abs(pct(cpsf*s.sqft,s.value))<3?'close to':Math.abs(pct(cpsf*s.sqft,s.value))+'% '+(cpsf*s.sqft>s.value?'above':'below'))+' our value today).':'.'));
+  if(csq&&s.sqft&&Math.abs(pct(csq,s.sqft))>=15)says.push('It is '+Math.abs(pct(csq,s.sqft))+'% '+(csq>s.sqft?'bigger':'smaller')+' than yours. Bigger homes usually sell for less per sq ft, and smaller ones for more, so lean on its total price less.');
+  if(cb&&sb!=null&&cb!==sb)says.push('It has '+Math.abs(cb-sb)+' '+(cb>sb?'more':'fewer')+' bedroom'+(Math.abs(cb-sb)===1?'':'s')+' than yours.');
+  if(ago!==null&&ago>=18)says.push('It sold '+ago+' months ago, so prices may have moved since.');
+  if(c.band==='high_end')says.push('Its price per sq ft is in the top quarter of nearby sales, so it was probably done up to a high standard. Compare it with your value after works rather than today.');
+  if(c.band==='needs_work')says.push('Its price per sq ft is in the bottom quarter of nearby sales, so it may have needed work when it sold.');
+  if(earlier){var yrs=Math.max(0.1,(new Date(c.date)-new Date(earlier.date))/31557600000),gain=pct(c.price,earlier.price);says.push('Before this sale it sold for '+gbp(earlier.price)+' in '+esc(mon(earlier.date))+', so this sale was '+Math.abs(gain)+'% '+(gain>=0?'higher':'lower')+'.'+(gain>=20&&yrs<=3?' A jump like that in under '+Math.ceil(yrs)+' year'+(Math.ceil(yrs)===1?'':'s')+' often means it was done up in between.':''))}
+  if(ce.rating&&se.rating&&ce.rating!==se.rating)says.push('Its energy rating is '+ce.rating+' against your '+se.rating+'.');
+  var maps='https://www.google.com/maps/search/?api=1&query='+encodeURIComponent(c.address||'');
+  var on=!!PICK[idx];
+  body.innerHTML='<table><thead><tr><th></th><th>Your home</th><th>This sale</th><th></th></tr></thead><tbody>'+rows.join('')+'</tbody></table>'+
+    (says.length?'<div class="says"><h4>What this sale tells you</h4><ul>'+says.map(function(x){return '<li>'+x+'</li>'}).join('')+'</ul></div>':'')+
+    '<div class="ft"><span><a href="'+maps+'" target="_blank" rel="noopener">See it on a map</a>'+'</span><span style="display:flex;gap:8px;flex-wrap:wrap">'+
+    (idx>0?'<button type="button" class="nav" data-go="'+(idx-1)+'">Previous sale</button>':'')+(idx<SALES.length-1?'<button type="button" class="nav" data-go="'+(idx+1)+'">Next sale</button>':'')+
+    '<button type="button" class="pick'+(on?' on':'')+'">'+(on?'Picked for my estimate':'Use in my estimate')+'</button></span></div>';
+  body.querySelector('.pick').onclick=function(){PICK[idx]=!PICK[idx];sync();render(idx,cf,sf)};
+  var nv=body.querySelectorAll('.nav');for(var i=0;i<nv.length;i++)nv[i].onclick=function(){close();openCmp(+this.getAttribute('data-go'))};
+}
+new MutationObserver(function(){if(LAST)decorate()}).observe(document.body,{childList:true,subtree:true});
+})();
+</script>
