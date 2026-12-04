@@ -2595,7 +2595,13 @@ export function avmBacktest(sold, area, opts = {}) {
 // a corrected floor area, mixed property types and detached houses with a wide spread are weakest.
 export function avmConfidenceV2(f, type) {
   if (!f) return "low";
-  if (f.floorAdj || f.mixed || !(f.spread >= 0) || f.spread > 0.35 || (type === "detached_house" && f.spread > 0.25)) return "low";
+  if (f.floorAdj || f.mixed || !(f.spread >= 0)) return "low";
+  if (f.spread > 0.35 || (type === "detached_house" && f.spread > 0.25)) {
+    // Street backs it up (Vincent, 4 Dec 2026): 4+ recent sales of the same type on the same street within 10% of the
+    // wider comps. In the back-test these homes valued like Medium (median error 10.5%, 47.5% within 10%), not Low (17%).
+    if ((f.streetN || 0) >= 4 && f.streetVsComp !== null && f.streetVsComp !== undefined && Math.abs(f.streetVsComp) <= 0.1) return "medium";
+    return "low";
+  }
   if (f.spread <= 0.22 && f.nEff >= 30 && type !== "detached_house") return "high";
   return "medium";
 }
@@ -3221,14 +3227,23 @@ export function avmApplyV2(a, v1Mid, w, type) {
   if (cd !== null && cd !== undefined && Math.abs(cd) > 0.15) conf = lv[Math.max(0, lv.indexOf(conf) - 1)];
   const cap = (c) => lv[Math.min(lv.indexOf(c || "low"), lv.indexOf(conf))];
   const ev = a.evidence || {};
+  const reasons = [...(a.reasons || [])];
+  const st = w.parts.streetSales >= 4 && w.parts.streetValue && w.parts.compBeforeStreet ? { n: w.parts.streetSales, vsComp: Math.log(w.parts.streetValue / w.parts.compBeforeStreet) } : null;
+  if (st) {
+    const pc = Math.round(Math.abs(Math.exp(st.vsComp) - 1) * 100);
+    reasons.splice(1, 0, Math.abs(st.vsComp) <= 0.1
+      ? `${st.n} recent sales of the same type of home on this street back up our figure.`
+      : `${st.n} recent sales on this street are about ${pc}% ${st.vsComp < 0 ? "lower" : "higher"} than similar homes in the wider area, so we've given the street extra weight.`);
+  }
   return {
     ...a,
+    reasons: reasons.slice(0, 5),
     confidence: conf,
     refinanceConfidence: cap(ev.refiOwn || a.refinanceConfidence), resaleConfidence: cap(ev.resaleOwn || a.resaleConfidence),
     asIsValue: r(a.asIsValue), low: r(a.low), high: r(a.high),
     refinanceValue: r(a.refinanceValue), refinanceRange: a.refinanceRange.map(r),
     resaleValue: r(a.resaleValue), resaleRange: a.resaleRange.map(r),
-    evidence: { ...a.evidence, v2: { value: w.value, factor: Math.round(k * 1000) / 1000, lastSale: w.parts.lastValue, lastWeight: w.parts.lastWeight, floorArea: w.parts.floorArea, comparables: w.parts.comparables, national: w.parts.national || null } },
+    evidence: { ...a.evidence, v2: { value: w.value, factor: Math.round(k * 1000) / 1000, lastSale: w.parts.lastValue, lastWeight: w.parts.lastWeight, floorArea: w.parts.floorArea, street: w.parts.streetSales ? { n: w.parts.streetSales, value: w.parts.streetValue, vsComp: w.parts.streetValue && w.parts.compBeforeStreet ? Math.round(Math.log(w.parts.streetValue / w.parts.compBeforeStreet) * 1000) / 1000 : null } : null, comparables: w.parts.comparables, national: w.parts.national || null } },
   };
 }
 
