@@ -1808,6 +1808,20 @@ async function handlePd(request, env, url, cors, ctx, testId) {
       return json(out, 200, cors);
     }
 
+    if (request.method === "POST" && url.pathname === "/pd/lender-figure") {
+      // Member tells us the lender's (surveyor's) valuation after a refinance or purchase (4 Dec 2026), so we
+      // build our own valuer data over time. Free, kept 5 years under lenderfig:, read by the admin side later.
+      const b = await request.json().catch(() => ({}));
+      const num = (x) => { const n = parseInt(String(x == null ? "" : x).replace(/[£,\s]/g, ""), 10); return n >= 10000 && n <= 20000000 ? n : null; };
+      const figure = num(b.figure);
+      const pc = pdPostcode(b.postcode || "");
+      if (!figure || !pc) return json({ error: "Please enter the lender's figure and the postcode." }, 400, cors);
+      const clean = (x, n) => String(x || "").replace(/[<>]/g, "").trim().slice(0, n) || null;
+      const rec = { at: new Date().toISOString(), member: id, postcode: pc, address: clean(b.address, 200), figure, ourFigure: num(b.ourFigure), ourLender: num(b.ourLender),
+        lender: clean(b.lender, 80), valuedOn: /^\d{4}-\d{2}-\d{2}$/.test(String(b.valuedOn || "")) ? b.valuedOn : null, purpose: ["refinance", "purchase", "remortgage", "other"].includes(b.purpose) ? b.purpose : null, works: clean(b.works, 300) };
+      await env.USAGE.put("lenderfig:" + Date.now() + ":" + String(id).slice(0, 40), JSON.stringify(rec), { expirationTtl: 5 * 365 * 86400 });
+      return json({ ok: true }, 200, cors);
+    }
     if (request.method === "POST" && url.pathname === "/pd/listing-read") {
       // Reads screenshots the member uploads (floor plan, photos, listing text). Nothing is stored.
       if (!env.ANTHROPIC_API_KEY) return json({ error: "Reading screenshots is not set up yet." }, 503, cors);
@@ -1988,6 +2002,7 @@ async function handlePd(request, env, url, cors, ctx, testId) {
         applyTenure(out, { tenure, tenureSource, leaseYears: int(b.leaseYears, 1, 999), groundRent: int(b.groundRent, 0, 100000), endTerrace: b.endTerrace === true || b.endTerrace === "1" || b.builtForm === "end", type: p.property_type });
       } catch (e) { console.error("tenure failed", e && e.message); }
       avmGdvFloor(out);
+      if (env.AVM_LENDER === "1") { try { out.lenderValue = avmLenderValue(out); } catch (e) {} }
       let photoSurvey = null;
       if (lr) { out.photoRead = { finish: lr.finish, minutesAgo: Math.round((Date.now() - lr.at) / 60000) }; photoSurvey = { modelCond: lr.modelCond ?? null, surveyCond: lr.surveyCond ?? null, source: lr.surveySource || null, rooms: lr.rooms || null, check: photoCrossCheck(out.saleValue, out.refinanceValue, lr.cosmetic, lr.contingency ?? 0.1) }; }
       if (env.AVM_EXPLAIN === "1") { try { out.explain = avmExplain(out); } catch (e) {} }
@@ -3575,6 +3590,33 @@ export const AVM_ASK_WEIGHT = { high: 0.4, medium: 0.5, low: 0.65 };
 // GDV is never shown below the value today (Vincent, 4 Dec 2026): our GDV is deliberately cautious (lower end of
 // refreshed sales), so for a home already in good order it could come out under its current value. A cosmetic
 // refresh can't make a home worth less, so the refinance value is lifted to the value today in that case.
+// Likely lender valuation (Vincent chose 4 Dec 2026: "market value with risk shading"). Benchmark: on 23 real sales,
+// lender-style figures sat at the sale price (median +1.7%), not below it, so we shade only where there is real
+// down-valuation risk: a falling local market, slow sales, a less certain figure, or a figure well above the best
+// recent sale on the same street (valuers rarely go past it). 0 to 6% in all, rounded down to the nearest 5,000.
+export function avmLenderValue(out) {
+  const base = Number(out.refinanceValue || out.saleValue) || 0;
+  if (!(base > 0)) return null;
+  const m = (out.avm && out.avm.evidence && out.avm.evidence.resaleMarket) || {};
+  const parts = [];
+  const add = (x, why) => { if (x > 0) parts.push({ shade: x, why }); };
+  const g = Number(m.growth12m);
+  if (isFinite(g) && g < -0.05) add(0.03, "Prices nearby have fallen over the last year, and valuers tend to be cautious when prices are falling.");
+  else if (isFinite(g) && g < -0.02) add(0.02, "Prices nearby have dipped over the last year, and valuers tend to be cautious when prices are falling.");
+  if ((m.listings || 0) >= 5 && ((Number(m.daysOnMarket) || 0) > 120 || (Number(m.reducedShare) || 0) > 0.4)) add(0.015, "Similar homes nearby are slow to sell or often reduced in price.");
+  const conf = out.refinanceConfidence || out.confidence;
+  if (conf === "low") add(0.02, "Our figure has low confidence, so a valuer may take a more cautious view.");
+  else if (conf === "medium") add(0.01, "Our figure has medium confidence, so a valuer may take a slightly more cautious view.");
+  const g1 = isFinite(g) ? Math.max(-0.1, Math.min(0.1, g)) : 0;
+  const street = (out.sales || []).filter((c) => c && c.sameStreet && Number(c.price) > 0 && c.date)
+    .map((c) => Number(c.price) * Math.pow(1 + g1, Math.max(0, (Date.now() - new Date(c.date).getTime()) / 3.156e10)));
+  if (street.length && base > Math.max(...street) * 1.1) add(0.02, "Our figure is well above the best recent sale on the same street, which valuers rarely go past.");
+  const shade = Math.min(0.06, parts.reduce((t, x) => t + x.shade, 0));
+  const step = base < 100000 ? 1000 : 5000;
+  const value = Math.floor((base * (1 - shade)) / step) * step;
+  return { value, shade: Math.round(shade * 1000) / 1000, basis: out.refinanceValue ? "refinance" : "value_today", reasons: parts.map((x) => x.why), ...(parts.length ? {} : { note: "No particular down-valuation risk found, so it sits just under our figure (rounded down)." }) };
+}
+
 export function avmGdvFloor(out) {
   if (out && out.refinanceConfidence && out.saleValue > 0 && out.refinanceValue < out.saleValue) {
     out.refinanceValueBeforeFloor = out.refinanceValue;
