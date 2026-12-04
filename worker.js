@@ -1664,6 +1664,7 @@ async function handlePd(request, env, url, cors) {
       const low = round(v.estimate - v.margin), high = round(v.estimate + v.margin);
       const out = {
         postcode: pc, address, details: p, askingPrice,
+        conditionSource: ["photos", "screenshots", "member"].includes(String(b.conditionSource || "")) ? String(b.conditionSource) : null,
         saleValue: round(v.estimate), low, high, confidence: v.confidence,
         // Lender-style figure: the lower end of the range.
         refinanceValue: low,
@@ -3834,6 +3835,11 @@ async function logValuation(env, member, item, out) {
       type: d.property_type || "", beds: d.bedrooms, sqft: d.internal_area, finish: d.finish_quality || "",
       saleValue: out.saleValue, low: out.low, high: out.high, confidence: out.confidence || "",
       refinanceValue: out.refinanceValue, resaleValue: out.resaleValue || null,
+      // For the condition test (4 Dec 2026): our as-is figure at the member's condition, the same home
+      // at average condition (what an AVM without photos gives), and where the condition came from.
+      avmAsIs: out.avm && out.avm.ok ? out.avm.asIsValue : null,
+      avmAverage: out.avm && out.avm.ok && out.avm.evidence && out.avm.evidence.v2 ? out.avm.evidence.v2.value : null,
+      conditionSource: out.conditionSource || null,
     };
     await env.USAGE.put(key, JSON.stringify(rec), { expirationTtl: HISTORY_TTL });
   } catch (e) { console.error("valuation log failed", e && e.message); }
