@@ -1958,7 +1958,10 @@ async function handlePd(request, env, url, cors, ctx) {
       } catch (e) { console.error("tenure failed", e && e.message); }
       avmGdvFloor(out);
       let photoSurvey = null;
-      try { const lr = JSON.parse(await env.USAGE.get("lreadlast:" + id) || "null"); if (lr && Date.now() - lr.at < 30 * 60000) { out.photoRead = { finish: lr.finish, minutesAgo: Math.round((Date.now() - lr.at) / 60000) }; photoSurvey = { modelCond: lr.modelCond ?? null, surveyCond: lr.surveyCond ?? null, source: lr.surveySource || null, rooms: lr.rooms || null, check: photoCrossCheck(out.saleValue, out.refinanceValue, lr.cosmetic, lr.contingency ?? 0.1) }; } } catch (e) {}
+      try { const lr = JSON.parse(await env.USAGE.get("lreadlast:" + id) || "null"); if (lr && Date.now() - lr.at < 30 * 60000) { out.photoRead = { finish: lr.finish, minutesAgo: Math.round((Date.now() - lr.at) / 60000) }; photoSurvey = { modelCond: lr.modelCond ?? null, surveyCond: lr.surveyCond ?? null, source: lr.surveySource || null, rooms: lr.rooms || null, check: photoCrossCheck(out.saleValue, out.refinanceValue, lr.cosmetic, lr.contingency ?? 0.1) }; }
+        // A photo read belongs to the next valuation only (4 Dec 2026: Almond Way's photos were shown against Innis Avenue).
+        if (lr && !repeat) await env.USAGE.delete("lreadlast:" + id);
+      } catch (e) {}
       if (env.AVM_EXPLAIN === "1") { try { out.explain = avmExplain(out); } catch (e) {} }
       if (!repeat) {
         const item = { key: cacheKey, at: new Date().toISOString(), postcode: pc, address, saleValue: out.saleValue, refinanceValue: out.refinanceValue, low, high };
