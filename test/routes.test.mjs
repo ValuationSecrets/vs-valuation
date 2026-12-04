@@ -118,3 +118,28 @@ test("/pd/value makes a signed PDF report and emails it to the member once", asy
   assert.ok(d2.report && !d2.report.emailing);
   assert.equal(calls.slice(before).filter((c) => c.includes("/conversations/messages")).length, 1);
 });
+
+test("/pd/value: improving the same home (refineOf) is free, same address only, up to 3 times, and replaces it on the list", async () => {
+  const env = { USAGE: kv(), PROPERTYDATA_API_KEY: "x", ALLOWED_ORIGINS: "https://valuationsecrets.co.uk", MEMBER_SECRET: "s".repeat(40) };
+  const tok = await memberToken(env);
+  const month = new Date().toISOString().slice(0, 7);
+  const go = async (extra) => { const res = await worker.fetch(new Request("https://w/pd/value", { method: "POST", headers: { Origin: "https://valuationsecrets.co.uk", "X-Member-Token": tok, "content-type": "application/json" },
+    body: JSON.stringify({ postcode: "LS6 3HN", address: "1 Test Street", propertyType: "terraced_house", constructionDate: "pre_1914", internalAreaSqft: 1000, bedrooms: 3, bathrooms: 1, finishQuality: "average", outdoorSpace: "garden", parking: 0, ...extra }) }), env, {}); return [res.status, await res.json()]; };
+  const usedNow = async () => parseInt((await env.USAGE.get(`pdv:${month}:member1`)) || "0", 10);
+  const list = async () => JSON.parse(await env.USAGE.get("pdrecent:member1"));
+  let [st, d] = await go({});
+  assert.equal(st, 200); assert.equal(await usedNow(), 1);
+  let key = (await list())[0].key;
+  for (let i = 1; i <= 3; i++) {
+    [st, d] = await go({ refineOf: key, internalAreaSqft: 1000 + i * 10, finishQuality: "below_average" });
+    assert.equal(st, 200); assert.equal(await usedNow(), 1, "refine " + i + " is free"); assert.equal(d.refine.left, 3 - i);
+    const L = await list(); assert.equal(L.length, 1, "replaces the earlier valuation"); assert.equal(L[0].refines, i);
+    key = L[0].key;
+  }
+  [st, d] = await go({ refineOf: key, internalAreaSqft: 1100 });
+  assert.equal(await usedNow(), 2, "a 4th change counts as a new valuation"); assert.equal(d.refine.refused, true);
+  key = (await list())[0].key;
+  [st, d] = await go({ refineOf: key, address: "2 Other Street", internalAreaSqft: 1200 });
+  assert.equal(d.refine && d.refine.refused || st === 429, true, "a different address is never free: " + st + " " + JSON.stringify(d.refine));
+  assert.ok(st === 429 || (await usedNow()) === 3);
+});
