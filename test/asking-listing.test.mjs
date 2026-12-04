@@ -85,3 +85,13 @@ test("database queue adds each postcode once and caps its length", () => {
   assert.equal(q.list.length, 2);
   assert.equal(avmQueueAdd({ list: ["A", "B"] }, "C", 2), null);
 });
+
+test("member-valued areas jump the database queue", () => {
+  let q = { list: ["A1 1AA", "B2 2BB"] };
+  q = avmQueueAdd(q, "SN16 0DS", 500, true);
+  assert.deepEqual(q.list, ["SN16 0DS", "A1 1AA", "B2 2BB"]);
+  assert.deepEqual(q.priority, ["SN16 0DS"]);
+  assert.equal(avmQueueAdd(q, "SN16 0DS", 500, true), null);
+  const q2 = avmQueueAdd(q, "B2 2BB", 500, true);
+  assert.deepEqual(q2.list, ["B2 2BB", "SN16 0DS", "A1 1AA"]);
+});

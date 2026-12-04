@@ -2968,15 +2968,22 @@ async function avmAsking(env, pc) {
 // postcode to a queue (one KV write); the cron works through it a few steps per run. Areas finished per
 // day are capped (AVM_DB_DAILY, default 8 on the free plan's 1,000 KV writes a day; raise on Workers Paid).
 const AVM_DBQ = "avmdbq";
-export function avmQueueAdd(q, pc, max = 500) {
+export function avmQueueAdd(q, pc, max = 500, member = false) {
   const list = (q && Array.isArray(q.list)) ? q.list : [];
+  const prio = (q && Array.isArray(q.priority)) ? q.priority : [];
+  // Areas a member has valued go to the front and are built even when the day's cap is used up
+  // (4 Dec 2026: national-model seeding had used the cap, so SN16 0DS waited behind 17 test areas).
+  if (member) {
+    if (prio.includes(pc) && list[0] === pc) return null;
+    return { ...(q || {}), list: [pc, ...list.filter((x) => x !== pc)], priority: [...prio.filter((x) => x !== pc), pc].slice(-50) };
+  }
   if (list.includes(pc) || list.length >= max) return null;
   return { ...(q || {}), list: [...list, pc] };
 }
 async function avmDbEnqueue(env, pc) {
   if (await env.USAGE.get("avmlr:" + pc.replace(" ", ""))) return;
   const q = JSON.parse(await env.USAGE.get(AVM_DBQ) || "null");
-  const next = avmQueueAdd(q, pc);
+  const next = avmQueueAdd(q, pc, 500, true);
   if (next) await env.USAGE.put(AVM_DBQ, JSON.stringify(next));
 }
 async function avmDbCron(env) {
@@ -2991,8 +2998,11 @@ async function avmDbCron(env) {
   let budget = parseInt(env.AVM_DB_RUN_STEPS || "40", 10);
   const drop = new Set();
   let last = q.last || null;
-  for (const pc of q.list) {
-    if (budget <= 0 || doneToday >= daily) break;
+  const prio = new Set(q.priority || []);
+  const order = [...q.list.filter((p) => prio.has(p)), ...q.list.filter((p) => !prio.has(p))];
+  for (const pc of order) {
+    if (budget <= 0) break;
+    if (doneToday >= daily && !prio.has(pc)) break;
     const key = pc.replace(" ", "");
     if (await env.USAGE.get("avmlr:" + key)) {
       if (!(await env.USAGE.get("avmtrain:" + key))) { try { await avmNatTrainArea(env, pc); } catch (e) {} }
@@ -3015,7 +3025,8 @@ async function avmDbCron(env) {
   if (!drop.size && doneToday === (q.day === day ? q.doneToday || 0 : 0)) return;
   const now = JSON.parse(await env.USAGE.get(AVM_DBQ) || "null") || q;
   const list = [...new Set([...(now.list || []), ...q.list])].filter((p) => !drop.has(p));
-  await env.USAGE.put(AVM_DBQ, JSON.stringify({ list, day, doneToday, last }));
+  const priority = [...new Set([...(now.priority || []), ...(q.priority || [])])].filter((p) => !drop.has(p));
+  await env.USAGE.put(AVM_DBQ, JSON.stringify({ list, priority, day, doneToday, last }));
 }
 
 // Disagreement check: when our as-is figure is more than 20% from the home's own last sale (brought up to
