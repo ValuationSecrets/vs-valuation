@@ -218,7 +218,7 @@ test("admin users: add, set a password from the link, sign in with email, remove
   assert.equal(add.user.email, "boss@example.com");
   assert.equal(add.user.passwordSet, false);
   const code = add.link.match(/#set=([a-f0-9]{48})$/)[1];
-  assert.ok(add.link.startsWith("https://w/admin#set="));
+  assert.ok(add.link.startsWith("https://valuationsecrets.co.uk/admin#set="));
   // signing in before a password is set fails
   assert.equal((await call(env, "/admin/login", { method: "POST", key: "", body: { email: "boss@example.com", password: "whatever1" } })).status, 401);
   const chk = await (await call(env, "/admin/setpw", { method: "POST", key: "", body: { code, check: true } })).json();

@@ -4915,7 +4915,8 @@ export async function verifyAdminToken(env, token) {
 async function makeAdminLink(env, url, email) {
   const code = newCode();
   await env.USAGE.put("adminlink:" + (await sha(code)), email, { expirationTtl: ADMIN_LINK_TTL });
-  return `${url.origin}/admin#set=${code}`;
+  // Links open the dashboard on the VS site itself (valuationsecrets.co.uk/admin frames this Worker page).
+  return `${(env.SITE_URL || "https://valuationsecrets.co.uk").replace(/\/$/, "")}/admin#set=${code}`;
 }
 function adminUserView(u) { return { email: u.email, name: u.name || "", added: u.added || "", by: u.by || "", passwordSet: !!u.pw, last: u.last || "" }; }
 
