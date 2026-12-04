@@ -23,3 +23,10 @@ test("refresh cost is only a loose flag", () => {
   assert.equal(c.flag, "uplift_below_cost");
   assert.equal(photoCrossCheck(100000, 120000, null), null);
 });
+
+test("survey prompt parts only sent when switched on", async () => {
+  const { surveyPrompt } = await import("../worker.js");
+  const t = "A [[S]]rooms[[/S]]B";
+  assert.equal(surveyPrompt(t, {}), "A B");
+  assert.equal(surveyPrompt(t, { AVM_PHOTO_SURVEY: "1" }), "A roomsB");
+});
