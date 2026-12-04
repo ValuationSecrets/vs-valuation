@@ -341,3 +341,93 @@ test("training progress is saved per member and follows them", async () => {
   assert.deepEqual(d.done, {}, "another member has their own ticks");
   assert.equal((await call(env, "/auth/progress", { headers: { "X-Member-Token": a }, body: { done: [1] } })).status, 400);
 });
+
+test("member account area: own record only, profile, photo, prefs, password, email, delete request", async () => {
+  const env = envNew();
+  ghlCalls.length = 0;
+  await hook(env, { contact_id: "acctaaa11", email: "amy@example.com", first_name: "Amy", plan: "pro", status: "active" });
+  await hook(env, { contact_id: "acctbbb22", email: "ben@example.com", first_name: "Ben", plan: "starter", status: "active" });
+  const sign = async (id) => (await (await call(env, "/admin/sign", { headers: { Authorization: "Bearer " + "a".repeat(40) }, body: { id } })).json()).token;
+  const A = await sign("acctaaa11"), B = await sign("acctbbb22");
+  const H = (t) => ({ "X-Member-Token": t });
+  assert.equal((await call(env, "/auth/account", { method: "GET" })).status, 401);
+  let d = await (await call(env, "/auth/account", { method: "GET", headers: H(A) })).json();
+  assert.equal(d.account.email, "amy@example.com"); assert.equal(d.account.plan, "pro"); assert.equal(d.account.profile.first, "Amy");
+  assert.equal(d.account.pw, undefined); assert.equal(JSON.stringify(d).includes("hash"), false, "never sends the password hash");
+
+  let r = await call(env, "/auth/account/profile", { headers: H(A), body: { profile: { first: "Amy", last: "Lee", phone: "07700 900123", city: "Leeds", country: "United Kingdom", bio: "<b>Investor</b>", company: "Lee Homes", website: "leehomes.co.uk", linkedin: "linkedin.com/in/amylee", years: "7", interests: ["HMO", "Nonsense"], expertise: ["Refurbs"] }, privacy: { visible: true, show: { company: true, email: true } } } });
+  d = await r.json(); assert.equal(r.status, 200, JSON.stringify(d));
+  assert.equal(d.account.profile.website, "https://leehomes.co.uk/"); assert.equal(d.account.profile.bio, "bInvestor/b");
+  assert.deepEqual(d.account.profile.interests, ["HMO"]); assert.equal(d.account.profile.years, 7);
+  assert.equal(d.account.privacy.visible, true); assert.equal(d.account.privacy.show.company, true); assert.equal(d.account.privacy.show.email, undefined, "email can never be made public");
+  assert.ok(ghlCalls.some((c) => c.method === "PUT" && c.url.endsWith("/contacts/acctaaa11") && c.body.lastName === "Lee"));
+  assert.equal((await call(env, "/auth/account/profile", { headers: H(A), body: { profile: { linkedin: "https://evil.com/x" } } })).status, 400);
+
+  // Ben sees only his own record.
+  d = await (await call(env, "/auth/account", { method: "GET", headers: H(B) })).json();
+  assert.equal(d.account.email, "ben@example.com"); assert.equal(d.account.profile.company, "");
+
+  r = await call(env, "/auth/account/photo", { headers: H(A), body: { photo: "data:image/jpeg;base64,AAAA" } });
+  assert.equal(r.status, 200);
+  assert.equal((await (await call(env, "/auth/account/photo", { method: "GET", headers: H(A) })).json()).photo, "data:image/jpeg;base64,AAAA");
+  assert.equal((await (await call(env, "/auth/account/photo", { method: "GET", headers: H(B) })).json()).photo, null);
+  assert.equal((await call(env, "/auth/account/photo", { headers: H(A), body: { photo: "javascript:alert(1)" } })).status, 400);
+  await call(env, "/auth/account/photo", { headers: H(A), body: { photo: null } });
+  assert.equal((await (await call(env, "/auth/account/photo", { method: "GET", headers: H(A) })).json()).photo, null);
+
+  ghlCalls.length = 0;
+  d = await (await call(env, "/auth/account/prefs", { headers: H(A), body: { prefs: { marketing: false, tz: "Not/AZone", contact: "phone", notify: { training: false } } } })).json();
+  assert.equal(d.account.prefs.tz, "Europe/London"); assert.equal(d.account.prefs.contact, "phone"); assert.equal(d.account.prefs.notify.training, false); assert.equal(d.account.prefs.notify.account, true);
+  const added = ghlCalls.filter((c) => c.method === "POST" && c.url.endsWith("/tags")).flatMap((c) => c.body.tags);
+  assert.deepEqual(added.sort(), ["vs-marketing-optout", "vs-optout-training"]);
+  ghlCalls.length = 0;
+  await call(env, "/auth/account/prefs", { headers: H(A), body: { prefs: { marketing: true, notify: { training: false } } } });
+  assert.deepEqual(ghlCalls.filter((c) => c.method === "DELETE").flatMap((c) => c.body.tags), ["vs-marketing-optout"]);
+  assert.equal(ghlCalls.filter((c) => c.method === "POST").length, 0);
+
+  // Password: set one via the setup link flow first.
+  assert.equal((await call(env, "/auth/account/password", { headers: H(A), body: { current: "x", password: "NewPassword123!" } })).status, 401, "no password yet, so current can't match");
+  // Give Amy a password through the real reset route.
+  ghlCalls.length = 0;
+  await call(env, "/auth/start", { body: { email: "amy@example.com" } });
+  const link = linkFrom(ghlCalls); const c2 = link.split("=")[1];
+  await call(env, "/auth/password", { body: { code: c2, password: "FirstPass123!" } });
+  assert.equal((await call(env, "/auth/account/password", { headers: H(A), body: { current: "wrong", password: "NewPassword123!" } })).status, 401);
+  assert.equal((await call(env, "/auth/account/password", { headers: H(A), body: { current: "FirstPass123!", password: "NewPassword123!" } })).status, 200);
+  assert.equal((await call(env, "/auth/login", { body: { email: "amy@example.com", password: "NewPassword123!" } })).status, 200);
+
+  assert.equal((await call(env, "/auth/account/email", { headers: H(A), body: { current: "NewPassword123!", email: "ben@example.com" } })).status, 409, "can't take another member's email");
+  d = await (await call(env, "/auth/account/email", { headers: H(A), body: { current: "NewPassword123!", email: "amy.lee@example.com" } })).json();
+  assert.equal(d.account.email, "amy.lee@example.com");
+  assert.equal(env.USAGE._m.get("memberemail:amy.lee@example.com"), "acctaaa11"); assert.equal(env.USAGE._m.has("memberemail:amy@example.com"), false);
+  assert.equal((await call(env, "/auth/login", { body: { email: "amy.lee@example.com", password: "NewPassword123!" } })).status, 200);
+
+  assert.equal((await call(env, "/auth/account/delete", { headers: H(A), body: { current: "NewPassword123!", confirm: "nope" } })).status, 400);
+  d = await (await call(env, "/auth/account/delete", { headers: H(A), body: { current: "NewPassword123!", confirm: "delete", reason: "Moving on" } })).json();
+  assert.ok(d.account.deleteRequest && d.account.deleteRequest.reason === "Moving on");
+  d = await (await call(env, "/auth/account/delete", { headers: H(A), body: { cancel: true } })).json();
+  assert.equal(d.account.deleteRequest, null);
+
+  // Recently watched lessons.
+  d = await (await call(env, "/auth/progress", { headers: H(B), body: { done: { a: 1 }, recent: [{ k: "lesson-2", at: "2026-12-04T10:00:00Z" }, { k: "lesson-2", at: "2026-12-04T09:00:00Z" }, { k: "bad key", at: "x" }] } })).json();
+  assert.deepEqual(d.recent, [{ k: "lesson-2", at: "2026-12-04T10:00:00.000Z" }]);
+  d = await (await call(env, "/auth/progress", { headers: H(B), body: { recent: [{ k: "tutorial-4", t: "Mortgage <b>", at: "2026-12-04T11:00:00Z" }] } })).json();
+  assert.deepEqual(d.done, { a: 1 }, "sending only recent keeps the ticks");
+  assert.deepEqual(d.recent, [{ k: "tutorial-4", t: "Mortgage b", at: "2026-12-04T11:00:00.000Z" }]);
+  d = await (await call(env, "/auth/account", { method: "GET", headers: H(B) })).json();
+  assert.equal(d.progress.recent.length, 1);
+
+  // Billing says plainly when GHL payments can't be read.
+  globalThis.fetch = async (u, init = {}) => { ghlCalls.push({ url: String(u), method: init.method }); return new Response("{}", { status: String(u).includes("/payments/") ? 401 : 200 }); };
+  d = await (await call(env, "/auth/billing", { method: "GET", headers: H(B) })).json();
+  assert.equal(d.available, false); assert.equal(d.reason, "permissions");
+  globalThis.fetch = async (u, init = {}) => {
+    const s = String(u);
+    if (s.includes("/payments/subscriptions")) { assert.ok(s.includes("contactId=acctbbb22")); return new Response(JSON.stringify({ data: [{ _id: "s1", entitySourceName: "Valuation Secrets Starter", status: "active", amount: 19, currency: "gbp", createdAt: "2026-12-01T00:00:00Z" }] }), { status: 200 }); }
+    if (s.includes("/payments/transactions")) return new Response(JSON.stringify({ data: [{ _id: "t1", amount: 19, currency: "GBP", status: "succeeded", createdAt: "2026-12-01T00:00:00Z", receiptUrl: "https://pay.example/r/1" }] }), { status: 200 });
+    return new Response("{}", { status: 200 });
+  };
+  d = await (await call(env, "/auth/billing", { method: "GET", headers: H(B) })).json();
+  assert.equal(d.available, true); assert.equal(d.subscriptions[0].name, "Valuation Secrets Starter"); assert.equal(d.subscriptions[0].currency, "GBP"); assert.equal(d.payments[0].receipt, "https://pay.example/r/1");
+  globalThis.fetch = async (u, init = {}) => { ghlCalls.push({ url: String(u), method: init.method, body: init.body ? JSON.parse(init.body) : null }); return new Response("{}", { status: 200 }); };
+});
