@@ -41,6 +41,8 @@ input, select, textarea { font: inherit; padding: 8px 10px; border: 1px solid #c
 textarea { width: 100%; min-height: 60px; }
 input[type=number] { width: 80px; }
 label { display: block; font-size: 13px; color: var(--muted); margin-bottom: 4px; }
+#login label { margin-top: 10px; }
+#login a { color: var(--teal); }
 .grid2 { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 12px; }
 .btn { background: var(--teal); color: #fff; border: 0; border-radius: 6px; padding: 9px 16px; font: inherit; font-weight: 600; cursor: pointer; }
 .btn:hover { background: var(--deep); }
@@ -86,19 +88,38 @@ label { display: block; font-size: 13px; color: var(--muted); margin-bottom: 4px
     <button data-tab="valuations">Valuations</button>
     <button data-tab="plans">Plans</button>
     <button data-tab="content">Site content</button>
+    <button data-tab="admins">Admin users</button>
   </nav>
-  <div class="right hide" id="who"><span id="stamp"></span><button class="btn alt" id="refresh" style="padding:5px 10px">Refresh</button><button class="btn alt" id="logout" style="padding:5px 10px">Sign out</button></div>
+  <div class="right hide" id="who"><span id="meName"></span><span id="stamp"></span><button class="btn alt" id="refresh" style="padding:5px 10px">Refresh</button><button class="btn alt" id="logout" style="padding:5px 10px">Sign out</button></div>
 </header>
 
 <main>
   <div id="login" class="card">
     <h2>Admin sign-in</h2>
-    <p class="muted">Enter the admin passcode. It is kept in this browser tab only and forgotten when you close it.</p>
-    <form id="loginForm">
-      <input type="password" id="pass" autocomplete="current-password" style="width:100%" placeholder="Admin passcode" required>
+    <form id="emailForm">
+      <label for="lemail">Email</label>
+      <input type="email" id="lemail" autocomplete="username" style="width:100%" required>
+      <label for="lpw">Password</label>
+      <input type="password" id="lpw" autocomplete="current-password" style="width:100%" required>
       <div class="actions"><button class="btn" type="submit">Sign in</button></div>
-      <div class="msg err" id="loginMsg"></div>
+      <p class="muted">You stay signed in on this computer for 12 hours. No password yet? Ask another admin to send you a link from Admin users.</p>
+      <p><a href="#" id="usePass">Use the admin passcode instead</a></p>
     </form>
+    <form id="loginForm" class="hide">
+      <p class="muted">Enter the admin passcode. It is kept in this browser tab only and forgotten when you close it.</p>
+      <input type="password" id="pass" autocomplete="off" style="width:100%" placeholder="Admin passcode" required>
+      <div class="actions"><button class="btn" type="submit">Sign in</button></div>
+      <p><a href="#" id="useEmail">Sign in with email instead</a></p>
+    </form>
+    <form id="setForm" class="hide">
+      <p id="setIntro"></p>
+      <label for="spw">New password (at least 8 characters)</label>
+      <input type="password" id="spw" autocomplete="new-password" minlength="8" style="width:100%" required>
+      <label for="spw2">Type it again</label>
+      <input type="password" id="spw2" autocomplete="new-password" minlength="8" style="width:100%" required>
+      <div class="actions"><button class="btn" type="submit">Save password and sign in</button></div>
+    </form>
+    <div class="msg err" id="loginMsg"></div>
   </div>
 
   <section id="overview" class="hide"></section>
@@ -106,13 +127,19 @@ label { display: block; font-size: 13px; color: var(--muted); margin-bottom: 4px
   <section id="valuations" class="hide"></section>
   <section id="plans" class="hide"></section>
   <section id="content" class="hide"></section>
+  <section id="admins" class="hide"></section>
 </main>
 
 <script>
 (function () {
-  var KEY = "vsAdminKey";
-  var key = "";
+  var KEY = "vsAdminKey", TOK = "vsAdminToken";
+  var key = "", meEmail = "";
   try { key = sessionStorage.getItem(KEY) || ""; } catch (e) {}
+  if (!key) try {
+    var saved = JSON.parse(localStorage.getItem(TOK) || "null");
+    if (saved && saved.token && saved.exp > Date.now()) { key = saved.token; meEmail = saved.email || ""; }
+  } catch (e) {}
+  var TABS = ["overview", "members", "valuations", "plans", "content", "admins"];
   var cache = {};
   var STATUSES = ["active", "trialing", "past_due", "paused", "cancelled"];
   var PLAN_NAMES = { trial: "Free trial", starter: "Starter", pro: "Pro", investor: "Investor", partner: "Partner" };
@@ -151,7 +178,7 @@ label { display: block; font-size: 13px; color: var(--muted); margin-bottom: 4px
     if (body) { init.method = "POST"; init.headers["Content-Type"] = "application/json"; init.body = JSON.stringify(body); }
     return fetch(path, init).then(function (r) {
       return r.json().catch(function () { return {}; }).then(function (d) {
-        if (r.status === 401) { signOut("That passcode did not work."); throw new Error(d.error || "Wrong passcode."); }
+        if (r.status === 401) { signOut(d.error || "Please sign in again."); throw new Error(d.error || "Please sign in again."); }
         if (!r.ok) throw new Error(d.error || ("Error " + r.status));
         return d;
       });
@@ -159,10 +186,12 @@ label { display: block; font-size: 13px; color: var(--muted); margin-bottom: 4px
   }
 
   function signOut(msg) {
-    key = ""; cache = {};
+    key = ""; meEmail = ""; cache = {};
     try { sessionStorage.removeItem(KEY); } catch (e) {}
+    try { localStorage.removeItem(TOK); } catch (e) {}
     $("login").classList.remove("hide"); $("tabs").classList.add("hide"); $("who").classList.add("hide");
-    ["overview", "members", "valuations", "plans", "content"].forEach(function (t) { $(t).classList.add("hide"); });
+    TABS.forEach(function (t) { $(t).classList.add("hide"); });
+    form("emailForm");
     $("loginMsg").textContent = msg || "";
   }
 
@@ -170,7 +199,7 @@ label { display: block; font-size: 13px; color: var(--muted); margin-bottom: 4px
   function show(tab) {
     current = tab;
     Array.prototype.forEach.call(document.querySelectorAll("#tabs button"), function (b) { b.classList.toggle("on", b.getAttribute("data-tab") === tab); });
-    ["overview", "members", "valuations", "plans", "content"].forEach(function (t) { $(t).classList.toggle("hide", t !== tab); });
+    TABS.forEach(function (t) { $(t).classList.toggle("hide", t !== tab); });
     try { history.replaceState(null, "", "#" + tab); } catch (e) {}
     load(tab);
   }
@@ -183,7 +212,7 @@ label { display: block; font-size: 13px; color: var(--muted); margin-bottom: 4px
     if (cache[tab] && !force) return;
     cache[tab] = true;
     loading(sec);
-    var p = tab === "overview" ? loadOverview(sec) : tab === "members" ? loadMembers(sec) : tab === "valuations" ? loadValuations(sec) : tab === "content" ? loadContent(sec) : loadPlans(sec);
+    var p = tab === "overview" ? loadOverview(sec) : tab === "members" ? loadMembers(sec) : tab === "valuations" ? loadValuations(sec) : tab === "content" ? loadContent(sec) : tab === "admins" ? loadAdmins(sec) : loadPlans(sec);
     p.then(stamp).catch(function (e) { cache[tab] = false; failed(sec, e); });
   }
 
@@ -757,12 +786,83 @@ label { display: block; font-size: 13px; color: var(--muted); margin-bottom: 4px
     });
   }
 
+  // ---------- Admin users ----------
+  function loadAdmins(sec) {
+    return api("/admin/users").then(function (d) {
+      sec.textContent = "";
+      var linkBox = el("div");
+      function showLink(email, link) {
+        linkBox.textContent = "";
+        var inp = el("input", { readonly: "readonly", style: "width:100%" }); inp.value = link;
+        var copy = el("button", { cls: "btn", text: "Copy link" });
+        copy.addEventListener("click", function () {
+          inp.select();
+          var done = function () { copy.textContent = "Copied"; };
+          if (navigator.clipboard) navigator.clipboard.writeText(link).then(done, function () { document.execCommand("copy"); done(); }); else { document.execCommand("copy"); done(); }
+        });
+        linkBox.appendChild(el("div", { cls: "card", style: "border-color:var(--olive)" }, [
+          el("h3", { text: "Password link for " + email }),
+          el("p", { cls: "muted", text: "Send this link to them yourself (or open it if it's for you). It works once and lasts 7 days. Anyone with the link can set the password, so only send it to that person." }),
+          inp, el("div", { cls: "actions" }, [copy])]));
+      }
+      var rows = d.users.map(function (u) {
+        var again = el("button", { cls: "btn alt", text: u.passwordSet ? "Password reset link" : "New set-up link" });
+        again.addEventListener("click", function () { api("/admin/users/link", { email: u.email }).then(function (r) { showLink(u.email, r.link); }).catch(function (e) { alert(e.message); }); });
+        var rm = el("button", { cls: "btn alt", text: "Remove" });
+        if (u.email === d.me) rm.disabled = true;
+        rm.addEventListener("click", function () {
+          if (!confirm("Remove " + u.email + "? They will be signed out and can't sign in again.")) return;
+          api("/admin/users/remove", { email: u.email }).then(function () { load("admins", true); }).catch(function (e) { alert(e.message); });
+        });
+        return el("tr", null, [td(u.name || ""), td(u.email + (u.email === d.me ? " (you)" : "")), td(u.passwordSet ? "Set" : "Not yet"), td(u.last ? when(u.last) : "Never"), td(el("div", { cls: "bar", style: "margin:0" }, [again, rm]))]);
+      });
+      var nm = el("input", { placeholder: "Name", maxlength: "80" }), em = el("input", { type: "email", placeholder: "Email address", style: "min-width:260px" });
+      var add = el("button", { cls: "btn olive", text: "Add admin user" }), msg = el("div", { cls: "msg err" });
+      add.addEventListener("click", function () {
+        msg.textContent = "";
+        api("/admin/users", { email: em.value, name: nm.value }).then(function (r) {
+          cache.admins = false; return loadAdmins(sec).then(function () { var lb = sec.querySelector("[data-linkbox]"); if (lb) lb.__show(r.user.email, r.link); });
+        }).catch(function (e) { msg.textContent = e.message; });
+      });
+      linkBox.setAttribute("data-linkbox", "1"); linkBox.__show = showLink;
+      sec.appendChild(el("div", { cls: "card" }, [el("h2", { text: "Admin users" }),
+        el("p", { cls: "muted", text: "People who can sign in to this dashboard with their email and password. Add someone, then send them the link so they can choose a password. The admin passcode still works as a backup." }),
+        el("div", { cls: "bar" }, [nm, em, add]), msg,
+        table(["Name", "Email", "Password", "Last signed in", ""], rows, { empty: "No admin users yet. Add yourself first." })]));
+      sec.appendChild(linkBox);
+    });
+  }
+
   // ---------- Start ----------
   function start() {
     $("login").classList.add("hide"); $("tabs").classList.remove("hide"); $("who").classList.remove("hide");
+    $("meName").textContent = meEmail ? meEmail + "  " : "";
     var h = (location.hash || "").slice(1);
-    show(["overview", "members", "valuations", "plans", "content"].indexOf(h) >= 0 ? h : "overview");
+    show(TABS.indexOf(h) >= 0 ? h : "overview");
   }
+  function signedIn(r) {
+    key = r.token; meEmail = r.user.email;
+    try { localStorage.setItem(TOK, JSON.stringify({ token: r.token, email: r.user.email, exp: Date.now() + 11.5 * 3600 * 1000 })); } catch (e) {}
+    $("lpw").value = ""; $("spw").value = ""; $("spw2").value = "";
+    try { history.replaceState(null, "", "#overview"); } catch (e) {}
+    start();
+  }
+  function post(path, body) {
+    return fetch(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }).then(function (r) {
+      return r.json().catch(function () { return {}; }).then(function (d) { if (!r.ok) throw new Error(d.error || ("Error " + r.status)); return d; });
+    });
+  }
+  function form(which) {
+    ["emailForm", "loginForm", "setForm"].forEach(function (f) { $(f).classList.toggle("hide", f !== which); });
+    $("loginMsg").textContent = "";
+  }
+  $("usePass").addEventListener("click", function (e) { e.preventDefault(); form("loginForm"); });
+  $("useEmail").addEventListener("click", function (e) { e.preventDefault(); form("emailForm"); });
+  $("emailForm").addEventListener("submit", function (e) {
+    e.preventDefault();
+    $("loginMsg").textContent = "";
+    post("/admin/login", { email: $("lemail").value, password: $("lpw").value }).then(signedIn).catch(function (err) { $("loginMsg").textContent = err.message; });
+  });
   $("loginForm").addEventListener("submit", function (e) {
     e.preventDefault();
     key = $("pass").value.trim();
@@ -773,10 +873,24 @@ label { display: block; font-size: 13px; color: var(--muted); margin-bottom: 4px
       start();
     }).catch(function (err) { if (key) $("loginMsg").textContent = err.message; });
   });
+  var setCode = ((location.hash || "").match(/^#set=([a-f0-9]{48})$/) || [])[1];
+  $("setForm").addEventListener("submit", function (e) {
+    e.preventDefault();
+    if ($("spw").value !== $("spw2").value) { $("loginMsg").textContent = "The two passwords don't match."; return; }
+    $("loginMsg").textContent = "";
+    post("/admin/setpw", { code: setCode, password: $("spw").value }).then(signedIn).catch(function (err) { $("loginMsg").textContent = err.message; });
+  });
+  if (setCode) {
+    key = ""; form("setForm");
+    $("setIntro").textContent = "Checking your link...";
+    post("/admin/setpw", { code: setCode, check: true }).then(function (r) {
+      $("setIntro").textContent = (r.setup ? "Choose a password for " : "Choose a new password for ") + r.email + ".";
+    }).catch(function (err) { form("emailForm"); $("loginMsg").textContent = err.message + " Ask another admin for a new link."; });
+  }
   Array.prototype.forEach.call(document.querySelectorAll("#tabs button"), function (b) { b.addEventListener("click", function () { show(b.getAttribute("data-tab")); }); });
   $("refresh").addEventListener("click", function () { cache = {}; load(current, true); });
   $("logout").addEventListener("click", function () { signOut(""); });
-  if (key) start();
+  if (key && !setCode) start();
 })();
 </script>
 </body>

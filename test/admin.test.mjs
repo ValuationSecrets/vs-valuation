@@ -211,3 +211,42 @@ test("member history is recorded when plan or status changes", async () => {
   assert.equal(d.buckets.length, 12);
   assert.equal(d.buckets[11].paying, 1);
 });
+
+test("admin users: add, set a password from the link, sign in with email, remove", async () => {
+  const env = envNew();
+  const add = await (await call(env, "/admin/users", { method: "POST", body: { email: "Boss@Example.com", name: "Boss" } })).json();
+  assert.equal(add.user.email, "boss@example.com");
+  assert.equal(add.user.passwordSet, false);
+  const code = add.link.match(/#set=([a-f0-9]{48})$/)[1];
+  assert.ok(add.link.startsWith("https://w/admin#set="));
+  // signing in before a password is set fails
+  assert.equal((await call(env, "/admin/login", { method: "POST", key: "", body: { email: "boss@example.com", password: "whatever1" } })).status, 401);
+  const chk = await (await call(env, "/admin/setpw", { method: "POST", key: "", body: { code, check: true } })).json();
+  assert.equal(chk.setup, true);
+  assert.equal((await call(env, "/admin/setpw", { method: "POST", key: "", body: { code, password: "short" } })).status, 400);
+  const set = await (await call(env, "/admin/setpw", { method: "POST", key: "", body: { code, password: "a good password" } })).json();
+  assert.match(set.token, /^adm\./);
+  assert.equal((await call(env, "/admin/setpw", { method: "POST", key: "", body: { code, password: "a good password" } })).status, 401, "link works once");
+  // the session opens admin data
+  assert.equal((await call(env, "/admin/members", { key: set.token })).status, 200);
+  assert.equal((await call(env, "/admin/login", { method: "POST", key: "", body: { email: "boss@example.com", password: "wrong pass" } })).status, 401);
+  const login = await (await call(env, "/admin/login", { method: "POST", key: "", body: { email: "BOSS@example.com", password: "a good password" } })).json();
+  assert.match(login.token, /^adm\./);
+  const list = await (await call(env, "/admin/users", { key: login.token })).json();
+  assert.equal(list.me, "boss@example.com");
+  assert.equal(list.users[0].passwordSet, true);
+  assert.ok(!JSON.stringify(list).includes("hash"), "no password data in the list");
+  assert.equal((await call(env, "/admin/users/remove", { method: "POST", key: login.token, body: { email: "boss@example.com" } })).status, 400, "can't remove yourself");
+  // a forged or tampered token is refused
+  assert.equal((await call(env, "/admin/members", { key: login.token.slice(0, -1) + (login.token.endsWith("0") ? "1" : "0") })).status, 401);
+  // a new password ends old sessions
+  const reset = await (await call(env, "/admin/users/link", { method: "POST", body: { email: "boss@example.com" } })).json();
+  await call(env, "/admin/setpw", { method: "POST", key: "", body: { code: reset.link.split("#set=")[1], password: "another password" } });
+  assert.equal((await call(env, "/admin/members", { key: login.token })).status, 401);
+  // removed users are signed out
+  const again = await (await call(env, "/admin/login", { method: "POST", key: "", body: { email: "boss@example.com", password: "another password" } })).json();
+  await call(env, "/admin/users/remove", { method: "POST", body: { email: "boss@example.com" } });
+  assert.equal((await call(env, "/admin/members", { key: again.token })).status, 401);
+  // other websites can't use the sign-in
+  assert.equal((await call(env, "/admin/login", { method: "POST", key: "", origin: "https://evil.example", body: { email: "x@y.co", password: "12345678" } })).status, 403);
+});
