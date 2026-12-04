@@ -5258,7 +5258,7 @@ async function handleAdminDash(request, env, url, cors) {
       ok: true, month,
       members: {
         total: real.length,
-        paying: real.filter((m) => m.active && m.status !== "pap" && !String(m.status).startsWith("trial")).length,
+        paying: real.filter((m) => m.active && m.plan && m.status !== "pap" && !String(m.status).startsWith("trial")).length,
         pap: real.filter((m) => m.status === "pap").length,
         trialing: real.filter((m) => m.active && String(m.status).startsWith("trial")).length,
         off: real.filter((m) => !m.active).length,
@@ -5458,7 +5458,7 @@ export function memberTrends(all, vals, checks, xrays, range, now, custom) {
         if (String(st.status).startsWith("trial")) {
           trialing++;
           if (("trial_" + st.plan) in byPlan) byPlan["trial_" + st.plan]++;
-        } else {
+        } else if (st.plan) {
           paying++;
           const p = PLAN_PRICES[st.plan] || 0;
           const r = st.billing === "annual" ? (p * 10) / 12 : p;
