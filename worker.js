@@ -2406,7 +2406,7 @@ export function avmValueV2(input) {
   if (!s0.type || !(s0.sqft > 0)) return { ok: false, reason: "details" };
   const growthRate = input.growthRate !== undefined ? input.growthRate : avmGrowthRate(input.area);
   const fa = avmCheckFloorArea(s0, input.sold);
-  const subject = { ...s0, sqft: fa.sqft, maxMonths: input.maxMonths };
+  const subject = { ...s0, sqft: fa.sqft, maxMonths: input.maxMonths, beta: input.sizeBeta > 0 ? input.sizeBeta : s0.beta };
   let { comps, mixed } = avmComparables(input.sold, subject, asOf, growthRate);
   if (comps.length < 4) return { ok: false, reason: "few_comparables", count: comps.length };
   const street = avmStreetKey(s0.address || s0.exclude);
@@ -2775,7 +2775,7 @@ export function avmBacktest(sold, area, opts = {}) {
         const prev = sold.filter((r) => r !== t && avmSaleKey(r.address) === key && String(r.date) < String(t.date) && Number(r.price) > 20000).sort((a, b) => String(b.date).localeCompare(String(a.date)))[0];
         if (prev) lastSale = { price: Number(prev.price), date: prev.date };
       }
-      const w = avmValueV2({ subject: { type: avmType(t.type), sqft: Number(t.sqf), bedrooms: Number(t.bedrooms) || null, address: t.address, exclude: t.address, era: t.era ?? null, form: t.form ?? null }, sold: soldT, lastSale, eraWeight: opts.eraWeight, trimPsf: opts.trimPsf, asOf: t.date, growthRate, subjectMiles: subjMiles, calibration: opts.calibration, distScale: opts.distScale, streetBonus: opts.streetBonus, postcodeBonus: opts.postcodeBonus, streetWeight: opts.streetWeight, streetMonths: opts.streetMonths, streetStrongWeight: opts.streetStrongWeight, streetStrongGap: opts.streetStrongGap, streetStrongN: opts.streetStrongN, tierMin: opts.tierMin, maxMonths: opts.maxMonths, recencyV2: opts.recencyV2 });
+      const w = avmValueV2({ subject: { type: avmType(t.type), sqft: Number(t.sqf), bedrooms: Number(t.bedrooms) || null, address: t.address, exclude: t.address, era: t.era ?? null, form: t.form ?? null, areaTrusted: !!opts.areaTrusted }, sold: soldT, lastSale, eraWeight: opts.eraWeight, trimPsf: opts.trimPsf, sizeBeta: opts.sizeBeta, asOf: t.date, growthRate, subjectMiles: subjMiles, calibration: opts.calibration, distScale: opts.distScale, streetBonus: opts.streetBonus, postcodeBonus: opts.postcodeBonus, streetWeight: opts.streetWeight, streetMonths: opts.streetMonths, streetStrongWeight: opts.streetStrongWeight, streetStrongGap: opts.streetStrongGap, streetStrongN: opts.streetStrongN, tierMin: opts.tierMin, maxMonths: opts.maxMonths, recencyV2: opts.recencyV2 });
       if (!w.ok) { rows.push({ date: t.date, type: avmType(t.type), price: Number(t.price), skipped: w.reason }); continue; }
       // The confidence label members would see comes from the v1 spread (avmApplyV2 keeps it).
       const v1 = avmValue({ subject: { type: avmType(t.type), sqft: Number(t.sqf), exclude: t.address }, sold, asOf: t.date, growthRate, condition: 3, maxMonths: opts.maxMonths, recency: opts.recency, dist: opts.dist });
@@ -3494,7 +3494,9 @@ async function avmForPropertyLevel(env, pc, p, base, address, v2On, sold, area) 
       if (here) soldV2 = sold.map((r) => { const m = geoMiles(here, geo[avmPostcodeOf(r.address)]); if (m === null) return r; geoN++; return { ...r, distance: m.toFixed(3) + " mi" }; });
     } catch (e) {}
   }
-  let w = avmValueV2({ subject: { type: p.property_type, sqft: p.internal_area, bedrooms: p.bedrooms || null, areaTrusted: !!p.areaTrusted, neighbourSqft: p.neighbourSqft || null, address: address ? address + ", " + pc : pc }, sold: soldV2, area, lastSale: last, calibration: parseFloat(env.AVM_V2_CALIBRATION) || undefined, streetWeight, streetSales, distScale: parseFloat(env.AVM_DIST_SCALE) || undefined });
+  let w = avmValueV2({ subject: { type: p.property_type, sqft: p.internal_area, bedrooms: p.bedrooms || null, areaTrusted: !!p.areaTrusted, neighbourSqft: p.neighbourSqft || null, address: address ? address + ", " + pc : pc }, sold: soldV2, area, lastSale: last, calibration: parseFloat(env.AVM_V2_CALIBRATION) || undefined, streetWeight, streetSales, distScale: parseFloat(env.AVM_DIST_SCALE) || undefined,
+    // Retune (4 Dec 2026, back-test on 3,741 sales): vars AVM_SIZE_BETA, AVM_MAX_MONTHS, AVM_TRIM, AVM_RECENCY. Unset = old behaviour.
+    sizeBeta: parseFloat(env.AVM_SIZE_BETA) || undefined, maxMonths: parseFloat(env.AVM_MAX_MONTHS) || undefined, trimPsf: parseFloat(env.AVM_TRIM) || undefined, recencyV2: parseFloat(env.AVM_RECENCY) || undefined });
   if (w.ok) w.parts.located = geoN;
   if (w.ok && env.AVM_NATIONAL === "1") {
     try {
@@ -3709,7 +3711,7 @@ export function parseListingRead(text) {
 async function handleAvmTest(env, url, cors) {
   try {
     const num = (k) => { const x = parseFloat(url.searchParams.get(k)); return isFinite(x) ? x : undefined; };
-    const tuning = { beta: num("beta"), dist: num("dist"), recency: num("recency"), calibration: num("cal"), v2: url.searchParams.get("v2") === "1" || undefined, distScale: num("ds"), streetBonus: num("street"), postcodeBonus: num("pcb"), streetWeight: num("sw"), streetMonths: num("sm"), streetStrongWeight: num("swx"), streetStrongGap: num("sdx"), streetStrongN: num("snx"), streetConf: url.searchParams.get("sc") === "1" || undefined, tierMin: num("tier"), maxMonths: num("maxm"), recencyV2: num("rec2"), eraWeight: num("eraw"), useLast: url.searchParams.get("last") === "1" || undefined, trimPsf: num("trim"), era: url.searchParams.get("era") === "1" || undefined };
+    const tuning = { beta: num("beta"), dist: num("dist"), recency: num("recency"), calibration: num("cal"), v2: url.searchParams.get("v2") === "1" || undefined, distScale: num("ds"), streetBonus: num("street"), postcodeBonus: num("pcb"), streetWeight: num("sw"), streetMonths: num("sm"), streetStrongWeight: num("swx"), streetStrongGap: num("sdx"), streetStrongN: num("snx"), streetConf: url.searchParams.get("sc") === "1" || undefined, tierMin: num("tier"), maxMonths: num("maxm"), recencyV2: num("rec2"), eraWeight: num("eraw"), useLast: url.searchParams.get("last") === "1" || undefined, trimPsf: num("trim"), sizeBeta: num("sb"), areaTrusted: url.searchParams.get("trusted") === "1" || undefined, era: url.searchParams.get("era") === "1" || undefined };
     if (url.pathname === "/avm-test/dbprio") {
       // Move one area a member has valued to the front of the sales database queue (4 Dec 2026).
       const pc = pdPostcode(url.searchParams.get("pc") || "");
