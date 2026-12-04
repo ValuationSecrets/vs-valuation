@@ -41,6 +41,8 @@ input, select, textarea { font: inherit; padding: 8px 10px; border: 1px solid #c
 textarea { width: 100%; min-height: 60px; }
 input[type=number] { width: 80px; }
 label { display: block; font-size: 13px; color: var(--muted); margin-bottom: 4px; }
+#login label { margin-top: 10px; }
+#login a { color: var(--teal); }
 .grid2 { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 12px; }
 .btn { background: var(--teal); color: #fff; border: 0; border-radius: 6px; padding: 9px 16px; font: inherit; font-weight: 600; cursor: pointer; }
 .btn:hover { background: var(--deep); }
@@ -57,6 +59,24 @@ label { display: block; font-size: 13px; color: var(--muted); margin-bottom: 4px
 .kv div:nth-child(odd) { color: var(--muted); }
 .actions { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 12px; }
 @media (max-width: 640px) { .kv { grid-template-columns: 1fr; } .kv div:nth-child(odd) { margin-top: 6px; } header .right { margin-left: 0; } }
+.charts { display: grid; grid-template-columns: repeat(auto-fit, minmax(460px, 1fr)); gap: 16px; }
+.chart h3 { font-size: 15px; margin: 0 0 2px; color: var(--deep); }
+.chart .sub { font-size: 13px; color: var(--muted); margin-bottom: 8px; }
+.chart .plot { position: relative; }
+.chart svg { display: block; width: 100%; height: 230px; overflow: visible; }
+.chart svg text { font-size: 11px; fill: var(--muted); }
+.chart .legend { display: flex; gap: 14px; flex-wrap: wrap; font-size: 13px; margin: 6px 0 4px; }
+.chart .legend span::before { content: ""; display: inline-block; width: 10px; height: 10px; border-radius: 2px; background: var(--c); margin-right: 6px; vertical-align: -1px; }
+.chart .tip { position: absolute; pointer-events: none; background: #fff; border: 1px solid var(--line); border-radius: 8px; box-shadow: 0 4px 14px rgba(6,63,88,.12); padding: 8px 10px; font-size: 13px; min-width: 150px; display: none; z-index: 2; }
+.chart .tip b { display: block; margin-bottom: 4px; color: var(--ink); }
+.chart .tip div { display: flex; justify-content: space-between; gap: 14px; }
+.chart .tip i { display: inline-block; width: 8px; height: 8px; border-radius: 2px; margin-right: 6px; }
+.chart details { margin-top: 6px; font-size: 13px; }
+.chart details summary { cursor: pointer; color: var(--teal); }
+.seg { display: inline-flex; border: 1px solid #c4cfd4; border-radius: 8px; overflow: hidden; }
+.seg button { border: 0; background: #fff; padding: 7px 12px; font: inherit; font-size: 14px; cursor: pointer; color: var(--ink); }
+.seg button.on { background: var(--teal); color: #fff; }
+@media (max-width: 640px) { .charts { grid-template-columns: 1fr; } }
 </style>
 </head>
 <body>
@@ -68,19 +88,38 @@ label { display: block; font-size: 13px; color: var(--muted); margin-bottom: 4px
     <button data-tab="valuations">Valuations</button>
     <button data-tab="plans">Plans</button>
     <button data-tab="content">Site content</button>
+    <button data-tab="admins">Admin users</button>
   </nav>
-  <div class="right hide" id="who"><span id="stamp"></span><button class="btn alt" id="refresh" style="padding:5px 10px">Refresh</button><button class="btn alt" id="logout" style="padding:5px 10px">Sign out</button></div>
+  <div class="right hide" id="who"><span id="meName"></span><span id="stamp"></span><button class="btn alt" id="refresh" style="padding:5px 10px">Refresh</button><button class="btn alt" id="logout" style="padding:5px 10px">Sign out</button></div>
 </header>
 
 <main>
   <div id="login" class="card">
     <h2>Admin sign-in</h2>
-    <p class="muted">Enter the admin passcode. It is kept in this browser tab only and forgotten when you close it.</p>
-    <form id="loginForm">
-      <input type="password" id="pass" autocomplete="current-password" style="width:100%" placeholder="Admin passcode" required>
+    <form id="emailForm">
+      <label for="lemail">Email</label>
+      <input type="email" id="lemail" autocomplete="username" style="width:100%" required>
+      <label for="lpw">Password</label>
+      <input type="password" id="lpw" autocomplete="current-password" style="width:100%" required>
       <div class="actions"><button class="btn" type="submit">Sign in</button></div>
-      <div class="msg err" id="loginMsg"></div>
+      <p class="muted">You stay signed in on this computer for 12 hours. No password yet? Ask another admin to send you a link from Admin users.</p>
+      <p><a href="#" id="usePass">Use the admin passcode instead</a></p>
     </form>
+    <form id="loginForm" class="hide">
+      <p class="muted">Enter the admin passcode. It is kept in this browser tab only and forgotten when you close it.</p>
+      <input type="password" id="pass" autocomplete="off" style="width:100%" placeholder="Admin passcode" required>
+      <div class="actions"><button class="btn" type="submit">Sign in</button></div>
+      <p><a href="#" id="useEmail">Sign in with email instead</a></p>
+    </form>
+    <form id="setForm" class="hide">
+      <p id="setIntro"></p>
+      <label for="spw">New password (at least 8 characters)</label>
+      <input type="password" id="spw" autocomplete="new-password" minlength="8" style="width:100%" required>
+      <label for="spw2">Type it again</label>
+      <input type="password" id="spw2" autocomplete="new-password" minlength="8" style="width:100%" required>
+      <div class="actions"><button class="btn" type="submit">Save password and sign in</button></div>
+    </form>
+    <div class="msg err" id="loginMsg"></div>
   </div>
 
   <section id="overview" class="hide"></section>
@@ -88,13 +127,19 @@ label { display: block; font-size: 13px; color: var(--muted); margin-bottom: 4px
   <section id="valuations" class="hide"></section>
   <section id="plans" class="hide"></section>
   <section id="content" class="hide"></section>
+  <section id="admins" class="hide"></section>
 </main>
 
 <script>
 (function () {
-  var KEY = "vsAdminKey";
-  var key = "";
+  var KEY = "vsAdminKey", TOK = "vsAdminToken";
+  var key = "", meEmail = "";
   try { key = sessionStorage.getItem(KEY) || ""; } catch (e) {}
+  if (!key) try {
+    var saved = JSON.parse(localStorage.getItem(TOK) || "null");
+    if (saved && saved.token && saved.exp > Date.now()) { key = saved.token; meEmail = saved.email || ""; }
+  } catch (e) {}
+  var TABS = ["overview", "members", "valuations", "plans", "content", "admins"];
   var cache = {};
   var STATUSES = ["active", "trialing", "past_due", "paused", "cancelled"];
   var PLAN_NAMES = { trial: "Free trial", starter: "Starter", pro: "Pro", investor: "Investor", partner: "Partner" };
@@ -122,7 +167,7 @@ label { display: block; font-size: 13px; color: var(--muted); margin-bottom: 4px
   }
   function table(head, rows, opts) {
     opts = opts || {};
-    var thead = el("tr", null, head.map(function (h) { return el("th", { cls: /^(Value|Used|Price|Monthly|Annual|Cost|Count|Range)/.test(h) ? "num" : "", text: h }); }));
+    var thead = el("tr", null, head.map(function (h, i) { var num = opts.num ? opts.num.indexOf(i) >= 0 : /^(Value|Used|Price|Monthly|Annual|Cost|Count|Range)/.test(h); return el("th", { cls: num ? "num" : "", text: h }); }));
     var body = rows.length ? rows : [el("tr", null, [el("td", { colspan: String(head.length), cls: "muted", text: opts.empty || "Nothing yet." })])];
     return el("div", { cls: "wrap" }, [el("table", null, [el("thead", null, [thead]), el("tbody", null, body)])]);
   }
@@ -133,7 +178,7 @@ label { display: block; font-size: 13px; color: var(--muted); margin-bottom: 4px
     if (body) { init.method = "POST"; init.headers["Content-Type"] = "application/json"; init.body = JSON.stringify(body); }
     return fetch(path, init).then(function (r) {
       return r.json().catch(function () { return {}; }).then(function (d) {
-        if (r.status === 401) { signOut("That passcode did not work."); throw new Error(d.error || "Wrong passcode."); }
+        if (r.status === 401) { signOut(d.error || "Please sign in again."); throw new Error(d.error || "Please sign in again."); }
         if (!r.ok) throw new Error(d.error || ("Error " + r.status));
         return d;
       });
@@ -141,10 +186,12 @@ label { display: block; font-size: 13px; color: var(--muted); margin-bottom: 4px
   }
 
   function signOut(msg) {
-    key = ""; cache = {};
+    key = ""; meEmail = ""; cache = {};
     try { sessionStorage.removeItem(KEY); } catch (e) {}
+    try { localStorage.removeItem(TOK); } catch (e) {}
     $("login").classList.remove("hide"); $("tabs").classList.add("hide"); $("who").classList.add("hide");
-    ["overview", "members", "valuations", "plans", "content"].forEach(function (t) { $(t).classList.add("hide"); });
+    TABS.forEach(function (t) { $(t).classList.add("hide"); });
+    form("emailForm");
     $("loginMsg").textContent = msg || "";
   }
 
@@ -152,7 +199,7 @@ label { display: block; font-size: 13px; color: var(--muted); margin-bottom: 4px
   function show(tab) {
     current = tab;
     Array.prototype.forEach.call(document.querySelectorAll("#tabs button"), function (b) { b.classList.toggle("on", b.getAttribute("data-tab") === tab); });
-    ["overview", "members", "valuations", "plans", "content"].forEach(function (t) { $(t).classList.toggle("hide", t !== tab); });
+    TABS.forEach(function (t) { $(t).classList.toggle("hide", t !== tab); });
     try { history.replaceState(null, "", "#" + tab); } catch (e) {}
     load(tab);
   }
@@ -165,8 +212,156 @@ label { display: block; font-size: 13px; color: var(--muted); margin-bottom: 4px
     if (cache[tab] && !force) return;
     cache[tab] = true;
     loading(sec);
-    var p = tab === "overview" ? loadOverview(sec) : tab === "members" ? loadMembers(sec) : tab === "valuations" ? loadValuations(sec) : tab === "content" ? loadContent(sec) : loadPlans(sec);
+    var p = tab === "overview" ? loadOverview(sec) : tab === "members" ? loadMembers(sec) : tab === "valuations" ? loadValuations(sec) : tab === "content" ? loadContent(sec) : tab === "admins" ? loadAdmins(sec) : loadPlans(sec);
     p.then(stamp).catch(function (e) { cache[tab] = false; failed(sec, e); });
+  }
+
+
+  // ---------- Graphs (Overview) ----------
+  var SERIES = ["#257de0", "#f47230", "#00b894", "#f2a600"]; // validated categorical order (4th only in stacks: adjacent pairs pass)
+  var ONE = "#074F6E"; // brand teal for single-series charts
+  var trendRange = "30d", trendFrom = "", trendTo = "";
+  function trendQuery() { return "/admin/trends?range=" + trendRange + (trendRange === "custom" ? "&from=" + trendFrom + "&to=" + trendTo : ""); }
+  function periodNote(d) {
+    if (d.range !== "custom") return null;
+    var f = function (x) { return new Date(x + "T00:00:00Z").toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric", timeZone: "UTC" }); };
+    return el("p", { cls: "muted", style: "margin:0 0 8px", text: "Showing " + f(d.from) + " to " + f(d.to) + ", by " + (d.unit === "12m" ? "month" : d.unit === "12w" ? "week" : "day") + "." });
+  }
+  var SVGNS = "http://www.w3.org/2000/svg";
+  function sv(tag, attrs) { var e = document.createElementNS(SVGNS, tag); Object.keys(attrs || {}).forEach(function (k) { e.setAttribute(k, attrs[k]); }); return e; }
+  function niceMax(v) { if (v <= 0) return 1; var p = Math.pow(10, Math.floor(Math.log10(v))), n = v / p; return (n <= 1 ? 1 : n <= 2 ? 2 : n <= 5 ? 5 : 10) * p; }
+  function bucketLabel(label, range, short) {
+    if (range === "12m") return new Date(label + "-01T00:00:00Z").toLocaleDateString("en-GB", { month: "short", year: short ? undefined : "numeric", timeZone: "UTC" });
+    var d = new Date(label + "T00:00:00Z").toLocaleDateString("en-GB", { day: "numeric", month: "short", timeZone: "UTC" });
+    return range === "12w" && !short ? "Week of " + d : d;
+  }
+  // opts: { title, sub, kind: "line" | "bars" | "stack", series: [{ key, name, color }], fmt }
+  function chart(rows, range, opts) {
+    var fmt = opts.fmt || function (v) { return String(v); };
+    var box = el("div", { cls: "card chart" }, [el("h3", { text: opts.title }), el("div", { cls: "sub", text: opts.sub || "" })]);
+    if (opts.series.length > 1) box.appendChild(el("div", { cls: "legend" }, opts.series.map(function (s) { return el("span", { style: "--c:" + s.color, text: s.name }); })));
+    var plot = el("div", { cls: "plot" }); box.appendChild(plot);
+    var W = 560, H = 230, L = 44, R = 12, T = 10, B = 26, iw = W - L - R, ih = H - T - B;
+    var svg = sv("svg", { viewBox: "0 0 " + W + " " + H, preserveAspectRatio: "none", role: "img", "aria-label": opts.title });
+    var n = rows.length;
+    var totals = rows.map(function (r) { return opts.kind === "stack" ? opts.series.reduce(function (a, s) { return a + (r[s.key] || 0); }, 0) : Math.max.apply(null, opts.series.map(function (s) { return r[s.key] || 0; })); });
+    var max = niceMax(Math.max.apply(null, totals.concat([0])) * 1.1 / 4) * 4;
+    if (opts.integer && max < 4) max = 4;
+    var y = function (v) { return T + ih - (v / max) * ih; };
+    var step = iw / n, x = function (i) { return L + step * (i + 0.5); };
+    for (var g = 0; g <= 4; g++) {
+      var v = (max / 4) * g;
+      svg.appendChild(sv("line", { x1: L, x2: W - R, y1: y(v), y2: y(v), stroke: g ? "#e6ecef" : "#b8c4ca", "stroke-width": 1 }));
+      var tl = sv("text", { x: L - 6, y: y(v) + 4, "text-anchor": "end" }); tl.textContent = opts.integer && v % 1 ? "" : fmt(v); svg.appendChild(tl);
+    }
+    var every = Math.ceil(n / 6);
+    rows.forEach(function (r, i) {
+      if ((n - 1 - i) % every) return;
+      var t = sv("text", { x: x(i), y: H - 8, "text-anchor": "middle" }); t.textContent = bucketLabel(r.label, range, true); svg.appendChild(t);
+    });
+    if (opts.kind === "line") {
+      opts.series.forEach(function (s) {
+        var d = rows.map(function (r, i) { return (i ? "L" : "M") + x(i).toFixed(1) + " " + y(r[s.key] || 0).toFixed(1); }).join(" ");
+        if (opts.series.length === 1) svg.appendChild(sv("path", { d: d + " L" + x(n - 1) + " " + y(0) + " L" + x(0) + " " + y(0) + " Z", fill: s.color, opacity: 0.08 }));
+        svg.appendChild(sv("path", { d: d, fill: "none", stroke: s.color, "stroke-width": 2, "stroke-linejoin": "round", "vector-effect": "non-scaling-stroke" }));
+        var lastV = rows[n - 1][s.key] || 0;
+        svg.appendChild(sv("circle", { cx: x(n - 1), cy: y(lastV), r: 4, fill: s.color, stroke: "#fff", "stroke-width": 2 }));
+      });
+    } else {
+      var gap = 2, bw = Math.max(2, Math.min(28, step * 0.7));
+      rows.forEach(function (r, i) {
+        if (opts.kind === "stack") {
+          var acc = 0;
+          opts.series.forEach(function (s, k) {
+            var v = r[s.key] || 0; if (!v) return;
+            var y0 = y(acc), y1 = y(acc + v); acc += v;
+            var top = opts.series.slice(k + 1).every(function (z) { return !(r[z.key] || 0); });
+            svg.appendChild(sv("rect", { x: x(i) - bw / 2, y: y1, width: bw, height: Math.max(0, y0 - y1 - (acc > v ? gap : 0)), fill: s.color, rx: top ? 3 : 0 }));
+          });
+        } else {
+          var w = (bw - gap * (opts.series.length - 1)) / opts.series.length;
+          opts.series.forEach(function (s, k) {
+            var v = r[s.key] || 0; if (!v) return;
+            svg.appendChild(sv("rect", { x: x(i) - bw / 2 + k * (w + gap), y: y(v), width: w, height: y(0) - y(v), fill: s.color, rx: Math.min(3, w / 2) }));
+          });
+        }
+      });
+    }
+    var hair = sv("line", { y1: T, y2: T + ih, stroke: "#5d6f78", "stroke-width": 1, "stroke-dasharray": "3 3", opacity: 0 });
+    svg.appendChild(hair);
+    var tip = el("div", { cls: "tip" });
+    var hit = sv("rect", { x: L, y: T, width: iw, height: ih, fill: "transparent" });
+    function show(evt) {
+      var rect = svg.getBoundingClientRect(), px = (evt.clientX - rect.left) * (W / rect.width);
+      var i = Math.max(0, Math.min(n - 1, Math.floor((px - L) / step))), r = rows[i];
+      hair.setAttribute("x1", x(i)); hair.setAttribute("x2", x(i)); hair.setAttribute("opacity", 1);
+      tip.textContent = "";
+      tip.appendChild(el("b", { text: bucketLabel(r.label, range) }));
+      opts.series.forEach(function (s) { tip.appendChild(el("div", null, [el("span", null, [el("i", { style: "background:" + s.color }), s.name]), el("span", { text: fmt(r[s.key] || 0) })])); });
+      if (opts.kind === "stack") tip.appendChild(el("div", { style: "border-top:1px solid var(--line);margin-top:4px;padding-top:4px" }, [el("span", { text: "Total" }), el("span", { text: fmt(totals[i]) })]));
+      tip.style.display = "block";
+      var left = (x(i) / W) * rect.width + 12;
+      if (left + 190 > rect.width) left = (x(i) / W) * rect.width - 200;
+      tip.style.left = Math.max(0, left) + "px"; tip.style.top = "8px";
+    }
+    hit.addEventListener("pointermove", show);
+    hit.addEventListener("pointerleave", function () { tip.style.display = "none"; hair.setAttribute("opacity", 0); });
+    svg.appendChild(hit);
+    plot.appendChild(svg); plot.appendChild(tip);
+    var trs = rows.slice().reverse().map(function (r) { return el("tr", null, [td(bucketLabel(r.label, range))].concat(opts.series.map(function (s) { return td(fmt(r[s.key] || 0), "num"); }))); });
+    box.appendChild(el("details", null, [el("summary", { text: "Show as a table" }), table([range === "12m" ? "Month" : range === "12w" ? "Week" : "Day"].concat(opts.series.map(function (s) { return s.name; })), trs, { num: opts.series.map(function (s, k) { return k + 1; }) })]));
+    return box;
+  }
+  function drawTrends(holder) {
+    holder.textContent = "";
+    holder.appendChild(el("div", { cls: "card muted", text: "Loading graphs..." }));
+    return api(trendQuery()).then(function (d) {
+      var rows = d.buckets, u = d.unit || trendRange, per = u === "12m" ? "month" : u === "12w" ? "week" : "day";
+      var int = function (v) { return String(Math.round(v)); };
+      holder.textContent = "";
+      var pn = periodNote(d); if (pn) holder.appendChild(pn);
+      holder.appendChild(el("div", { cls: "charts" }, [
+        chart(rows, u, { title: "Members", sub: "Paying and on free trial, at the end of each " + per, kind: "line", integer: true, fmt: int,
+          series: [{ key: "paying", name: "Paying", color: SERIES[0] }, { key: "trialing", name: "On free trial", color: SERIES[1] }] }),
+        chart(rows, u, { title: "Estimated monthly revenue", sub: "From paying members' plans, at the end of each " + per, kind: "line", fmt: function (v) { return gbp(v); },
+          series: [{ key: "revenue", name: "Monthly revenue", color: ONE }] }),
+        chart(rows, u, { title: "Sign-ups and cancellations", sub: "New members and members who cancelled or lapsed, each " + per, kind: "bars", integer: true, fmt: int,
+          series: [{ key: "signups", name: "Sign-ups", color: SERIES[0] }, { key: "cancels", name: "Cancellations", color: SERIES[1] }] }),
+        chart(rows, u, { title: "Valuations and checks run", sub: "By members, each " + per + " (tests left out)", kind: "stack", integer: true, fmt: int,
+          series: [{ key: "valuations", name: "Instant Valuations", color: SERIES[0] }, { key: "checks", name: "HMO, commercial and renovation checks", color: SERIES[1] }, { key: "xrays", name: "Equity X-Ray requests", color: SERIES[2] }] }),
+        chart(rows, u, { title: "AI check cost", sub: "What the HMO, commercial and renovation checks cost us, each " + per, kind: "bars", fmt: function (v) { return gbp(v, 2); },
+          series: [{ key: "aiCost", name: "Cost", color: ONE }] }),
+      ]));
+      holder.appendChild(el("p", { cls: "muted", text: "Test accounts are left out. Plan and status changes are recorded from 4 December 2026; before that, the graphs work them out from each member's join date and, for cancelled members, the date of their last change. Revenue uses today's plan prices." }));
+    });
+  }
+  function trendsCard(title, draw) {
+    title = title || "How the business is going"; draw = draw || drawTrends;
+    var holder = el("div");
+    function redraw() { draw(holder).catch(function (e) { holder.textContent = ""; holder.appendChild(el("div", { cls: "card msg err", text: e.message })); }); }
+    var today = new Date().toISOString().slice(0, 10);
+    var fromIn = el("input", { type: "date", max: today, "aria-label": "From" }), toIn = el("input", { type: "date", max: today, "aria-label": "To" });
+    if (!trendFrom) { trendFrom = new Date(Date.now() - 89 * 86400000).toISOString().slice(0, 10); trendTo = today; }
+    fromIn.value = trendFrom; toIn.value = trendTo;
+    var apply = el("button", { cls: "btn", text: "Show" });
+    var customBox = el("div", { cls: "bar", style: "margin:0;display:" + (trendRange === "custom" ? "flex" : "none") }, [el("label", { style: "margin:0", text: "From" }), fromIn, el("label", { style: "margin:0", text: "to" }), toIn, apply]);
+    apply.addEventListener("click", function () {
+      if (!fromIn.value || !toIn.value) return;
+      trendFrom = fromIn.value; trendTo = toIn.value; trendRange = "custom"; redraw();
+    });
+    var seg = el("div", { cls: "seg" }, [["30d", "Last 30 days"], ["12w", "Last 12 weeks"], ["12m", "Last 12 months"], ["custom", "Custom"]].map(function (o) {
+      var b = el("button", { cls: o[0] === trendRange ? "on" : "", text: o[1] });
+      b.addEventListener("click", function () {
+        Array.prototype.forEach.call(seg.children, function (c) { c.classList.toggle("on", c === b); });
+        customBox.style.display = o[0] === "custom" ? "flex" : "none";
+        trendRange = o[0];
+        redraw();
+      });
+      return b;
+    }));
+    var wrap = el("div", null, [el("div", { cls: "bar", style: "margin:8px 0 12px" }, [el("h2", { text: title, style: "margin:0;font-size:16px;color:var(--deep)" }), seg, customBox]), holder]);
+    draw(holder).catch(function (e) { holder.textContent = ""; holder.appendChild(el("div", { cls: "card msg err", text: e.message })); });
+    return wrap;
   }
 
   // ---------- Overview ----------
@@ -184,11 +379,12 @@ label { display: block; font-size: 13px; color: var(--muted); margin-bottom: 4px
         tile(t.valuations, "Instant Valuations in " + monthName), tile(t.aiChecks, "HMO, commercial and renovation checks in " + monthName),
         tile(gbp(t.aiCostGbp, 2), "AI check cost in " + monthName), tile(t.xrays, "Equity X-Ray requests in " + monthName),
       ]));
+      sec.appendChild(trendsCard());
       var rows = Object.keys(m.byPlan).map(function (k) {
         var b = m.byPlan[k];
         return el("tr", null, [td(PLAN_NAMES[k] || k), td(String(b.active), "num"), td(String(b.trialing), "num"), td(String(b.off), "num")]);
       });
-      sec.appendChild(el("div", { cls: "card" }, [el("h2", { text: "Members by plan" }), table(["Plan", "Count active", "Count on trial", "Count cancelled"], rows),
+      sec.appendChild(el("div", { cls: "card" }, [el("h2", { text: "Members by plan" }), table(["Plan", "Active", "On trial", "Cancelled"], rows, { num: [1, 2, 3] }),
         el("p", { cls: "muted", text: "Test accounts (" + m.test + ") are left out of these numbers and the revenue. Revenue is an estimate from each member's plan and billing period; Stripe in GHL Payments has the real figures." })]));
       var vrows = d.recentValuations.map(function (v) {
         return el("tr", null, [td(when(v.t)), td([v.address, v.postcode].filter(Boolean).join(", ")), td(gbp(v.saleValue), "num"), td(v.memberName || v.member)]);
@@ -199,42 +395,118 @@ label { display: block; font-size: 13px; color: var(--muted); margin-bottom: 4px
 
   // ---------- Members ----------
   var members = [];
+  // Filters and sort are kept while you work, so they survive saving a member.
+  var mState = { q: "", plan: "", status: "", billing: "", pw: "", from: "", to: "", hideTest: false, sort: "joined", dir: -1 };
+  function usedVals(m) { var a = m.allowances || {}; return a.valuations ? (m.used.pd + m.used.ai) : m.used.pd; }
+  function statusKey(m) { return !m.active ? "3 " + m.status : /^trial/.test(m.status) ? "2 trial" : "1 active"; }
+  var SORTS = {
+    name: function (m) { return (m.name || m.email || "").toLowerCase(); },
+    plan: function (m) { return ["starter", "pro", "investor", "partner"].indexOf(m.plan); },
+    status: statusKey,
+    used: usedVals,
+    checks: function (m) { return m.used.ai; },
+    monthly: function (m) { return m.monthly || 0; },
+    joined: function (m) { return m.joined || ""; },
+  };
+  function filtered() {
+    var s = mState.q.trim().toLowerCase();
+    var rows = members.filter(function (m) {
+      if (s && (m.name + " " + m.email + " " + m.id + " " + (m.note || "")).toLowerCase().indexOf(s) < 0) return false;
+      if (mState.plan && m.plan !== mState.plan) return false;
+      var st = mState.status;
+      if (st === "on" && !(m.active && !/^trial/.test(m.status))) return false;
+      if (st === "trial" && !(m.active && /^trial/.test(m.status))) return false;
+      if (st === "off" && m.active) return false;
+      if (st === "test" && !m.test) return false;
+      if (mState.hideTest && m.test) return false;
+      if (mState.billing && (m.billing || "monthly") !== mState.billing) return false;
+      if (mState.pw === "yes" && !m.passwordSet) return false;
+      if (mState.pw === "no" && m.passwordSet) return false;
+      var j = String(m.joined || "").slice(0, 10);
+      if (mState.from && j < mState.from) return false;
+      if (mState.to && j > mState.to) return false;
+      return true;
+    });
+    var key = SORTS[mState.sort] || SORTS.joined, dir = mState.dir;
+    return rows.sort(function (a, b) { var x = key(a), y = key(b); return (x < y ? -1 : x > y ? 1 : 0) * dir || String(a.name).localeCompare(String(b.name)); });
+  }
+  function csvCell(v) {
+    var t = v == null ? "" : String(v);
+    if (/^[=+\-@\t\r]/.test(t)) t = "'" + t; // stops spreadsheets running a cell as a formula
+    return /[",\n]/.test(t) ? '"' + t.replace(/"/g, '""') + '"' : t;
+  }
+  function exportMembers(rows) {
+    var head = ["Member id", "Name", "Email", "Plan", "Status", "Test account", "Billing", "Monthly value (GBP)", "Joined", "Last change", "Password set", "Valuations used this month", "Valuation allowance", "HMO, commercial or renovation checks used", "Extra valuations this month", "Extra checks this month", "Extra X-Rays this month", "Note"];
+    var lines = [head.map(csvCell).join(",")].concat(rows.map(function (m) {
+      var a = m.allowances || {}, b = m.bonus || {};
+      return [m.id, m.name, m.email, PLAN_NAMES[m.plan] || m.plan, m.active ? (/^trial/.test(m.status) ? "trial" : "active") : m.status, m.test ? "yes" : "no", m.billing || "monthly", m.monthly, String(m.joined || "").slice(0, 10), String(m.updated || "").slice(0, 10), m.passwordSet ? "yes" : "no", usedVals(m), a.pd != null ? a.pd : "", m.used.ai, b.pd || 0, b.ai || 0, b.xray || 0, m.note || ""].map(csvCell).join(",");
+    }));
+    var blob = new Blob(["\ufeff" + lines.join("\r\n")], { type: "text/csv;charset=utf-8" });
+    var a = el("a", { href: URL.createObjectURL(blob), download: "vs-members-" + new Date().toISOString().slice(0, 10) + ".csv" });
+    document.body.appendChild(a); a.click(); setTimeout(function () { URL.revokeObjectURL(a.href); a.remove(); }, 1000);
+  }
+
   function loadMembers(sec) {
     return api("/admin/members").then(function (d) {
       members = d.members;
       sec.textContent = "";
-      var q = el("input", { type: "search", placeholder: "Search name, email or id", style: "min-width:260px" });
-      var planSel = el("select", null, [el("option", { value: "", text: "All plans" })].concat(["starter", "pro", "investor", "partner"].map(function (p) { return el("option", { value: p, text: PLAN_NAMES[p] }); })));
-      var stSel = el("select", null, [["", "Any status"], ["on", "Active"], ["trial", "On trial"], ["off", "Cancelled or off"], ["test", "Test accounts"]].map(function (o) { return el("option", { value: o[0], text: o[1] }); }));
+      function bind(e, k, evt) { e.value = mState[k]; e.addEventListener(evt || "input", function () { mState[k] = e.value; draw(); }); return e; }
+      function opts(list) { return list.map(function (o) { return el("option", { value: o[0], text: o[1] }); }); }
+      var q = bind(el("input", { type: "search", placeholder: "Search name, email, id or note", style: "min-width:240px" }), "q");
+      var planSel = bind(el("select", null, opts([["", "All plans"], ["starter", "Starter"], ["pro", "Pro"], ["investor", "Investor"], ["partner", "Partner"]])), "plan");
+      var stSel = bind(el("select", null, opts([["", "Any status"], ["on", "Active (paying)"], ["trial", "On trial"], ["off", "Cancelled or off"], ["test", "Test accounts only"]])), "status");
+      var billSel = bind(el("select", null, opts([["", "Any billing"], ["monthly", "Monthly"], ["annual", "Annual"]])), "billing");
+      var pwSel = bind(el("select", null, opts([["", "Password: any"], ["yes", "Password set"], ["no", "No password yet"]])), "pw");
+      var from = bind(el("input", { type: "date", title: "Joined from" }), "from");
+      var to = bind(el("input", { type: "date", title: "Joined to" }), "to");
+      var hide = el("input", { type: "checkbox" }); hide.checked = mState.hideTest; hide.addEventListener("input", function () { mState.hideTest = hide.checked; draw(); });
+      var sortSel = el("select", null, opts([["joined:-1", "Sort: newest first"], ["joined:1", "Sort: oldest first"], ["name:1", "Sort: name A to Z"], ["name:-1", "Sort: name Z to A"], ["plan:-1", "Sort: plan, highest first"], ["status:1", "Sort: status"], ["used:-1", "Sort: most valuations used"], ["monthly:-1", "Sort: highest monthly value"]]));
+      function syncSort() { sortSel.value = mState.sort + ":" + mState.dir; if (sortSel.selectedIndex < 0) sortSel.value = ""; }
+      sortSel.addEventListener("input", function () { var p = sortSel.value.split(":"); mState.sort = p[0]; mState.dir = Number(p[1]); draw(); });
+      var clear = el("button", { cls: "btn alt", text: "Clear filters", onclick: function () {
+        ["q", "plan", "status", "billing", "pw", "from", "to"].forEach(function (k) { mState[k] = ""; });
+        mState.hideTest = false; reopenList();
+      } });
+      var exportBtn = el("button", { cls: "btn alt", text: "Export CSV" });
       var addBtn = el("button", { cls: "btn olive", text: "Add a member", onclick: function () { openMember(null); } });
+      var count = el("span", { cls: "muted" });
       var list = el("div");
       var detail = el("div", { id: "memberDetail" });
+      var cols = [["Member", "name"], ["Plan", "plan"], ["Status", "status"], ["Used valuations", "used", "num"], ["Used HMO, commercial or renovation checks", "checks", "num"], ["Monthly value", "monthly", "num"], ["Joined", "joined"]];
       function draw() {
-        var s = q.value.trim().toLowerCase(), pl = planSel.value, st = stSel.value;
-        var rows = members.filter(function (m) {
-          if (s && (m.name + " " + m.email + " " + m.id).toLowerCase().indexOf(s) < 0) return false;
-          if (pl && m.plan !== pl) return false;
-          if (st === "on" && !(m.active && !/^trial/.test(m.status))) return false;
-          if (st === "trial" && !(m.active && /^trial/.test(m.status))) return false;
-          if (st === "off" && m.active) return false;
-          if (st === "test" && !m.test) return false;
-          return true;
-        }).map(function (m) {
+        var rows = filtered();
+        syncSort();
+        count.textContent = "Showing " + rows.length + " of " + members.length;
+        exportBtn.onclick = function () { exportMembers(rows); };
+        var thead = el("tr", null, cols.map(function (c) {
+          var on = mState.sort === c[1];
+          return el("th", { cls: (c[2] || "") + " sortable", title: "Sort by " + c[0].toLowerCase(), style: "cursor:pointer;user-select:none", onclick: function () {
+            if (mState.sort === c[1]) mState.dir = -mState.dir; else { mState.sort = c[1]; mState.dir = c[1] === "name" || c[1] === "status" ? 1 : -1; }
+            draw();
+          } }, [c[0] + (on ? (mState.dir > 0 ? " ▲" : " ▼") : "")]);
+        }));
+        var body = rows.map(function (m) {
           var a = m.allowances || { pd: 0, ai: 0 };
           return el("tr", { cls: "click", onclick: function () { openMember(m); } }, [
             td(el("div", null, [el("div", { text: m.name || "(no name)" }), el("div", { cls: "muted", text: m.email })])),
             td(PLAN_NAMES[m.plan] || m.plan), td(el("span", null, [statusPill(m), m.test ? " " : null, m.test ? el("span", { cls: "pill test", text: "test" }) : null])),
-            a.valuations ? td((m.used.pd + m.used.ai) + " of " + a.pd, "num") : td(m.used.pd + " of " + a.pd, "num"), a.valuations ? td(String(m.used.ai), "num") : td(m.used.ai + " of " + a.ai, "num"), td(day(m.joined)),
+            a.valuations ? td(usedVals(m) + " of " + a.pd, "num") : td(m.used.pd + " of " + a.pd, "num"), a.valuations ? td(String(m.used.ai), "num") : td(m.used.ai + " of " + a.ai, "num"),
+            td(m.monthly ? gbp(m.monthly, 2) : "", "num"), td(day(m.joined)),
           ]);
         });
+        if (!body.length) body = [el("tr", null, [el("td", { colspan: String(cols.length), cls: "muted", text: members.length ? "No members match." : "No members yet." })])];
         list.textContent = "";
-        list.appendChild(table(["Member", "Plan", "Status", "Used valuations", "Used HMO, commercial or renovation checks", "Joined"], rows, { empty: members.length ? "No members match." : "No members yet." }));
+        list.appendChild(el("div", { cls: "wrap" }, [el("table", null, [el("thead", null, [thead]), el("tbody", null, body)])]));
       }
-      [q, planSel, stSel].forEach(function (x) { x.addEventListener("input", draw); });
+      function reopenList() { loadMembers(sec); }
       sec.appendChild(detail);
-      sec.appendChild(el("div", { cls: "card" }, [el("h2", { text: "Members (" + members.length + ")" }), el("div", { cls: "bar" }, [q, planSel, stSel, addBtn]), list,
-        el("p", { cls: "muted", text: "Use this month counts reset on the 1st. Click a member to see more or make changes." })]));
+      sec.appendChild(el("div", { cls: "card" }, [el("h2", { text: "Members (" + members.length + ")" }),
+        el("div", { cls: "bar" }, [q, planSel, stSel, billSel, pwSel]),
+        el("div", { cls: "bar" }, [el("label", { style: "margin:0" }, ["Joined from"]), from, el("label", { style: "margin:0" }, ["to"]), to, el("label", { style: "margin:0;color:inherit" }, [hide, " Hide test accounts"]), clear]),
+        el("div", { cls: "bar" }, [sortSel, exportBtn, addBtn, count]), list,
+        el("p", { cls: "muted", text: "Click a column heading to sort by it, click again to reverse. Export CSV downloads the members shown, with your filters applied. Use this month counts reset on the 1st." })]));
       draw();
+      return null;
     });
   }
 
@@ -326,53 +598,123 @@ label { display: block; font-size: 13px; color: var(--muted); margin-bottom: 4px
   }
 
   // ---------- Valuations ----------
+  var vState = { q: "", month: "", kind: "", member: "", from: "", to: "", tests: false, sort: "t", dir: -1 };
   function loadValuations(sec) {
     return Promise.all([api("/admin/valuations"), api("/admin/history"), api("/admin/xray"), members.length ? Promise.resolve({ members: members }) : api("/admin/members")]).then(function (r) {
       var vals = r[0].items, checks = r[1].items, xrays = r[2].items;
       members = r[3].members;
-      var names = {};
-      members.forEach(function (m) { names[m.id] = m.name || m.email || m.id; });
+      var names = {}, testIds = {};
+      members.forEach(function (m) { names[m.id] = m.name || m.email || m.id; if (m.test) testIds[m.id] = 1; });
       var all = vals.map(function (v) {
-        return { t: v.t, kind: "Instant Valuation", member: v.member, place: [v.address, v.postcode].filter(Boolean).join(", "),
+        return { t: v.t, kind: "Instant Valuation", member: v.member, place: [v.address, v.postcode].filter(Boolean).join(", "), postcode: v.postcode || "",
           detail: [v.type ? v.type.replace(/_/g, " ") : "", v.beds != null ? v.beds + " bed" : "", v.sqft ? Number(v.sqft).toLocaleString("en-GB") + " sq ft" : ""].filter(Boolean).join(", "),
           result: gbp(v.saleValue) + (v.low && v.high ? " (" + gbp(v.low) + " to " + gbp(v.high) + ")" : "") + (v.refinanceValue ? ", refinance " + gbp(v.refinanceValue) : "") + (v.resaleValue ? ", resale " + gbp(v.resaleValue) : ""),
-          test: false };
+          value: v.saleValue || null, low: v.low, high: v.high, refinance: v.refinanceValue, resale: v.resaleValue, confidence: v.confidence || "",
+          test: !!testIds[v.member] };
       }).concat(checks.map(function (c) {
-        return { t: c.t, kind: TOOL_NAMES[c.tool] || c.tool, member: c.member || "", place: c.place, detail: c.detail, result: c.result, cost: c.cost && c.cost.gbp, test: !!c.test };
+        return { t: c.t, kind: TOOL_NAMES[c.tool] || c.tool, check: true, member: c.member || "", place: c.place, detail: c.detail, result: c.result, cost: c.cost && c.cost.gbp, confidence: c.confidence || "", test: !!c.test || !!testIds[c.member] };
       })).concat(xrays.map(function (x) {
-        return { t: x.t, kind: "Equity X-Ray request", member: x.member || "", place: [(x.property || {}).address, (x.property || {}).postcode].filter(Boolean).join(", ") || x.ref, detail: x.ref || "", result: "Request received", test: !!x.test };
-      })).sort(function (a, b) { return String(b.t).localeCompare(String(a.t)); });
+        return { t: x.t, kind: "Equity X-Ray request", member: x.member || "", place: [(x.property || {}).address, (x.property || {}).postcode].filter(Boolean).join(", ") || x.ref, detail: x.ref || "", result: "Request received", test: !!x.test || !!testIds[x.member] };
+      }));
 
       sec.textContent = "";
+      function bind(e, k) { if (e.type === "checkbox") e.checked = vState[k]; else e.value = vState[k]; e.addEventListener("input", function () { vState[k] = e.type === "checkbox" ? e.checked : e.value; draw(); }); return e; }
+      function opts(list) { return list.map(function (o) { return el("option", { value: o[0], text: o[1] }); }); }
       var months = {};
       all.forEach(function (x) { months[String(x.t).slice(0, 7)] = 1; });
-      var monthSel = el("select", null, [el("option", { value: "", text: "All months" })].concat(Object.keys(months).sort().reverse().map(function (k) {
-        return el("option", { value: k, text: new Date(k + "-01T00:00:00Z").toLocaleDateString("en-GB", { month: "long", year: "numeric", timeZone: "UTC" }) });
-      })));
-      var kindSel = el("select", null, [["", "Everything"], ["Instant Valuation", "Instant Valuations"], ["ai", "AI checks"], ["Equity X-Ray request", "Equity X-Ray requests"]].map(function (o) { return el("option", { value: o[0], text: o[1] }); }));
-      var memSel = el("select", null, [el("option", { value: "", text: "All members" })].concat(Object.keys(names).sort(function (a, b) { return names[a].localeCompare(names[b]); }).map(function (id) { return el("option", { value: id, text: names[id] }); })));
-      var testIn = el("input", { type: "checkbox" });
+      var q = bind(el("input", { type: "search", placeholder: "Search property, postcode, details or result", style: "min-width:280px" }), "q");
+      var monthSel = bind(el("select", null, opts([["", "All months"]].concat(Object.keys(months).sort().reverse().map(function (k) {
+        return [k, new Date(k + "-01T00:00:00Z").toLocaleDateString("en-GB", { month: "long", year: "numeric", timeZone: "UTC" })];
+      })))), "month");
+      var kindSel = bind(el("select", null, opts([["", "Everything"], ["Instant Valuation", "Instant Valuations"], ["checks", "HMO, commercial and renovation checks"], ["Equity X-Ray request", "Equity X-Ray requests"]])), "kind");
+      var memSel = bind(el("select", null, opts([["", "All members"]].concat(Object.keys(names).sort(function (a, b) { return names[a].localeCompare(names[b]); }).map(function (id) { return [id, names[id]]; })))), "member");
+      var from = bind(el("input", { type: "date", title: "From" }), "from");
+      var to = bind(el("input", { type: "date", title: "To" }), "to");
+      var testIn = bind(el("input", { type: "checkbox" }), "tests");
+      var sortSel = el("select", null, opts([["t:-1", "Sort: newest first"], ["t:1", "Sort: oldest first"], ["value:-1", "Sort: highest value"], ["value:1", "Sort: lowest value"], ["cost:-1", "Sort: highest cost"], ["member:1", "Sort: member A to Z"], ["kind:1", "Sort: type"]]));
+      sortSel.addEventListener("input", function () { var p = sortSel.value.split(":"); vState.sort = p[0]; vState.dir = Number(p[1]); draw(); });
+      var clear = el("button", { cls: "btn alt", text: "Clear filters", onclick: function () {
+        ["q", "month", "kind", "member", "from", "to"].forEach(function (k) { vState[k] = ""; }); vState.tests = false; loadValuations(sec);
+      } });
+      var exportBtn = el("button", { cls: "btn alt", text: "Export CSV" });
       var count = el("span", { cls: "muted" });
       var list = el("div");
-      function draw() {
+      var KEYS = {
+        t: function (x) { return x.t || ""; }, kind: function (x) { return x.kind; }, member: function (x) { return String(names[x.member] || x.member || "").toLowerCase(); },
+        place: function (x) { return String(x.place || "").toLowerCase(); }, value: function (x) { return x.value == null ? -1 : x.value; }, cost: function (x) { return x.cost == null ? -1 : x.cost; },
+      };
+      var cols = [["When", "t"], ["Type", "kind"], ["Member", "member"], ["Property", "place"], ["Details"], ["Result", "value"], ["Cost", "cost", "num"]];
+      function filtered() {
+        var s = vState.q.trim().toLowerCase();
         var rows = all.filter(function (x) {
-          if (monthSel.value && String(x.t).slice(0, 7) !== monthSel.value) return false;
-          if (kindSel.value === "ai" ? x.kind === "Instant Valuation" || x.kind === "Equity X-Ray request" : kindSel.value && x.kind !== kindSel.value) return false;
-          if (memSel.value && x.member !== memSel.value) return false;
-          if (!testIn.checked && x.test) return false;
+          if (s && [x.place, x.detail, x.result, x.postcode].join(" ").toLowerCase().indexOf(s) < 0) return false;
+          if (vState.month && String(x.t).slice(0, 7) !== vState.month) return false;
+          if (vState.kind === "checks" ? !x.check : vState.kind && x.kind !== vState.kind) return false;
+          if (vState.member && x.member !== vState.member) return false;
+          var d = String(x.t).slice(0, 10);
+          if (vState.from && d < vState.from) return false;
+          if (vState.to && d > vState.to) return false;
+          if (!vState.tests && x.test) return false;
           return true;
         });
-        count.textContent = rows.length + " shown";
-        list.textContent = "";
-        list.appendChild(table(["When", "Type", "Member", "Property", "Details", "Result", "Cost"], rows.slice(0, 500).map(function (x) {
-          return el("tr", null, [td(when(x.t)), td(el("span", null, [x.kind, x.test ? " " : null, x.test ? el("span", { cls: "pill test", text: "test" }) : null])), td(names[x.member] || x.member || ""), td(x.place || ""), td(x.detail || ""), td(x.result || ""), td(x.cost != null ? gbp(x.cost, 2) : "", "num")]);
-        }), { empty: "Nothing matches." }));
+        var key = KEYS[vState.sort] || KEYS.t, dir = vState.dir;
+        return rows.sort(function (a, b) { var p = key(a), q2 = key(b); return (p < q2 ? -1 : p > q2 ? 1 : 0) * dir || String(b.t).localeCompare(String(a.t)); });
       }
-      [monthSel, kindSel, memSel, testIn].forEach(function (x) { x.addEventListener("input", draw); });
+      function exportRows(rows) {
+        var head = ["Date and time (UK)", "Type", "Member", "Member id", "Property", "Details", "Value (GBP)", "Low (GBP)", "High (GBP)", "Refinance (GBP)", "Resale (GBP)", "Confidence", "Result", "AI cost (GBP)", "Test"];
+        var lines = [head.map(csvCell).join(",")].concat(rows.map(function (x) {
+          var t = new Date(x.t).toLocaleString("en-GB", { timeZone: "Europe/London", day: "2-digit", month: "2-digit", year: "numeric", hour: "2-digit", minute: "2-digit" }).replace(",", "");
+          return [t, x.kind, names[x.member] || "", x.member, x.place, x.detail, x.value, x.low, x.high, x.refinance, x.resale, x.confidence, x.result, x.cost, x.test ? "yes" : "no"].map(csvCell).join(",");
+        }));
+        var blob = new Blob(["﻿" + lines.join("\r\n")], { type: "text/csv;charset=utf-8" });
+        var a = el("a", { href: URL.createObjectURL(blob), download: "vs-valuations-" + new Date().toISOString().slice(0, 10) + ".csv" });
+        document.body.appendChild(a); a.click(); setTimeout(function () { URL.revokeObjectURL(a.href); a.remove(); }, 1000);
+      }
+      function draw() {
+        var rows = filtered();
+        sortSel.value = vState.sort + ":" + vState.dir; if (sortSel.selectedIndex < 0) sortSel.value = "";
+        count.textContent = "Showing " + rows.length + " of " + all.length + (rows.length > 500 ? " (first 500 on screen, all in the export)" : "");
+        exportBtn.onclick = function () { exportRows(rows); };
+        var thead = el("tr", null, cols.map(function (c) {
+          if (!c[1]) return el("th", { text: c[0] });
+          var on = vState.sort === c[1];
+          return el("th", { cls: c[2] || "", title: "Sort by " + c[0].toLowerCase(), style: "cursor:pointer;user-select:none", onclick: function () {
+            if (vState.sort === c[1]) vState.dir = -vState.dir; else { vState.sort = c[1]; vState.dir = c[1] === "member" || c[1] === "kind" || c[1] === "place" ? 1 : -1; }
+            draw();
+          } }, [c[0] + (on ? (vState.dir > 0 ? " ▲" : " ▼") : "")]);
+        }));
+        var body = rows.slice(0, 500).map(function (x) {
+          return el("tr", null, [td(when(x.t)), td(el("span", null, [x.kind, x.test ? " " : null, x.test ? el("span", { cls: "pill test", text: "test" }) : null])), td(names[x.member] || x.member || ""), td(x.place || ""), td(x.detail || ""), td(x.result || ""), td(x.cost != null ? gbp(x.cost, 2) : "", "num")]);
+        });
+        if (!body.length) body = [el("tr", null, [el("td", { colspan: String(cols.length), cls: "muted", text: "Nothing matches." })])];
+        list.textContent = "";
+        list.appendChild(el("div", { cls: "wrap" }, [el("table", null, [el("thead", null, [thead]), el("tbody", null, body)])]));
+      }
       sec.appendChild(el("div", { cls: "card" }, [el("h2", { text: "Valuations and checks run" }),
-        el("div", { cls: "bar" }, [monthSel, kindSel, memSel, el("label", { style: "margin:0;color:inherit" }, [testIn, " Show tests"]), count]), list,
-        el("p", { cls: "muted", text: "Instant Valuations are listed in full from today. Earlier ones come from each member's last 50. Cost is the AI cost of each check. X-Ray files and the full request are on the X-Ray requests page." })]));
+        el("div", { cls: "bar" }, [q, kindSel, memSel, monthSel]),
+        el("div", { cls: "bar" }, [el("label", { style: "margin:0" }, ["From"]), from, el("label", { style: "margin:0" }, ["to"]), to, el("label", { style: "margin:0;color:inherit" }, [testIn, " Show tests"]), clear]),
+        el("div", { cls: "bar" }, [sortSel, exportBtn, count]), list,
+        el("p", { cls: "muted", text: "Click a column heading to sort by it, click again to reverse. Export CSV downloads everything shown, with your filters applied. Instant Valuations are listed in full from 3 December; earlier ones come from each member's last 50. Cost is the AI cost of each check. Valuations by test accounts are marked test." })]));
       draw();
+    });
+  }
+
+  function drawPlanTrends(holder) {
+    holder.textContent = "";
+    holder.appendChild(el("div", { cls: "card muted", text: "Loading graphs..." }));
+    return api(trendQuery()).then(function (d) {
+      var rows = d.buckets, u = d.unit || trendRange, per = u === "12m" ? "month" : u === "12w" ? "week" : "day";
+      var int = function (v) { return String(Math.round(v)); };
+      var keys = ["starter", "pro", "investor", "partner"];
+      function ser(prefix) { return keys.map(function (k, i) { return { key: prefix + k, name: PLAN_NAMES[k], color: SERIES[i] }; }); }
+      holder.textContent = "";
+      var pn = periodNote(d); if (pn) holder.appendChild(pn);
+      holder.appendChild(el("div", { cls: "charts" }, [
+        chart(rows, u, { title: "Paying members by plan", sub: "At the end of each " + per, kind: "stack", integer: true, fmt: int, series: ser("plan_") }),
+        chart(rows, u, { title: "Estimated monthly revenue by plan", sub: "At the end of each " + per + ", annual plans counted as a twelfth", kind: "stack", fmt: function (v) { return gbp(v); }, series: ser("rev_") }),
+        chart(rows, u, { title: "Free trials by plan", sub: "Members on a free trial at the end of each " + per, kind: "stack", integer: true, fmt: int, series: ser("trial_") }),
+      ]));
+      holder.appendChild(el("p", { cls: "muted", text: "Test accounts are left out. Plan changes are recorded from 4 December 2026; before that, each member is counted on the plan they are on now. Revenue uses today's plan prices." }));
     });
   }
 
@@ -386,8 +728,9 @@ label { display: block; font-size: 13px; color: var(--muted); margin-bottom: 4px
         return el("tr", null, [td(p.name), td(p.monthly ? gbp(p.monthly) : "Free", "num"), td(p.annual ? gbp(p.annual) : "", "num"), td(String(p.pd), "num"), r[0].shared ? null : td(String(p.ai), "num"), td(String(p.xray), "num"), td(p.id === "trial" ? "" : String(n), "num")]);
       });
       sec.appendChild(el("div", { cls: "card" }, [el("h2", { text: "Plans and allowances" }),
-        table(["Plan", "Monthly", "Annual", "Valuations a month" + (r[0].shared ? " (any tool)" : ""), r[0].shared ? null : "AI checks a month", "X-Rays a month", "Count paying"].filter(Boolean), rows),
+        table(["Plan", "Monthly", "Annual", "Valuations a month" + (r[0].shared ? " (any tool)" : ""), r[0].shared ? null : "AI checks a month", "X-Rays a month", "Paying now"].filter(Boolean), rows, { num: r[0].shared ? [1, 2, 3, 4, 5] : [1, 2, 3, 4, 5, 6] }),
         el("p", { cls: "muted", text: "Prices include VAT. The free trial is 7 days on Starter. Allowances reset on the 1st of each month." + (r[0].shared ? " One valuations allowance covers Instant Valuations and the HMO, commercial and renovation checks." : "") + " Prices are charged by Stripe through GHL, so a price change is made there (and here, so the revenue estimate matches). To give one member more this month, use Extra allowance on their page in Members." })]));
+      sec.appendChild(trendsCard("Plans over time", drawPlanTrends));
     });
   }
 
@@ -443,12 +786,83 @@ label { display: block; font-size: 13px; color: var(--muted); margin-bottom: 4px
     });
   }
 
+  // ---------- Admin users ----------
+  function loadAdmins(sec) {
+    return api("/admin/users").then(function (d) {
+      sec.textContent = "";
+      var linkBox = el("div");
+      function showLink(email, link) {
+        linkBox.textContent = "";
+        var inp = el("input", { readonly: "readonly", style: "width:100%" }); inp.value = link;
+        var copy = el("button", { cls: "btn", text: "Copy link" });
+        copy.addEventListener("click", function () {
+          inp.select();
+          var done = function () { copy.textContent = "Copied"; };
+          if (navigator.clipboard) navigator.clipboard.writeText(link).then(done, function () { document.execCommand("copy"); done(); }); else { document.execCommand("copy"); done(); }
+        });
+        linkBox.appendChild(el("div", { cls: "card", style: "border-color:var(--olive)" }, [
+          el("h3", { text: "Password link for " + email }),
+          el("p", { cls: "muted", text: "Send this link to them yourself (or open it if it's for you). It works once and lasts 7 days. Anyone with the link can set the password, so only send it to that person." }),
+          inp, el("div", { cls: "actions" }, [copy])]));
+      }
+      var rows = d.users.map(function (u) {
+        var again = el("button", { cls: "btn alt", text: u.passwordSet ? "Password reset link" : "New set-up link" });
+        again.addEventListener("click", function () { api("/admin/users/link", { email: u.email }).then(function (r) { showLink(u.email, r.link); }).catch(function (e) { alert(e.message); }); });
+        var rm = el("button", { cls: "btn alt", text: "Remove" });
+        if (u.email === d.me) rm.disabled = true;
+        rm.addEventListener("click", function () {
+          if (!confirm("Remove " + u.email + "? They will be signed out and can't sign in again.")) return;
+          api("/admin/users/remove", { email: u.email }).then(function () { load("admins", true); }).catch(function (e) { alert(e.message); });
+        });
+        return el("tr", null, [td(u.name || ""), td(u.email + (u.email === d.me ? " (you)" : "")), td(u.passwordSet ? "Set" : "Not yet"), td(u.last ? when(u.last) : "Never"), td(el("div", { cls: "bar", style: "margin:0" }, [again, rm]))]);
+      });
+      var nm = el("input", { placeholder: "Name", maxlength: "80" }), em = el("input", { type: "email", placeholder: "Email address", style: "min-width:260px" });
+      var add = el("button", { cls: "btn olive", text: "Add admin user" }), msg = el("div", { cls: "msg err" });
+      add.addEventListener("click", function () {
+        msg.textContent = "";
+        api("/admin/users", { email: em.value, name: nm.value }).then(function (r) {
+          cache.admins = false; return loadAdmins(sec).then(function () { var lb = sec.querySelector("[data-linkbox]"); if (lb) lb.__show(r.user.email, r.link); });
+        }).catch(function (e) { msg.textContent = e.message; });
+      });
+      linkBox.setAttribute("data-linkbox", "1"); linkBox.__show = showLink;
+      sec.appendChild(el("div", { cls: "card" }, [el("h2", { text: "Admin users" }),
+        el("p", { cls: "muted", text: "People who can sign in to this dashboard with their email and password. Add someone, then send them the link so they can choose a password. The admin passcode still works as a backup." }),
+        el("div", { cls: "bar" }, [nm, em, add]), msg,
+        table(["Name", "Email", "Password", "Last signed in", ""], rows, { empty: "No admin users yet. Add yourself first." })]));
+      sec.appendChild(linkBox);
+    });
+  }
+
   // ---------- Start ----------
   function start() {
     $("login").classList.add("hide"); $("tabs").classList.remove("hide"); $("who").classList.remove("hide");
+    $("meName").textContent = meEmail ? meEmail + "  " : "";
     var h = (location.hash || "").slice(1);
-    show(["overview", "members", "valuations", "plans", "content"].indexOf(h) >= 0 ? h : "overview");
+    show(TABS.indexOf(h) >= 0 ? h : "overview");
   }
+  function signedIn(r) {
+    key = r.token; meEmail = r.user.email;
+    try { localStorage.setItem(TOK, JSON.stringify({ token: r.token, email: r.user.email, exp: Date.now() + 11.5 * 3600 * 1000 })); } catch (e) {}
+    $("lpw").value = ""; $("spw").value = ""; $("spw2").value = "";
+    try { history.replaceState(null, "", "#overview"); } catch (e) {}
+    start();
+  }
+  function post(path, body) {
+    return fetch(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }).then(function (r) {
+      return r.json().catch(function () { return {}; }).then(function (d) { if (!r.ok) throw new Error(d.error || ("Error " + r.status)); return d; });
+    });
+  }
+  function form(which) {
+    ["emailForm", "loginForm", "setForm"].forEach(function (f) { $(f).classList.toggle("hide", f !== which); });
+    $("loginMsg").textContent = "";
+  }
+  $("usePass").addEventListener("click", function (e) { e.preventDefault(); form("loginForm"); });
+  $("useEmail").addEventListener("click", function (e) { e.preventDefault(); form("emailForm"); });
+  $("emailForm").addEventListener("submit", function (e) {
+    e.preventDefault();
+    $("loginMsg").textContent = "";
+    post("/admin/login", { email: $("lemail").value, password: $("lpw").value }).then(signedIn).catch(function (err) { $("loginMsg").textContent = err.message; });
+  });
   $("loginForm").addEventListener("submit", function (e) {
     e.preventDefault();
     key = $("pass").value.trim();
@@ -459,10 +873,24 @@ label { display: block; font-size: 13px; color: var(--muted); margin-bottom: 4px
       start();
     }).catch(function (err) { if (key) $("loginMsg").textContent = err.message; });
   });
+  var setCode = ((location.hash || "").match(/^#set=([a-f0-9]{48})$/) || [])[1];
+  $("setForm").addEventListener("submit", function (e) {
+    e.preventDefault();
+    if ($("spw").value !== $("spw2").value) { $("loginMsg").textContent = "The two passwords don't match."; return; }
+    $("loginMsg").textContent = "";
+    post("/admin/setpw", { code: setCode, password: $("spw").value }).then(signedIn).catch(function (err) { $("loginMsg").textContent = err.message; });
+  });
+  if (setCode) {
+    key = ""; form("setForm");
+    $("setIntro").textContent = "Checking your link...";
+    post("/admin/setpw", { code: setCode, check: true }).then(function (r) {
+      $("setIntro").textContent = (r.setup ? "Choose a password for " : "Choose a new password for ") + r.email + ".";
+    }).catch(function (err) { form("emailForm"); $("loginMsg").textContent = err.message + " Ask another admin for a new link."; });
+  }
   Array.prototype.forEach.call(document.querySelectorAll("#tabs button"), function (b) { b.addEventListener("click", function () { show(b.getAttribute("data-tab")); }); });
   $("refresh").addEventListener("click", function () { cache = {}; load(current, true); });
   $("logout").addEventListener("click", function () { signOut(""); });
-  if (key) start();
+  if (key && !setCode) start();
 })();
 </script>
 </body>

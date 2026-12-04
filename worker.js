@@ -93,7 +93,12 @@ export default {
       if (!originOk) return json({ error: "This website is not allowed to send X-Ray requests." }, 403, cors);
       return handleXray(request, env, url, cors);
     }
-    if (request.method === "GET" && (url.pathname === "/avm-test" || url.pathname === "/avm-test/summary" || url.pathname === "/avm-test/repeat" || url.pathname === "/avm-test/vs-pd" || url.pathname === "/avm-test/h2h" || url.pathname === "/avm-test/db")) {
+    if (request.method === "GET" && url.pathname === "/avm-stats") {
+      // Read-only aggregate numbers for the daily report (no member data). Stays on after AVM_TEST_OPEN goes.
+      if (!env.USAGE) return json({ error: "Not found" }, 404, cors);
+      return json(await avmStats(env, url.searchParams.get("fresh") === "1"), 200, cors);
+    }
+    if (request.method === "GET" && (url.pathname === "/avm-test" || url.pathname === "/avm-test/summary" || url.pathname === "/avm-test/repeat" || url.pathname === "/avm-test/vs-pd" || url.pathname === "/avm-test/h2h" || url.pathname === "/avm-test/db" || url.pathname === "/avm-test/national" || url.pathname === "/avm-test/live")) {
       if (env.AVM_TEST_OPEN !== "1" || !env.USAGE) return json({ error: "Not found" }, 404, cors);
       return handleAvmTest(env, url, cors);
     }
@@ -186,6 +191,11 @@ export default {
       if (useTopup) await refundTopup(env, who.id, "pd").catch(() => {});
       return json({ error: "The live check could not finish. Please try again in a moment." }, 502, cors);
     }
+  },
+
+  // Cron (every 10 minutes): builds our own sales database for areas members have valued.
+  async scheduled(event, env, ctx) {
+    if (env.USAGE) ctx.waitUntil(avmDbCron(env).catch((e) => console.error("db cron failed", e && e.message)));
   },
 };
 
@@ -939,11 +949,20 @@ async function handleAdmin(request, env, url, cors) {
   const failKey = `adminfail:${ip}`;
   const fails = parseInt((await env.USAGE.get(failKey)) || "0", 10);
   if (fails >= 10) return json({ error: "Too many wrong passcodes. Please try again in an hour." }, 429, cors);
+  // Email and password sign-in for admin users (no passcode needed for these two).
+  if (request.method === "POST" && (url.pathname === "/admin/login" || url.pathname === "/admin/setpw")) {
+    return adminUserAuth(request, env, url, cors, ip);
+  }
   const auth = (request.headers.get("Authorization") || "").replace(/^Bearer\s+/i, "");
-  if (!sameKey(auth, env.ADMIN_KEY)) {
+  let adminWho = null;
+  if (auth.startsWith("adm.")) {
+    adminWho = await verifyAdminToken(env, auth);
+    if (!adminWho) return json({ error: "Your sign-in has expired. Please sign in again.", signin: true }, 401, cors);
+  } else if (!sameKey(auth, env.ADMIN_KEY)) {
     await env.USAGE.put(failKey, String(fails + 1), { expirationTtl: 3600 });
     return json({ error: "Wrong passcode." }, 401, cors);
-  }
+  } else adminWho = { passcode: true };
+  if (url.pathname.startsWith("/admin/users")) return adminUsersRoute(request, env, url, cors, adminWho);
   if (request.method === "GET" && url.pathname === "/admin/history") {
     const items = [];
     let cursor;
@@ -1391,6 +1410,55 @@ async function sha(s) {
   return [...new Uint8Array(h)].map((b) => b.toString(16).padStart(2, "0")).join("").slice(0, 32);
 }
 
+// PropertyData credits used, counted per successful call (most endpoints cost 1 credit; a few cost more).
+// Approximate under heavy parallel use (read then write), fine for the daily report.
+const PD_CREDITS = { "valuation-sale": 1, "prices-per-sqf": 1, "sold-prices": 1, "sold-prices-per-sqf": 1, "growth": 1, "demand": 1, "sourced-properties": 1, "property": 20, "title": 6 };
+async function pdCount(env, path) {
+  try {
+    const now = new Date().toISOString(), n = PD_CREDITS[path] || 1;
+    for (const [k, ttl] of [["pdcred:day:" + now.slice(0, 10), 60 * 60 * 24 * 40], ["pdcred:month:" + now.slice(0, 7), 60 * 60 * 24 * 400]]) {
+      const v = parseInt((await env.USAGE.get(k)) || "0", 10);
+      await env.USAGE.put(k, String(v + n), { expirationTtl: ttl });
+    }
+  } catch (e) {}
+}
+export function avmForwardStats(rows) {
+  const med = (xs) => { const a = xs.filter((x) => typeof x === "number").map(Math.abs).sort((p, q) => p - q); return a.length ? { n: a.length, medianAbsError: Math.round(a[Math.floor(a.length / 2)] * 1000) / 10 } : { n: 0, medianAbsError: null }; };
+  const done = rows.filter((r) => Number(r.soldPrice) > 0);
+  const err = (k) => done.map((r) => (Number(r[k]) > 0 ? Number(r[k]) / Number(r.soldPrice) - 1 : null));
+  return { tracked: rows.length, completedMatched: done.length, ours: med(err("ours")), oursWithAsking: med(err("oursWithAsking")), propertyData: med(err("propertyData")), hometrack: med(err("hometrack")) };
+}
+async function avmStats(env, fresh) {
+  if (!fresh) { const hit = await env.USAGE.get("avmstats:cache"); if (hit) { try { return { ...JSON.parse(hit), cached: true }; } catch (e) {} } }
+  const all = async (prefix) => {
+    const out = []; let cursor;
+    do {
+      const page = await env.USAGE.list({ prefix, cursor, limit: 1000 });
+      const vals = await Promise.all(page.keys.map((k) => env.USAGE.get(k.name)));
+      for (const v of vals) { try { out.push(JSON.parse(v)); } catch (e) {} }
+      cursor = page.list_complete ? null : page.cursor;
+    } while (cursor);
+    return out;
+  };
+  const len = (v) => (Array.isArray(v) ? v.length : v && Array.isArray(v.rows) ? v.rows.length : v && Array.isArray(v.list) ? v.list.length : 0);
+  const sumOf = (vals) => ({ areas: vals.length, rows: vals.reduce((t, v) => t + len(v), 0) });
+  const [lr, train, fwd, live] = await Promise.all(["avmlr:", "avmtrain:", "avmfwd:", "avmlive:"].map(all));
+  const q = JSON.parse((await env.USAGE.get(AVM_DBQ)) || "null");
+  const model = JSON.parse((await env.USAGE.get("avmnat:model")) || "null");
+  const now = new Date().toISOString();
+  const out = {
+    at: now,
+    counts: { sales: sumOf(lr), training: sumOf(train), soldStcTracked: sumOf(fwd), liveTest: live.length },
+    status: { queue: q ? { left: q.list.length, day: q.day, doneToday: q.doneToday } : null, trainedAreas: train.length, forwardAreas: fwd.length, model: model ? { savedAt: model.savedAt || null, cv: model.cv || null } : null },
+    backtest: JSON.parse((await env.USAGE.get("avmstats:backtest")) || "null"),
+    fit: JSON.parse((await env.USAGE.get("avmstats:fit")) || "null"),
+    forwardTest: avmForwardStats(live),
+    propertyDataCredits: { today: parseInt((await env.USAGE.get("pdcred:day:" + now.slice(0, 10))) || "0", 10), thisMonth: parseInt((await env.USAGE.get("pdcred:month:" + now.slice(0, 7))) || "0", 10), countedSince: "2026-12-04" },
+  };
+  await env.USAGE.put("avmstats:cache", JSON.stringify(out), { expirationTtl: 1800 });
+  return out;
+}
+
 // One PropertyData call. Waits once on a short throttle, otherwise gives a plain message.
 async function pdGet(env, path, params) {
   if (!env.PROPERTYDATA_API_KEY) throw new PdError("Valuations are not set up yet.", 503);
@@ -1399,7 +1467,7 @@ async function pdGet(env, path, params) {
     const res = await fetch(`${PD_BASE}/${path}?${q}`, { headers: { "X-API-Key": env.PROPERTYDATA_API_KEY, Accept: "application/json" } });
     let data = null;
     try { data = await res.json(); } catch (e) {}
-    if (res.ok && data && data.status === "success") return data;
+    if (res.ok && data && data.status === "success") { await pdCount(env, path); return data; }
     const code = (data && data.code) || String(res.status);
     console.error("propertydata error", path, res.status, code, data && data.message);
     if ((code === "X14" || code === "X20" || res.status === 429) && attempt === 0) {
@@ -1666,6 +1734,7 @@ async function handlePd(request, env, url, cors) {
       const low = round(v.estimate - v.margin), high = round(v.estimate + v.margin);
       const out = {
         postcode: pc, address, details: p, askingPrice,
+        conditionSource: ["photos", "screenshots", "member"].includes(String(b.conditionSource || "")) ? String(b.conditionSource) : null,
         saleValue: round(v.estimate), low, high, confidence: v.confidence,
         // Lender-style figure: the lower end of the range.
         refinanceValue: low,
@@ -1689,6 +1758,7 @@ async function handlePd(request, env, url, cors) {
           }
         } catch (e) { console.error("avm failed", e && e.message); }
       }
+      avmGdvFloor(out);
       if (!repeat) {
         const item = { key: cacheKey, at: new Date().toISOString(), postcode: pc, address, saleValue: out.saleValue, refinanceValue: out.refinanceValue, low, high };
         await env.USAGE.put("pdrecent:" + id, JSON.stringify([item, ...recent.filter((r) => r.key !== cacheKey)].slice(0, 50)));
@@ -1943,10 +2013,14 @@ export function avmValue(input) {
   const lv = ["low", "medium", "high"];
   const byWidth = (lo, hi, mid) => { const hw = (hi - lo) / 2 / mid; return hw <= 0.05 ? "high" : hw <= 0.1 ? "medium" : "low"; };
   const cap = (c) => lv[Math.min(lv.indexOf(c), lv.indexOf(confidence))];
+  const down = (c) => lv[Math.max(0, lv.indexOf(c) - 1)];
+  let refiOwn = byWidth(gdvLow, gdvHigh, gdv);
+  if (gdvEvidence < 3) refiOwn = down(refiOwn);
+  const resaleOwn = mkt.listings >= 5 ? refiOwn : down(refiOwn);
   let refinanceConfidence = cap(byWidth(gdvLow, gdvHigh, gdv));
-  if (gdvEvidence < 3) refinanceConfidence = lv[Math.max(0, lv.indexOf(refinanceConfidence) - 1)];
+  if (gdvEvidence < 3) refinanceConfidence = down(refinanceConfidence);
   // Same evidence as the GDV, one level lower when there are too few similar homes for sale to read demand.
-  const resaleConfidence = mkt.listings >= 5 ? refinanceConfidence : lv[Math.max(0, lv.indexOf(refinanceConfidence) - 1)];
+  const resaleConfidence = mkt.listings >= 5 ? refinanceConfidence : down(refinanceConfidence);
   const topComps = [...comps].sort((a, b) => b.w - a.w).slice(0, 8)
     .map((c) => ({ address: c.address || null, date: c.date, price: c.price, sqft: c.sqf, type: c.t, miles: c.miles }));
 
@@ -1967,6 +2041,8 @@ export function avmValue(input) {
     evidence: {
       comparables: comps.length,
       effective: Math.round(nEff * 10) / 10,
+      spread: Math.round(spread * 1000) / 1000,
+      refiOwn, resaleOwn,
       gdvSales12m: gdvEvidence,
       gdvLimited: gdvEvidence < 3,
       mixedTypes: mixed,
@@ -2100,7 +2176,7 @@ export function avmValueV2(input) {
     ok: true,
     value: avmRound(value),
     parts: {
-      psfValue: avmRound(psfValue), priceValue: avmRound(priceValue), lastValue: avmRound(lastValue),
+      psfValue: avmRound(psfValue), priceValue: avmRound(priceValue), lastValue: avmRound(lastValue), compValue: avmRound(compValue),
       lastWeight, lastYears: lastYears === null ? null : Math.round(lastYears * 10) / 10,
       floorArea: fa, comparables: comps.length, likeForLike: likeSet.length, mixedTypes: mixed, street,
     },
@@ -2196,6 +2272,7 @@ export function avmMergeSold(pdRows, lrRows) {
 }
 
 const EPC_STEP = 45; // about 15 KV writes per area in total (one per step)
+const AVM_LR_CHUNK = 20;
 async function avmDbStep(env, pc) {
   const pcKey = pc.replace(" ", "");
   const done = await env.USAGE.get("avmlr:" + pcKey);
@@ -2210,9 +2287,11 @@ async function avmDbStep(env, pc) {
     st = { postcodes: [...pcs], sales: null, epcTodo: [...pcs], homes: [], certTodo: [], log: [] };
   }
   if (!st.sales) {
-    const sales = [];
-    for (let i = 0; i < st.postcodes.length; i += 60) {
-      const list = st.postcodes.slice(i, i + 60).map((p) => `"${p}"`).join(" ");
+    // A few postcodes per call keeps each request inside the free plan's CPU limit.
+    const sales = st.salesPart || [];
+    const from = st.salesDone || 0;
+    for (let i = from; i < Math.min(st.postcodes.length, from + AVM_LR_CHUNK); i += AVM_LR_CHUNK) {
+      const list = st.postcodes.slice(i, i + AVM_LR_CHUNK).map((p) => `"${p}"`).join(" ");
       const q = `PREFIX lrppi: <http://landregistry.data.gov.uk/def/ppi/>
 PREFIX lrcommon: <http://landregistry.data.gov.uk/def/common/>
 PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
@@ -2229,6 +2308,13 @@ SELECT ?pc ?paon ?saon ?street ?amount ?date ?ptype ?cat WHERE {
       const d = await r.json();
       sales.push(...lrParseBindings(d.results && d.results.bindings));
     }
+    st.salesDone = Math.min(st.postcodes.length, from + AVM_LR_CHUNK);
+    if (st.salesDone < st.postcodes.length) {
+      st.salesPart = sales;
+      await save();
+      return { step: "sales", sales: sales.length, postcodesLeft: st.postcodes.length - st.salesDone };
+    }
+    delete st.salesPart;
     st.sales = sales;
     // Only look up certificates in postcodes that had a sale.
     const withSales = new Set(sales.map((t) => t.postcode));
@@ -2309,7 +2395,8 @@ export function avmBacktest(sold, area, opts = {}) {
       if (!w.ok) { rows.push({ date: t.date, type: avmType(t.type), price: Number(t.price), skipped: w.reason }); continue; }
       // The confidence label members would see comes from the v1 spread (avmApplyV2 keeps it).
       const v1 = avmValue({ subject: { type: avmType(t.type), sqft: Number(t.sqf), exclude: t.address }, sold, asOf: t.date, growthRate, condition: 3 });
-      rows.push({ date: t.date, type: avmType(t.type), sqft: Number(t.sqf), price: Number(t.price), asIs: w.value, error: Math.round((w.value / Number(t.price) - 1) * 1000) / 1000, floorAdjusted: w.parts.floorArea.adjusted, source: t.source === "lr" ? "lr" : "pd", confidence: v1.ok ? v1.confidence : "low" });
+      rows.push({ date: t.date, type: avmType(t.type), sqft: Number(t.sqf), price: Number(t.price), asIs: w.value, error: Math.round((w.value / Number(t.price) - 1) * 1000) / 1000, floorAdjusted: w.parts.floorArea.adjusted, source: t.source === "lr" ? "lr" : "pd", confidence: avmConfidenceV2(avmConfFeatures(w, v1), avmType(t.type)), oldConfidence: v1.ok ? v1.confidence : "low",
+        feat: avmConfFeatures(w, v1) });
       continue;
     }
     const v = avmValue({ subject: { type: avmType(t.type), sqft: Number(t.sqf), exclude: t.address }, sold, asOf: t.date, growthRate, condition: 3, calibration: opts.calibration, beta: opts.beta, dist: opts.dist, recency: opts.recency });
@@ -2326,6 +2413,32 @@ export function avmBacktest(sold, area, opts = {}) {
     });
   }
   return { growthRate, rows, summary: avmSummary(rows) };
+}
+
+// Confidence label (retuned 4 Dec 2026 on 3,686 back-test sales in 25 areas, value today):
+// High (34% of sales): typical error 8.6%, 56% within 10%, 73% within 15%.
+// Medium (48%): 11.4%, 45% within 10%. Low (17%): 15.3%, 36% within 10%.
+// Same ordering in both halves of the areas. Comparable price spread is the strongest sign;
+// a corrected floor area, mixed property types and detached houses with a wide spread are weakest.
+export function avmConfidenceV2(f, type) {
+  if (!f) return "low";
+  if (f.floorAdj || f.mixed || !(f.spread >= 0) || f.spread > 0.35 || (type === "detached_house" && f.spread > 0.25)) return "low";
+  if (f.spread <= 0.22 && f.nEff >= 30 && type !== "detached_house") return "high";
+  return "medium";
+}
+
+// What the confidence label is judged on (tuned against the back-test, 4 Dec 2026).
+export function avmConfFeatures(w, v1) {
+  const p = (w && w.parts) || {};
+  const ev = (v1 && v1.ok && v1.evidence) || {};
+  const r3 = (x) => (x === null || x === undefined || !isFinite(x) ? null : Math.round(x * 1000) / 1000);
+  return {
+    nEff: r3(ev.effective), spread: r3(ev.spread), comps: p.comparables || 0, like: p.likeForLike || 0,
+    psfVsPrice: p.priceValue && p.psfValue ? r3(Math.log(p.psfValue / p.priceValue)) : null,
+    floorAdj: !!(p.floorArea && p.floorArea.adjusted), mixed: !!p.mixedTypes,
+    v1v2: v1 && v1.ok && w && w.value ? r3(Math.log(w.value / v1.asIsValue)) : null,
+    lastWeight: p.lastWeight || 0, lastVsComp: p.lastValue && p.compValue ? r3(Math.log(p.lastValue / p.compValue)) : null,
+  };
 }
 
 export function avmSummary(rows) {
@@ -2411,21 +2524,359 @@ async function avmSold(env, pc) {
   if (hit) { try { return JSON.parse(hit); } catch (e) {} }
   const d = await pdGet(env, "sold-prices-per-sqf", { postcode: pc, points: env.AVM_POINTS || "100" });
   const rows = ((d.data && d.data.raw_data) || []).map((r) => ({ date: r.date, address: r.address, price: r.price, sqf: r.sqf, type: r.type, distance: r.distance, bedrooms: r.bedrooms, class: r.class, tenure: r.tenure }));
-  await env.USAGE.put(key, JSON.stringify(rows), { expirationTtl: PD_CACHE_TTL });
+  await env.USAGE.put(key, JSON.stringify(rows), { expirationTtl: 60 * 60 * 24 * 7 });
   return rows;
 }
+
+// Is the member's home on the market now? Listings carry the street and postcode but no house number,
+// so a listing counts as this home only when it is the same type, on the same street (and postcode,
+// when the listing shows one) and its floor area is within 6 sq ft of the home's (both usually come
+// from the same energy certificate). Exactly one such listing, or none is used.
+// others: sold homes nearby (our sales database). If another home on the same street has the same floor
+// area (identical flats in a block, matching terraces), a listing could be either, so none is used.
+export function avmFindListing(rows, subject, others) {
+  const type = avmType(subject && subject.type), sqft = Number(subject && subject.sqft);
+  const street = avmStreetKey(subject && subject.address), pc = avmPostcodeOf(subject && subject.address) || (subject && subject.postcode) || null;
+  if (!type || !(sqft > 0) || !street || !Array.isArray(rows)) return null;
+  if (Array.isArray(others)) {
+    const me = normAddr(subject.address);
+    const twin = others.some((o) => o && o.address && normAddr(o.address) !== me && avmType(o.type) === type
+      && Math.abs(Number(o.sqf) - sqft) <= 6 && avmStreetKey(o.address) === street);
+    if (twin) return null;
+  }
+  const hits = rows.filter((r) => {
+    if (avmType(r.type) !== type || !(Number(r.price) > 0) || !(Number(r.sqf) > 0)) return false;
+    if (Math.abs(Number(r.sqf) - sqft) > 6) return false;
+    const lpc = avmPostcodeOf(r.address);
+    if (lpc && pc && lpc.replace(" ", "") !== String(pc).toUpperCase().replace(" ", "")) return false;
+    const ls = avmStreetKey(String(r.address || "").split(",")[0]);
+    return !!ls && (ls === street || ls.includes(street) || street.includes(ls));
+  });
+  if (hits.length !== 1) return null;
+  const h = hits[0];
+  return { price: Number(h.price), address: h.address, sqft: Number(h.sqf), sstc: !!h.sstc, daysOnMarket: h.dom || null, portal: h.portal || null };
+}
+// Forward test: sold STC listings with their asking price, kept for a year. When the sale reaches
+// Land Registry (2 to 6 months later) we compare our figure, with and without the asking price, to
+// what it sold for. No addresses beyond the street and postcode the listing shows.
+export function avmForwardMerge(prev, raw, at) {
+  const list = (prev && Array.isArray(prev.list)) ? prev.list : [];
+  const seen = new Set(list.map((x) => x.id));
+  const add = [];
+  for (const r of raw || []) {
+    if (Number(r.sstc) !== 1 || !(Number(r.price) > 0)) continue;
+    const id = String(r.url || "").split("/").slice(-2).join(":") || normAddr(r.address) + ":" + r.price;
+    if (seen.has(id)) continue;
+    seen.add(id);
+    add.push({ id, at, address: r.address, price: Number(r.price), type: r.type, sqf: Number(r.sqf) || null, beds: Number(r.bedrooms) || null, dom: Number(r.days_on_market) || null, lat: r.lat, lng: r.lng });
+  }
+  return add.length ? { list: [...list, ...add].slice(-300) } : null;
+}
+async function avmForwardKeep(env, pc, raw) {
+  const key = "avmfwd:" + pc.replace(" ", "");
+  const next = avmForwardMerge(JSON.parse(await env.USAGE.get(key) || "null"), raw, new Date().toISOString().slice(0, 10));
+  if (next) await env.USAGE.put(key, JSON.stringify(next), { expirationTtl: 60 * 60 * 24 * 400 });
+}
 async function avmAsking(env, pc) {
-  const key = "avmask2:" + pc.replace(" ", "");
+  // avmask3 keeps the address, price and bedrooms too (to find the member's own home on the market)
+  // and lasts 7 days, so a listing is at most a week old: about 1 credit per valued area per week.
+  const key = "avmask3:" + pc.replace(" ", "");
   const hit = await env.USAGE.get(key);
   if (hit) { try { return JSON.parse(hit); } catch (e) {} }
   let rows = [];
   try {
-    const d = await pdGet(env, "prices-per-sqf", { postcode: pc });
-    rows = ((d.data && d.data.raw_data) || []).map((r) => ({ type: r.type, price_per_sqf: r.price_per_sqf, sqf: r.sqf, dom: Number(r.days_on_market) || null, sstc: Number(r.sstc) === 1, miles: parseFloat(r.distance) || null }));
+    const d = await pdGet(env, "prices-per-sqf", { postcode: pc, points: "60" });
+    const raw = (d.data && d.data.raw_data) || [];
+    rows = raw.map((r) => ({ type: r.type, price_per_sqf: r.price_per_sqf, sqf: r.sqf, dom: Number(r.days_on_market) || null, sstc: Number(r.sstc) === 1, miles: parseFloat(r.distance) || null, address: r.address || null, price: Number(r.price) || null, bedrooms: Number(r.bedrooms) || null, portal: r.portal || null }));
+    try { await avmForwardKeep(env, pc, raw); } catch (e) {}
   } catch (e) { console.error("asking prices failed", pc, e && e.message); return []; }
   await env.USAGE.put(key, JSON.stringify(rows), { expirationTtl: PD_CACHE_TTL });
   return rows;
 }
+// Background database build. A valuation in an area without our Land Registry + EPC sales adds the
+// postcode to a queue (one KV write); the cron works through it a few steps per run. Areas finished per
+// day are capped (AVM_DB_DAILY, default 8 on the free plan's 1,000 KV writes a day; raise on Workers Paid).
+const AVM_DBQ = "avmdbq";
+export function avmQueueAdd(q, pc, max = 500) {
+  const list = (q && Array.isArray(q.list)) ? q.list : [];
+  if (list.includes(pc) || list.length >= max) return null;
+  return { ...(q || {}), list: [...list, pc] };
+}
+async function avmDbEnqueue(env, pc) {
+  if (await env.USAGE.get("avmlr:" + pc.replace(" ", ""))) return;
+  const q = JSON.parse(await env.USAGE.get(AVM_DBQ) || "null");
+  const next = avmQueueAdd(q, pc);
+  if (next) await env.USAGE.put(AVM_DBQ, JSON.stringify(next));
+}
+async function avmDbCron(env) {
+  // Several areas per run, up to AVM_DB_RUN_STEPS steps (default 40). KV reads can be up to a minute
+  // stale and valuations add to the queue at the same time, so areas already built are skipped here
+  // and the queue is read again just before it is written back.
+  const q = JSON.parse(await env.USAGE.get(AVM_DBQ) || "null");
+  if (!q || !q.list || !q.list.length) return;
+  const day = new Date().toISOString().slice(0, 10);
+  let doneToday = q.day === day ? q.doneToday || 0 : 0;
+  const daily = parseInt(env.AVM_DB_DAILY || "8", 10);
+  let budget = parseInt(env.AVM_DB_RUN_STEPS || "40", 10);
+  const drop = new Set();
+  let last = q.last || null;
+  for (const pc of q.list) {
+    if (budget <= 0 || doneToday >= daily) break;
+    const key = pc.replace(" ", "");
+    if (await env.USAGE.get("avmlr:" + key)) {
+      if (!(await env.USAGE.get("avmtrain:" + key))) { try { await avmNatTrainArea(env, pc); } catch (e) {} }
+      drop.add(pc);
+      continue;
+    }
+    let r = null;
+    while (budget > 0) {
+      r = await avmDbStep(env, pc);
+      budget--;
+      if (r.done || r.error) break;
+    }
+    if (r && r.done) { try { await avmNatTrainArea(env, pc); } catch (e) {} }
+    if (r && (r.done || r.error)) {
+      drop.add(pc);
+      doneToday++;
+      last = { pc, at: new Date().toISOString(), rows: r.rows || 0, error: r.error || null };
+    } else break;
+  }
+  if (!drop.size && doneToday === (q.day === day ? q.doneToday || 0 : 0)) return;
+  const now = JSON.parse(await env.USAGE.get(AVM_DBQ) || "null") || q;
+  const list = [...new Set([...(now.list || []), ...q.list])].filter((p) => !drop.has(p));
+  await env.USAGE.put(AVM_DBQ, JSON.stringify({ list, day, doneToday, last }));
+}
+
+// Disagreement check: when our as-is figure is more than 20% from the home's own last sale (brought up to
+// today) or from PropertyData's figure, something is probably off (floor area, an extension, the wrong
+// comparables), so every figure drops to Low confidence and the comparables are shown.
+export function avmDisagreement(a, checks) {
+  if (!a || !a.ok || !(a.asIsValue > 0)) return a;
+  const out = [];
+  for (const [name, v] of Object.entries(checks || {})) {
+    if (!(v > 0)) continue;
+    const diff = a.asIsValue / v - 1;
+    if (Math.abs(diff) > 0.2) out.push({ check: name, value: Math.round(v), diff: Math.round(diff * 1000) / 1000 });
+  }
+  if (!out.length) return a;
+  return { ...a, confidence: "low", refinanceConfidence: "low", resaleConfidence: "low", evidence: { ...a.evidence, disagreement: out } };
+}
+
+// ---------------------------------------------------------------------------
+// National trained model (4 Dec 2026). Our comparables method leaves patterns in its errors that
+// repeat across the country (e.g. it under-values homes much bigger than their neighbours and
+// over-values those with a floor area it had to correct). We learn those patterns from Land Registry
+// sales in every area we have a database for: each sale is valued as at the day before it sold,
+// using only earlier sales, and a small regression (Huber-weighted ridge) learns the correction
+// log(sold price / our figure) from a few facts about the valuation. Applied only with AVM_NATIONAL=1,
+// limited to +/-12%, and only after leave-areas-out testing shows it helps.
+
+export const AVM_NAT_FEATURES = ["flat", "terraced", "semi", "lsize", "lpsf", "lpp", "hasPp", "lcomps", "floorAdj", "hasLast", "lastDiff", "llike"];
+const clampN = (x, a) => Math.max(-a, Math.min(a, x));
+const normAddr = (a) => String(a || "").toUpperCase().replace(/[^A-Z0-9]/g, "");
+
+// The home's previous standard sale from the same rows (Land Registry since 2020), at least 31 days before.
+export function avmLastSaleFromRows(rows, address, before) {
+  const k = normAddr(address);
+  const cut = new Date(before).getTime() - 31 * 864e5;
+  let best = null;
+  for (const r of rows || []) {
+    if (normAddr(r.address) !== k || !(Number(r.price) > 20000)) continue;
+    const t = new Date(r.date).getTime();
+    if (!(t < cut)) continue;
+    if (!best || String(r.date) > String(best.date)) best = { price: Number(r.price), date: r.date };
+  }
+  return best;
+}
+
+export function avmRegionOf(pc) {
+  const m = String(pc || "").toUpperCase().match(/^([A-Z]{1,2})[0-9]/);
+  return m ? m[1] : "";
+}
+
+// Facts about one valuation, all available live and in testing. sold: rows before the valuation date.
+export function avmNatFeatures({ subject, parts, sold, asOf }) {
+  const when = asOf ? new Date(asOf) : new Date();
+  const from = new Date(when.getTime() - 3 * 365 * 864e5);
+  const sameType = [], psfs = [];
+  for (const r of sold || []) {
+    const d = new Date(r.date), sq = Number(r.sqf), p = Number(r.price);
+    if (!(d < when) || d < from || !(sq >= 150 && sq <= 20000) || !(p > 10000)) continue;
+    psfs.push(p / sq);
+    if (avmType(r.type) === subject.type) sameType.push(sq);
+  }
+  const medSq = avmMedian(sameType), medPsf = avmMedian(psfs);
+  const comp = parts.compValue || parts.psfValue;
+  const t = subject.type;
+  return [
+    t === "flat" ? 1 : 0, t === "terraced_house" ? 1 : 0, t === "semi-detached_house" ? 1 : 0,
+    medSq ? clampN(Math.log(subject.sqft / medSq), 1) : 0,
+    medPsf ? clampN(Math.log(medPsf / 250), 1.5) : 0,
+    parts.priceValue && parts.psfValue ? clampN(Math.log(parts.psfValue / parts.priceValue), 0.5) : 0,
+    parts.priceValue ? 1 : 0,
+    Math.log(1 + (parts.comparables || 0)) / 5,
+    parts.floorArea && parts.floorArea.adjusted ? 1 : 0,
+    parts.lastValue ? 1 : 0,
+    parts.lastValue && comp ? clampN(Math.log(parts.lastValue / comp), 0.5) : 0,
+    Math.log(1 + (parts.likeForLike || 0)) / 4,
+  ];
+}
+
+export function avmNatPredict(model, x, region) {
+  if (!model || !Array.isArray(model.coef)) return 0;
+  let s = model.intercept || 0;
+  for (let i = 0; i < model.coef.length; i++) s += model.coef[i] * (x[i] || 0);
+  s += (model.region && model.region[region]) || 0;
+  return clampN(s, model.cap || 0.12);
+}
+
+// Solve A b = y (A symmetric positive definite, small) by Gaussian elimination with pivoting.
+function solveLinear(A, y) {
+  const n = y.length, M = A.map((row, i) => [...row, y[i]]);
+  for (let c = 0; c < n; c++) {
+    let p = c;
+    for (let r = c + 1; r < n; r++) if (Math.abs(M[r][c]) > Math.abs(M[p][c])) p = r;
+    [M[c], M[p]] = [M[p], M[c]];
+    const d = M[c][c] || 1e-12;
+    for (let r = 0; r < n; r++) {
+      if (r === c) continue;
+      const f = M[r][c] / d;
+      if (f) for (let k = c; k <= n; k++) M[r][k] -= f * M[c][k];
+    }
+  }
+  return M.map((row, i) => row[n] / (row[i] || 1e-12));
+}
+
+// rows: [{ x: [...features], region, y: log(price / value) }]
+export function avmNatFit(rows, opts = {}) {
+  const lambda = opts.lambda ?? 2, regionLambda = opts.regionLambda ?? 40, delta = opts.delta ?? 0.1, cap = opts.cap ?? 0.12;
+  const nf = AVM_NAT_FEATURES.length;
+  const regions = [...new Set(rows.map((r) => r.region).filter(Boolean))].sort();
+  const ri = new Map(regions.map((r, i) => [r, 1 + nf + i]));
+  const dim = 1 + nf + regions.length;
+  let w = rows.map(() => 1), b = new Array(dim).fill(0);
+  for (let it = 0; it < (opts.iterations ?? 4); it++) {
+    const A = Array.from({ length: dim }, () => new Array(dim).fill(0)), v = new Array(dim).fill(0);
+    rows.forEach((r, n) => {
+      const idx = [0, ...AVM_NAT_FEATURES.map((_, i) => 1 + i)], val = [1, ...r.x];
+      if (ri.has(r.region)) { idx.push(ri.get(r.region)); val.push(1); }
+      const y = clampN(r.y, 0.5);
+      for (let i = 0; i < idx.length; i++) {
+        v[idx[i]] += w[n] * val[i] * y;
+        for (let j = 0; j < idx.length; j++) A[idx[i]][idx[j]] += w[n] * val[i] * val[j];
+      }
+    });
+    for (let i = 1; i < dim; i++) A[i][i] += i <= nf ? lambda : regionLambda;
+    b = solveLinear(A, v);
+    // Huber weights: big misses (wrong floor area, a ruin, a mansion) count less.
+    w = rows.map((r) => {
+      let s = b[0];
+      for (let i = 0; i < nf; i++) s += b[1 + i] * r.x[i];
+      if (ri.has(r.region)) s += b[ri.get(r.region)];
+      const e = Math.abs(clampN(r.y, 0.5) - s);
+      return e <= delta ? 1 : delta / e;
+    });
+  }
+  const round = (x) => Math.round(x * 10000) / 10000;
+  return {
+    version: 1, features: AVM_NAT_FEATURES, intercept: round(b[0]), coef: b.slice(1, 1 + nf).map(round),
+    region: Object.fromEntries(regions.map((r) => [r, round(b[ri.get(r)])])), cap, lambda, regionLambda, trainedOn: rows.length,
+  };
+}
+
+function avmNatErrStats(errs) {
+  const a = errs.map(Math.abs).sort((x, y) => x - y);
+  if (!a.length) return { n: 0 };
+  const pct = (t) => Math.round((a.filter((e) => e <= t).length / a.length) * 1000) / 10;
+  return { n: a.length, medianAbsError: Math.round(a[Math.floor(a.length / 2)] * 1000) / 10, within5: pct(0.05), within10: pct(0.1), within15: pct(0.15), within20: pct(0.2), meanError: Math.round((errs.reduce((s, e) => s + e, 0) / errs.length) * 1000) / 10 };
+}
+
+// Leave-areas-out test: areas split into k groups; each group is valued by a model trained on the others.
+export function avmNatCrossValidate(rows, opts = {}) {
+  const k = opts.folds ?? 5;
+  const areas = [...new Set(rows.map((r) => r.pc))].sort();
+  const fold = new Map(areas.map((a, i) => [a, i % k]));
+  const before = [], after = [];
+  for (let f = 0; f < k; f++) {
+    const train = rows.filter((r) => fold.get(r.pc) !== f), test = rows.filter((r) => fold.get(r.pc) === f);
+    if (!train.length || !test.length) continue;
+    const m = avmNatFit(train, opts);
+    for (const r of test) {
+      before.push(Math.exp(-r.y) - 1); // value / price - 1
+      after.push(Math.exp(avmNatPredict(m, r.x, r.region) - r.y) - 1);
+    }
+  }
+  return { areas: areas.length, before: avmNatErrStats(before), after: avmNatErrStats(after) };
+}
+
+// Training rows for one area from its own database (Land Registry + EPC sales).
+export function avmNatTrainRows(sold, area, pc, opts = {}) {
+  const growthRate = avmGrowthRate(area);
+  const region = avmRegionOf(pc);
+  const tests = (sold || [])
+    .filter((r) => r.source === "lr" && avmStandard(r) && avmType(r.type) && Number(r.sqf) >= 150 && Number(r.price) > 10000 && !isNaN(new Date(r.date)))
+    .sort((a, b) => String(b.date).localeCompare(String(a.date)))
+    .slice(0, opts.tests || 250);
+  const out = [];
+  for (const t of tests) {
+    const subject = { type: avmType(t.type), sqft: Number(t.sqf), bedrooms: Number(t.bedrooms) || null, address: t.address, exclude: t.address };
+    const lastSale = avmLastSaleFromRows(sold, t.address, t.date);
+    const w = avmValueV2({ subject, sold, asOf: t.date, growthRate, subjectMiles: avmMiles(t.distance), lastSale });
+    if (!w.ok) continue;
+    const x = avmNatFeatures({ subject: { type: subject.type, sqft: w.parts.floorArea.sqft || subject.sqft }, parts: w.parts, sold, asOf: t.date });
+    out.push({ pc, region, type: subject.type, price: Number(t.price), value: w.value, y: Math.round(Math.log(Number(t.price) / w.value) * 10000) / 10000, x: x.map((v) => Math.round(v * 10000) / 10000) });
+  }
+  return out;
+}
+
+async function avmNatTrainArea(env, pc) {
+  const pcKey = pc.replace(" ", "");
+  const lr = JSON.parse(await env.USAGE.get("avmlr:" + pcKey) || "null");
+  if (!lr) return { error: "no database" };
+  const area = await pdGrowth(env, pdDistrict(pc), true);
+  const rows = avmNatTrainRows(lr, area, pc);
+  await env.USAGE.put("avmtrain:" + pcKey, JSON.stringify(rows), { expirationTtl: 60 * 60 * 24 * 120 });
+  return { rows: rows.length };
+}
+async function avmNatAllRows(env) {
+  const rows = [];
+  let cursor;
+  do {
+    const page = await env.USAGE.list({ prefix: "avmtrain:", cursor, limit: 1000 });
+    const vals = await Promise.all(page.keys.map((k) => env.USAGE.get(k.name)));
+    for (const v of vals) { try { rows.push(...JSON.parse(v)); } catch (e) {} }
+    cursor = page.list_complete ? null : page.cursor;
+  } while (cursor);
+  return rows;
+}
+let avmNatCache = null;
+async function avmNatModel(env) {
+  if (avmNatCache && Date.now() - avmNatCache.at < 10 * 60 * 1000) return avmNatCache.model;
+  const model = JSON.parse(await env.USAGE.get("avmnat:model") || "null");
+  avmNatCache = { at: Date.now(), model };
+  return model;
+}
+
+// Seed an area for the national model: postcodes within about 800m (postcodes.io, free), then queued
+// for the background database build. Also takes today's asking prices (1 PropertyData credit), which
+// keeps the sold STC listings for the forward test.
+async function avmNatSeed(env, pc) {
+  const pcKey = pc.replace(" ", "");
+  if (await env.USAGE.get("avmlr:" + pcKey)) return { already: true };
+  if (!(await env.USAGE.get("avmdb:" + pcKey))) {
+    const r = await fetch(`https://api.postcodes.io/postcodes/${encodeURIComponent(pc)}/nearest?radius=800&limit=100`);
+    if (!r.ok) return { error: "postcodes " + r.status };
+    const d = await r.json();
+    const pcs = [...new Set([pc, ...((d.result || []).map((x) => x.postcode).filter(Boolean))])];
+    await env.USAGE.put("avmdb:" + pcKey, JSON.stringify({ postcodes: pcs, sales: null, epcTodo: [...pcs], homes: [], certTodo: [], log: [] }), { expirationTtl: PD_CACHE_TTL });
+  }
+  try { await avmAsking(env, pc); } catch (e) {}
+  const q = JSON.parse(await env.USAGE.get(AVM_DBQ) || "null");
+  const next = avmQueueAdd(q, pc, 500);
+  if (next) await env.USAGE.put(AVM_DBQ, JSON.stringify(next));
+  return { queued: !!next, position: next ? next.list.length : null };
+}
+
 async function avmForProperty(env, pc, p, crossCheck, address, askingPrice) {
   const [pdSold, asking, area, reduced] = [await avmSold(env, pc), await avmAsking(env, pc), await pdGrowth(env, pdDistrict(pc), true), await avmReduced(env, pc)];
   const v2On = env.AVM_V2 === "1";
@@ -2438,7 +2889,21 @@ async function avmForProperty(env, pc, p, crossCheck, address, askingPrice) {
   };
   const a0 = await avmForPropertyLevel(env, pc, p, base, address, v2On, sold, area);
   // AVM_ASKING=1: blend in the home's own asking price (what the market is saying about this exact home).
-  return env.AVM_ASKING === "1" && askingPrice ? avmAskingBlend(a0, askingPrice, { ratio: parseFloat(env.AVM_ASK_RATIO) || undefined }) : a0;
+  // With no asking price for the home (off market), AVM_AREA_ASK=1 leans part of the way towards what
+  // like-for-like homes nearby are listed at today (sold prices lag the market by months).
+  // Asking price, best first (Vincent, 4 Dec): the home's own listing on the market now (the agent's
+  // recommended price), else the price the seller told the member (optional field). Off-market sellers
+  // often ask more than the market, so a seller's price counts for less (AVM_SELLER_ASK_SHARE, default half).
+  let listing = null;
+  if (env.AVM_LISTING === "1" && address) { try { listing = avmFindListing(asking, { type: p.property_type, sqft: p.internal_area, address: address + ", " + pc, postcode: pc }, sold); } catch (e) {} }
+  const askSource = listing ? "listing" : askingPrice ? "seller" : null;
+  const askUse = listing ? listing.price : askingPrice;
+  const a1 = env.AVM_ASKING === "1" && askUse ? avmAskingBlend(a0, askUse, { ratio: parseFloat(env.AVM_ASK_RATIO) || undefined, source: askSource, listing, sellerPrice: askingPrice || null, share: askSource === "seller" ? (parseFloat(env.AVM_SELLER_ASK_SHARE) || 0.5) : 1 })
+    : env.AVM_AREA_ASK === "1" ? avmAreaAskingBlend(a0, avmAreaAsking(asking, { type: p.property_type, sqft: p.internal_area }, { ratio: parseFloat(env.AVM_ASK_RATIO) || undefined }), parseFloat(env.AVM_AREA_ASK_WEIGHT) || undefined)
+    : a0;
+  if (v2On) { try { await avmDbEnqueue(env, pc); } catch (e) {} }
+  const last = a1 && a1.evidence && a1.evidence.v2 ? a1.evidence.v2.lastSale : null;
+  return avmDisagreement(a1, { lastSale: last, propertyData: crossCheck });
 }
 async function avmForPropertyLevel(env, pc, p, base, address, v2On, sold, area) {
   const a = avmValue({ ...base, condition: AVM_FINISH_COND[p.finish_quality] || 3 });
@@ -2447,22 +2912,41 @@ async function avmForPropertyLevel(env, pc, p, base, address, v2On, sold, area) 
   // needs work, refreshed and high-end, so every figure is scaled by the same factor.
   let last = null;
   if (address) { try { last = await avmLastSale(env, address + ", " + pc, pc, new Date()); } catch (e) {} }
-  const w = avmValueV2({ subject: { type: p.property_type, sqft: p.internal_area, bedrooms: p.bedrooms || null, address: address ? address + ", " + pc : pc }, sold, area, lastSale: last, calibration: parseFloat(env.AVM_V2_CALIBRATION) || undefined });
+  let w = avmValueV2({ subject: { type: p.property_type, sqft: p.internal_area, bedrooms: p.bedrooms || null, address: address ? address + ", " + pc : pc }, sold, area, lastSale: last, calibration: parseFloat(env.AVM_V2_CALIBRATION) || undefined });
+  if (w.ok && env.AVM_NATIONAL === "1") {
+    try {
+      const model = await avmNatModel(env);
+      if (model) {
+        const x = avmNatFeatures({ subject: { type: p.property_type, sqft: w.parts.floorArea.sqft || p.internal_area }, parts: w.parts, sold });
+        const adj = avmNatPredict(model, x, avmRegionOf(pc));
+        w = { ...w, value: avmRound(w.value * Math.exp(adj)), parts: { ...w.parts, national: Math.round(Math.exp(adj) * 1000) / 1000 } };
+      }
+    } catch (e) {}
+  }
   const mid = avmValue({ ...base, condition: 3 });
-  return avmApplyV2(a, mid.ok ? mid.asIsValue : null, w);
+  return avmApplyV2(a, mid.ok ? mid.asIsValue : null, w, avmType(p.property_type));
 }
 
 // Scale every v1 figure so its average-condition value matches v2's (factor limited to 0.7 to 1.4).
-export function avmApplyV2(a, v1Mid, w) {
+export function avmApplyV2(a, v1Mid, w, type) {
   if (!a || !a.ok || !w || !w.ok || !(v1Mid > 0)) return a;
   const k = Math.min(1.4, Math.max(0.7, w.value / v1Mid));
   const r = (x) => avmRound(x * k);
+  // Retuned confidence (avmConfidenceV2), one level lower when PropertyData is over 15% away.
+  const lv = ["low", "medium", "high"];
+  let conf = avmConfidenceV2(avmConfFeatures(w, { ok: true, evidence: a.evidence, asIsValue: v1Mid }), type);
+  const cd = a.evidence && a.evidence.crossCheckDiff;
+  if (cd !== null && cd !== undefined && Math.abs(cd) > 0.15) conf = lv[Math.max(0, lv.indexOf(conf) - 1)];
+  const cap = (c) => lv[Math.min(lv.indexOf(c || "low"), lv.indexOf(conf))];
+  const ev = a.evidence || {};
   return {
     ...a,
+    confidence: conf,
+    refinanceConfidence: cap(ev.refiOwn || a.refinanceConfidence), resaleConfidence: cap(ev.resaleOwn || a.resaleConfidence),
     asIsValue: r(a.asIsValue), low: r(a.low), high: r(a.high),
     refinanceValue: r(a.refinanceValue), refinanceRange: a.refinanceRange.map(r),
     resaleValue: r(a.resaleValue), resaleRange: a.resaleRange.map(r),
-    evidence: { ...a.evidence, v2: { value: w.value, factor: Math.round(k * 1000) / 1000, lastSale: w.parts.lastValue, lastWeight: w.parts.lastWeight, floorArea: w.parts.floorArea, comparables: w.parts.comparables } },
+    evidence: { ...a.evidence, v2: { value: w.value, factor: Math.round(k * 1000) / 1000, lastSale: w.parts.lastValue, lastWeight: w.parts.lastWeight, floorArea: w.parts.floorArea, comparables: w.parts.comparables, national: w.parts.national || null } },
   };
 }
 
@@ -2473,19 +2957,29 @@ export function avmApplyV2(a, v1Mid, w) {
 // apart) is more likely a typo or a different home, so it is only flagged, not used.
 export const AVM_ASK_RATIO = 0.97;
 export const AVM_ASK_WEIGHT = { high: 0.4, medium: 0.5, low: 0.65 };
+// GDV is never shown below the value today (Vincent, 4 Dec 2026): our GDV is deliberately cautious (lower end of
+// refreshed sales), so for a home already in good order it could come out under its current value. A cosmetic
+// refresh can't make a home worth less, so the refinance value is lifted to the value today in that case.
+export function avmGdvFloor(out) {
+  if (out && out.refinanceConfidence && out.saleValue > 0 && out.refinanceValue < out.saleValue) {
+    out.refinanceValueBeforeFloor = out.refinanceValue;
+    out.refinanceValue = out.saleValue;
+  }
+  return out;
+}
 export function avmAskingBlend(a, askingPrice, opts = {}) {
   if (!a || !a.ok || !(askingPrice > 0) || !(a.asIsValue > 0)) return a;
   const ratio = opts.ratio || AVM_ASK_RATIO;
   const target = askingPrice * ratio;
   const gap = target / a.asIsValue - 1;
-  const info = { price: Math.round(askingPrice), ratio, gap: Math.round(gap * 1000) / 1000 };
+  const info = { price: Math.round(askingPrice), ratio, gap: Math.round(gap * 1000) / 1000, source: opts.source || null, listing: opts.listing || null, sellerPrice: opts.sellerPrice || null };
   if (Math.abs(gap) > 0.35) return { ...a, evidence: { ...a.evidence, asking: { ...info, used: false, note: "far from our figure" } } };
-  const w = AVM_ASK_WEIGHT[a.confidence] != null ? AVM_ASK_WEIGHT[a.confidence] : 0.5;
+  const w = (AVM_ASK_WEIGHT[a.confidence] != null ? AVM_ASK_WEIGHT[a.confidence] : 0.5) * (opts.share > 0 && opts.share <= 1 ? opts.share : 1);
   const k = (w * target + (1 - w) * a.asIsValue) / a.asIsValue;
   const r = (x) => avmRound(x * k);
   // Two independent signals agreeing within 5% makes the figure more trustworthy.
   const up = { low: "medium", medium: "high", high: "high" };
-  const conf = (c) => (Math.abs(gap) <= 0.05 && up[c] ? up[c] : c);
+  const conf = (c) => (opts.source !== "seller" && Math.abs(gap) <= 0.05 && up[c] ? up[c] : c);
   return {
     ...a,
     asIsValue: r(a.asIsValue), low: r(a.low), high: r(a.high),
@@ -2494,6 +2988,52 @@ export function avmAskingBlend(a, askingPrice, opts = {}) {
     confidence: conf(a.confidence), refinanceConfidence: conf(a.refinanceConfidence), resaleConfidence: conf(a.resaleConfidence),
     evidence: { ...a.evidence, asking: { ...info, used: true, weight: w, factor: Math.round(k * 1000) / 1000 } },
   };
+}
+
+// Area asking prices (for off-market homes with no asking price of their own). Today's like-for-like
+// listings nearby (same type, floor area within 35%), median asking price per sq ft x the home's floor
+// area x ratio. Sold prices lag the market by months; this is the current signal. exclude drops the
+// home itself when it is one of the listings (same type, floor area within 6 sq ft).
+export function avmAreaAsking(rows, subject, opts = {}) {
+  const type = avmType(subject && subject.type), sqft = Number(subject && subject.sqft);
+  if (!type || !(sqft > 0) || !Array.isArray(rows)) return null;
+  const like = rows.filter((r) => avmType(r.type) === type && Number(r.sqf) > 0 && Number(r.price_per_sqf) > 0
+    && Math.abs(Number(r.sqf) / sqft - 1) <= 0.35 && !(opts.exclude && Math.abs(Number(r.sqf) - sqft) <= 6));
+  if (like.length < (opts.min || 4)) return null;
+  const ppsf = avmMedian(like.map((r) => Number(r.price_per_sqf)));
+  return { value: avmRound(ppsf * sqft * (opts.ratio || AVM_ASK_RATIO)), n: like.length, ppsf: Math.round(ppsf) };
+}
+
+export const AVM_AREA_ASK_WEIGHT = 0.35;
+export function avmAreaAskingBlend(a, aa, weight) {
+  if (!a || !a.ok || !aa || !(aa.value > 0) || !(a.asIsValue > 0)) return a;
+  const gap = aa.value / a.asIsValue - 1;
+  const info = { value: aa.value, listings: aa.n, gap: Math.round(gap * 1000) / 1000 };
+  if (Math.abs(gap) > 0.35) return { ...a, evidence: { ...a.evidence, areaAsking: { ...info, used: false } } };
+  const w = weight || AVM_AREA_ASK_WEIGHT;
+  const k = (w * aa.value + (1 - w) * a.asIsValue) / a.asIsValue;
+  const r = (x) => avmRound(x * k);
+  return {
+    ...a,
+    asIsValue: r(a.asIsValue), low: r(a.low), high: r(a.high),
+    refinanceValue: r(a.refinanceValue), refinanceRange: (a.refinanceRange || []).map(r),
+    resaleValue: r(a.resaleValue), resaleRange: (a.resaleRange || []).map(r),
+    evidence: { ...a.evidence, areaAsking: { ...info, used: true, weight: w, factor: Math.round(k * 1000) / 1000 } },
+  };
+}
+
+// Condition from a listing's written summary (PropertyData's licensed text, never portal photos):
+// 1 needs work, 2 dated, 3 average, 4 well presented or modern, 5 high-end refurbishment.
+export function avmConditionFromText(text) {
+  const t = String(text || "").toLowerCase();
+  if (!t) return null;
+  if (/(require|requires|requiring|in need of|needs?) (full |complete |extensive |some )?(modernisation|modernization|renovation|refurbishment|updating|improvement)|scope for (improvement|modernisation)|renovation project|refurbishment project|project for|derelict|fire.damaged|structural|cash buyers only|unmodernised|full renovation|requires work|in need of work|potential for (renovation|improvement|modernisation)|opportunity to (renovate|modernise|refurbish)|ready to (update|renovate)|for (updating|modernisation)/.test(t)) {
+    return /some updating|light (modernisation|updating|cosmetic)|cosmetic/.test(t) ? 2 : 1;
+  }
+  if (/refurbished to a (high|very high|exceptional) standard|high.specification|luxury|immaculate|show home|stunning(ly)? (renovated|refurbished)|fully (renovated|refurbished)|newly (renovated|refurbished)|extensively (renovated|refurbished)/.test(t)) return 5;
+  if (/would benefit from|some updating|dated|original features throughout and|in need of some/.test(t)) return 2;
+  if (/well.presented|recently (refurbished|renovated|updated|modernised)|modern (kitchen|bathroom|fitted)|contemporary|newly fitted|updated throughout|modernised|refurbished/.test(t)) return 4;
+  return 3;
 }
 
 // Listing screenshots: read the floor plan, photos and listing text into the valuation form's fields.
@@ -2577,7 +3117,233 @@ async function handleAvmTest(env, url, cors) {
       for (const r of rows) (byType[r.type] = byType[r.type] || []).push(r);
       const byConf = {};
       for (const r of rows) if (r.confidence) (byConf[r.confidence] = byConf[r.confidence] || []).push(r);
-      return json({ tuning, areas, overall: avmSummary(rows), byConfidence: Object.fromEntries(Object.entries(byConf).map(([k, v]) => [k, avmSummary(v)])), rows: url.searchParams.get("rows") === "1" ? rows.map((r) => ({ type: r.type, error: r.error, confidence: r.confidence, source: r.source })) : undefined, byType: Object.fromEntries(Object.entries(byType).map(([k, v]) => [k, avmSummary(v)])) }, 200, cors);
+      const btOut = { at: new Date().toISOString(), tuning, areas: areas.length, overall: avmSummary(rows), byConfidence: Object.fromEntries(Object.entries(byConf).map(([k, v]) => [k, avmSummary(v)])) };
+      if (!url.searchParams.get("pc")) { try { await env.USAGE.put("avmstats:backtest", JSON.stringify(btOut)); } catch (e) {} }
+      return json({ tuning, areas, overall: avmSummary(rows), byConfidence: Object.fromEntries(Object.entries(byConf).map(([k, v]) => [k, avmSummary(v)])), rows: url.searchParams.get("rows") === "1" ? rows.map((r) => ({ type: r.type, error: r.error, confidence: r.confidence, source: r.source, feat: r.feat })) : undefined, byType: Object.fromEntries(Object.entries(byType).map(([k, v]) => [k, avmSummary(v)])) }, 200, cors);
+    }
+    if (url.pathname === "/avm-test/live") {
+      // Fresh head-to-head on homes sold STC now (4 Dec 2026): today's asking price from PropertyData's
+      // listings, the exact home found by matching the listing's floor area to an energy certificate in
+      // its postcode (only when exactly one matches), then our figure (with and without the asking price)
+      // and PropertyData's. Kept in KV (avmlive:) so the final Land Registry price can be scored later.
+      // ?postcode=PC&n=4 (about 1 credit for listings + 1 per home, more for a new area). ?list=1 shows all kept.
+      if (url.searchParams.get("list") === "1") {
+        const out = [];
+        let cursor;
+        do {
+          const page = await env.USAGE.list({ prefix: "avmlive:", cursor, limit: 1000 });
+          for (const k of page.keys) { const v = JSON.parse(await env.USAGE.get(k.name) || "null"); if (v) out.push(v); }
+          cursor = page.list_complete ? null : page.cursor;
+        } while (cursor);
+        return json({ rows: out }, 200, cors);
+      }
+      if (url.searchParams.get("condition")) {
+        // Condition pilot (4 Dec 2026): PropertyData sourced listings (licensed text) for an area, condition
+        // rated from the written summary, kept 400 days by listing id (avmcond:) for scoring when sales complete.
+        // ?condition=PC&results=30 costs 1 credit per 10 listings. ?condition=list shows what is kept.
+        const c = url.searchParams.get("condition");
+        if (c === "list") {
+          const out = [];
+          let cursor;
+          do {
+            const page = await env.USAGE.list({ prefix: "avmcond:", cursor, limit: 1000 });
+            for (const k of page.keys) { const v = JSON.parse(await env.USAGE.get(k.name) || "null"); if (v) out.push(v); }
+            cursor = page.list_complete ? null : page.cursor;
+          } while (cursor);
+          const byRating = {};
+          for (const v of out) byRating[v.rating] = (byRating[v.rating] || 0) + 1;
+          return json({ kept: out.length, sstc: out.filter((v) => v.sstc).length, withAddress: out.filter((v) => v.preciseAddress).length, byRating, rows: url.searchParams.get("rows") === "1" ? out : undefined }, 200, cors);
+        }
+        const pc = pdPostcode(c);
+        if (!pc) return json({ error: "postcode" }, 400, cors);
+        const results = String(Math.min(100, Math.max(10, parseInt(url.searchParams.get("results") || "30", 10) || 30)));
+        const d = await pdGet(env, "sourced-properties", { list: "unmodernised-properties,reduced-properties,slow-to-sell-properties,back-on-market,quick-sale-properties", postcode: pc, radius: "1", results });
+        const props = d.properties || [];
+        const at = new Date().toISOString().slice(0, 10);
+        const ids = new Set();
+        for (const x of props) {
+          const id = String(x.url || "").split("/").slice(-2).join(":");
+          if (!id) continue;
+          ids.add(id);
+          const row = { id, at, area: pc, address: x.address, preciseAddress: x.precise_address || null, postcode: x.postcode || null, type: x.type_standardised || x.type, beds: Number(x.bedrooms) || null, sqf: Number(x.sqf) || null, price: Number(x.price) || null, sstc: Number(x.sstc) === 1, lists: (x.lists || []).map((l) => l.id), summary: String(x.summary || "").slice(0, 1200), rating: avmConditionFromText(x.summary), priceHistory: x.price_history || null };
+          await env.USAGE.put("avmcond:" + id, JSON.stringify(row), { expirationTtl: 60 * 60 * 24 * 400 });
+        }
+        const fwd = JSON.parse(await env.USAGE.get("avmfwd:" + pc.replace(" ", "")) || "null");
+        const tracked = (fwd && fwd.list) || [];
+        return json({ postcode: pc, returned: props.length, credits: d.api_calls_cost || null, trackedSstc: tracked.length, trackedFound: tracked.filter((t) => ids.has(t.id)).length }, 200, cors);
+      }
+      if (url.searchParams.get("match") === "1") {
+        // Listing-match test. Found: kept homes (known address, sold STC today) looked up in their area's
+        // listings. False: sold homes from our sales database (not for sale now, bar a few) that wrongly match.
+        const found = [], wrong = [];
+        let cursor, homes = 0, areas = new Set();
+        do {
+          const page = await env.USAGE.list({ prefix: "avmlive:", cursor, limit: 1000 });
+          for (const k of page.keys) {
+            const v = JSON.parse(await env.USAGE.get(k.name) || "null");
+            if (!v) continue;
+            const lpc = avmPostcodeOf(v.address);
+            if (!lpc) continue;
+            const rows = await avmAsking(env, lpc);
+            const lrAll = JSON.parse(await env.USAGE.get("avmlr:" + lpc.replace(" ", "")) || "[]");
+            const m = avmFindListing(rows, { type: v.type, sqft: v.sqft, address: v.address }, lrAll);
+            found.push({ address: v.address, asking: v.asking, matched: m ? m.price : null, right: !!m && m.price === v.asking });
+            if (!areas.has(lpc)) {
+              areas.add(lpc);
+              const lr = JSON.parse(await env.USAGE.get("avmlr:" + lpc.replace(" ", "")) || "[]");
+              const seenAddr = new Set();
+              for (const r of lr) {
+                const key = normAddr(r.address);
+                if (seenAddr.has(key)) continue;
+                seenAddr.add(key); homes++;
+                const mm = avmFindListing(rows, { type: r.type, sqft: r.sqf, address: r.address }, lr);
+                if (mm && normAddr(r.address) !== normAddr(v.address)) wrong.push({ home: r.address, sqft: r.sqf, listing: mm.address, price: mm.price });
+              }
+            }
+          }
+          cursor = page.list_complete ? null : page.cursor;
+        } while (cursor);
+        return json({ kept: found.length, foundRight: found.filter((x) => x.right).length, foundAny: found.filter((x) => x.matched).length, soldHomesChecked: homes, falseMatches: wrong.length, found, wrong: wrong.slice(0, 40) }, 200, cors);
+      }
+      if (url.searchParams.get("areaask") === "1") {
+        // Test: blend area asking prices (home itself excluded) into our figure for each kept home.
+        const ws = [0.15, 0.25, 0.35, 0.5], out = [];
+        let cursor;
+        do {
+          const page = await env.USAGE.list({ prefix: "avmlive:", cursor, limit: 1000 });
+          for (const k of page.keys) {
+            const v = JSON.parse(await env.USAGE.get(k.name) || "null");
+            if (!v || !v.ours) continue;
+            const lpc = avmPostcodeOf(v.address);
+            const rows = lpc ? JSON.parse(await env.USAGE.get("avmask3:" + lpc.replace(" ", "")) || await env.USAGE.get("avmask2:" + lpc.replace(" ", "")) || "null") : null;
+            const aa = rows ? avmAreaAsking(rows, { type: v.type, sqft: v.sqft }, { exclude: true }) : null;
+            out.push({ address: v.address, asking: v.asking, ours: v.ours, conf: v.oursConfidence, propertyData: v.propertyData, areaAsking: aa,
+              blends: aa ? Object.fromEntries(ws.map((w) => [w, avmRound(w * aa.value + (1 - w) * v.ours)])) : null });
+          }
+          cursor = page.list_complete ? null : page.cursor;
+        } while (cursor);
+        return json({ rows: out }, 200, cors);
+      }
+      const pc = pdPostcode(url.searchParams.get("postcode"));
+      if (!pc) return json({ error: "Please give a full postcode." }, 400, cors);
+      const n = Math.min(8, Math.max(1, parseInt(url.searchParams.get("n") || "4", 10) || 4));
+      const d = await pdGet(env, "prices-per-sqf", { postcode: pc, points: "60" });
+      const raw = (d.data && d.data.raw_data) || [];
+      try { await avmForwardKeep(env, pc, raw); } catch (e) {}
+      const token = env.EPC_API_TOKEN || env.EPC_API_KEY;
+      const auth = { Accept: "application/json", Authorization: "Bearer " + token };
+      const rows = [], skipped = [];
+      for (const r of raw.filter((x) => Number(x.sstc) === 1 && Number(x.sqf) >= 300 && avmType(x.type))) {
+        if (rows.length >= n) break;
+        const lpc = avmPostcodeOf(r.address);
+        const street = avmStreetKey(String(r.address).split(",")[0]);
+        if (!lpc) { skipped.push({ address: r.address, why: "no postcode" }); continue; }
+        let certs = [];
+        try {
+          const res = await fetch(`${EPC_BASE}/api/domestic/search?postcode=${encodeURIComponent(lpc)}&page_size=500`, { headers: auth });
+          if (res.ok) certs = ((await res.json()) || {}).data || [];
+        } catch (e) {}
+        // Newest certificate per address, with its floor area (from the search row or the certificate).
+        const byAddr = new Map();
+        for (const c of certs) {
+          const address = [c.addressLine1, c.addressLine2, c.addressLine3, c.addressLine4].filter(Boolean).join(", ").trim();
+          if (!address || !c.certificateNumber) continue;
+          if (street && avmStreetKey(address + ", " + lpc) !== street && !address.toLowerCase().includes(street)) continue;
+          const k = normAddr(address), prev = byAddr.get(k);
+          if (prev && String(prev.date) >= String(c.registrationDate || "")) continue;
+          const area = Number(epcFind(c, ["total_floor_area", "totalFloorArea"]));
+          byAddr.set(k, { address, cert: String(c.certificateNumber), date: c.registrationDate || "", sqft: area > 0 ? Math.round(area * 10.7639) : null });
+        }
+        const cands = [];
+        for (const h of byAddr.values()) {
+          let facts = null;
+          if (!h.sqft || Math.abs(h.sqft - Number(r.sqf)) <= 15) {
+            try {
+              const res = await fetch(`${EPC_BASE}/api/certificate?certificate_number=${encodeURIComponent(h.cert)}`, { headers: auth });
+              if (res.ok) { const doc = ((await res.json()) || {}).data; if (doc) facts = epcFacts(doc); }
+            } catch (e) {}
+            const sq = (facts && facts.floorAreaSqft) || h.sqft;
+            if (sq && Math.abs(sq - Number(r.sqf)) <= 6) cands.push({ ...h, sqft: sq, facts });
+          }
+        }
+        if (cands.length !== 1) { skipped.push({ address: r.address, sqft: r.sqf, why: cands.length ? "several homes match" : "no certificate match" }); continue; }
+        const home = cands[0];
+        const type = avmType(r.type);
+        const fullAddress = home.address + ", " + lpc;
+        const ageBand = (home.facts && home.facts.constructionDate) || "1914_2000";
+        const p = { postcode: lpc, property_type: type, construction_date: ageBand, internal_area: home.sqft, bedrooms: Math.min(5, Math.max(1, Number(r.bedrooms) || 3)), bathrooms: 1, finish_quality: "average", outdoor_space: type === "flat" ? "none" : "garden", off_street_parking: 0 };
+        let pdv = null;
+        try {
+          const v = await pdGet(env, "valuation-sale", { ...p, internal_area: String(p.internal_area), bedrooms: String(p.bedrooms), bathrooms: "1", off_street_parking: "0" });
+          pdv = Math.round(Number((v.result || {}).estimate) || 0) || null;
+        } catch (e) {}
+        let a = null;
+        try { a = await avmForProperty(env, lpc, p, pdv, home.address, null); } catch (e) {}
+        const withAsk = a && a.ok ? avmAskingBlend(a, Number(r.price)) : null;
+        const row = {
+          id: String(r.url || "").split("/").slice(-2).join(":"), at: new Date().toISOString().slice(0, 10), area: pc,
+          address: fullAddress, listing: r.address, portal: r.portal, type, sqft: home.sqft, bedrooms: Number(r.bedrooms) || null, age: ageBand, daysOnMarket: Number(r.days_on_market) || null,
+          asking: Number(r.price), ours: a && a.ok ? a.asIsValue : null, oursConfidence: a && a.ok ? a.confidence : null,
+          oursWithAsking: withAsk ? withAsk.asIsValue : null, propertyData: pdv, hometrack: null, soldPrice: null,
+          disagreement: a && a.evidence && a.evidence.disagreement ? a.evidence.disagreement : null,
+        };
+        await env.USAGE.put("avmlive:" + row.id, JSON.stringify(row), { expirationTtl: 60 * 60 * 24 * 400 });
+        rows.push(row);
+      }
+      return json({ postcode: pc, listings: raw.length, sstc: raw.filter((x) => Number(x.sstc) === 1).length, rows, skipped }, 200, cors);
+    }
+    if (url.pathname === "/avm-test/national") {
+      // ?seed=PC        queue an area for the national model (postcodes.io + 1 PropertyData credit)
+      // ?train=PC       (re)make the training rows for an area with a database
+      // ?status=1       queue and training rows so far
+      // ?fit=1          leave-areas-out test (&lambda= &rl= &cap=); &save=1 stores the model
+      const g = (k) => url.searchParams.get(k);
+      if (g("seed")) { const pc = pdPostcode(g("seed")); if (!pc) return json({ error: "postcode" }, 400, cors); return json({ postcode: pc, ...(await avmNatSeed(env, pc)) }, 200, cors); }
+      if (g("train")) { const pc = pdPostcode(g("train")); if (!pc) return json({ error: "postcode" }, 400, cors); return json({ postcode: pc, ...(await avmNatTrainArea(env, pc)) }, 200, cors); }
+      if (g("trainall")) {
+        // Areas with a database but no training rows yet, a few per call.
+        const have = new Set((await env.USAGE.list({ prefix: "avmtrain:", limit: 1000 })).keys.map((k) => k.name.slice(9)));
+        const todo = (await env.USAGE.list({ prefix: "avmlr:", limit: 1000 })).keys.map((k) => k.name.slice(6)).filter((k) => !have.has(k));
+        const done = [];
+        for (const k of todo.slice(0, parseInt(g("trainall"), 10) || 3)) { const pc = pdPostcode(k); if (pc) done.push({ pc, ...(await avmNatTrainArea(env, pc)) }); }
+        return json({ done, left: Math.max(0, todo.length - done.length) }, 200, cors);
+      }
+      if (g("counts")) {
+        // Exact counts: sales records in our database, training rows, sold STC homes being tracked.
+        const sum = async (prefix, f) => {
+          let n = 0, keys = 0, cursor;
+          do {
+            const page = await env.USAGE.list({ prefix, cursor, limit: 1000 });
+            for (const k of page.keys) { keys++; n += f(JSON.parse(await env.USAGE.get(k.name) || "null")); }
+            cursor = page.list_complete ? null : page.cursor;
+          } while (cursor);
+          return { areas: keys, rows: n };
+        };
+        const len = (v) => (Array.isArray(v) ? v.length : v && Array.isArray(v.rows) ? v.rows.length : v && Array.isArray(v.list) ? v.list.length : 0);
+        return json({ sales: await sum("avmlr:", len), training: await sum("avmtrain:", len), soldStcTracked: await sum("avmfwd:", len), liveTest: await sum("avmlive:", () => 1) }, 200, cors);
+      }
+      if (g("status")) {
+        const q = JSON.parse(await env.USAGE.get(AVM_DBQ) || "null");
+        const page = await env.USAGE.list({ prefix: "avmtrain:", limit: 1000 });
+        const fwd = await env.USAGE.list({ prefix: "avmfwd:", limit: 1000 });
+        return json({ queue: q ? { left: q.list.length, next: q.list.slice(0, 3), day: q.day, doneToday: q.doneToday, last: q.last } : null, trainedAreas: page.keys.length, forwardAreas: fwd.keys.length, model: !!(await env.USAGE.get("avmnat:model")) }, 200, cors);
+      }
+      if (g("fit")) {
+        const rows = await avmNatAllRows(env);
+        const opts = { lambda: num("lambda"), regionLambda: num("rl"), cap: num("cap") };
+        for (const k of Object.keys(opts)) if (opts[k] === undefined) delete opts[k];
+        const cv = avmNatCrossValidate(rows, opts);
+        const model = avmNatFit(rows, opts);
+        const byType = {};
+        for (const t of ["flat", "terraced_house", "semi-detached_house", "detached_house"]) {
+          const rs = rows.filter((r) => r.type === t);
+          if (rs.length > 30) byType[t] = avmNatCrossValidate(rs, opts);
+        }
+        if (g("save") === "1") { model.cv = cv; model.savedAt = new Date().toISOString(); await env.USAGE.put("avmnat:model", JSON.stringify(model)); }
+        try { await env.USAGE.put("avmstats:fit", JSON.stringify({ at: new Date().toISOString(), rows: rows.length, cv, byType, saved: g("save") === "1" })); } catch (e) {}
+        return json({ rows: rows.length, cv, byType, model }, 200, cors);
+      }
+      return json({ error: "seed, train, status or fit" }, 400, cors);
     }
     if (url.pathname === "/avm-test/db") {
       // Build our own sales database for one area a step at a time (?postcode=), or list areas (no postcode).
@@ -2997,6 +3763,10 @@ async function saveMember(env, rec) {
   m.updated = new Date().toISOString();
   if (!m.joined) m.joined = m.updated;
   m.active = statusOn(m.status);
+  // Plan and status history, for the Admin Dashboard graphs (kept in the same record, no extra writes).
+  if (!old || old.plan !== m.plan || old.status !== m.status || (old.billing || "") !== (m.billing || "") || !!old.test !== !!m.test) {
+    m.history = [...(Array.isArray(m.history) ? m.history : []), { t: m.updated, plan: m.plan, status: m.status, billing: m.billing || "", test: !!m.test }].slice(-50);
+  }
   await env.USAGE.put("member:" + m.id, JSON.stringify(m));
   if (old && old.email && old.email !== m.email) await env.USAGE.delete("memberemail:" + old.email);
   if (m.email) await env.USAGE.put("memberemail:" + m.email, m.id);
@@ -3266,6 +4036,11 @@ async function logValuation(env, member, item, out) {
       type: d.property_type || "", beds: d.bedrooms, sqft: d.internal_area, finish: d.finish_quality || "",
       saleValue: out.saleValue, low: out.low, high: out.high, confidence: out.confidence || "",
       refinanceValue: out.refinanceValue, resaleValue: out.resaleValue || null,
+      // For the condition test (4 Dec 2026): our as-is figure at the member's condition, the same home
+      // at average condition (what an AVM without photos gives), and where the condition came from.
+      avmAsIs: out.avm && out.avm.ok ? out.avm.asIsValue : null,
+      avmAverage: out.avm && out.avm.ok && out.avm.evidence && out.avm.evidence.v2 ? out.avm.evidence.v2.value : null,
+      conditionSource: out.conditionSource || null,
     };
     await env.USAGE.put(key, JSON.stringify(rec), { expirationTtl: HISTORY_TTL });
   } catch (e) { console.error("valuation log failed", e && e.message); }
@@ -3347,6 +4122,17 @@ async function handleAdminDash(request, env, url, cors) {
     if (mo) items = items.filter((r) => String(r.t).startsWith(mo));
     if (mem) items = items.filter((r) => r.member === mem);
     return json({ ok: true, items }, 200, cors);
+  }
+  if (request.method === "GET" && url.pathname === "/admin/trends") {
+    const now = new Date();
+    const custom = url.searchParams.get("range") === "custom" ? customPeriod(url.searchParams.get("from"), url.searchParams.get("to"), now) : null;
+    const range = custom ? "custom" : ["30d", "12w", "12m"].includes(url.searchParams.get("range")) ? url.searchParams.get("range") : "30d";
+    const unit = custom ? custom.unit : range;
+    const [all, vals, checks, xrays] = await Promise.all([
+      listAll(env, "member:", 5000), adminValuations(env), listAll(env, "log:", 5000), listAll(env, "xray:", 2000),
+    ]);
+    return json({ ok: true, range, unit, from: custom ? custom.from.toISOString().slice(0, 10) : undefined, to: custom ? custom.to.toISOString().slice(0, 10) : undefined,
+      ...memberTrends(all, vals, checks, xrays, range, now, custom) }, 200, cors);
   }
   if (request.method === "GET" && url.pathname === "/admin/plans") {
     const plans = Object.keys(PLAN_LIMITS).map((k) => ({ id: k, ...PLAN_LIMITS[k], monthly: PLAN_PRICES[k] || 0, annual: (PLAN_PRICES[k] || 0) * 10 }));
@@ -3430,7 +4216,7 @@ function adminPage() {
 }
 
 // ADMIN_HTML start (made by scripts/embed-admin.mjs from admin/admin.html, do not edit here)
-const ADMIN_HTML = "<!doctype html>\n<html lang=\"en-GB\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<meta name=\"robots\" content=\"noindex, nofollow\">\n<title>Valuation Secrets Admin</title>\n<style>\n:root { --olive: #9FA725; --teal: #074F6E; --deep: #063F58; --bg: #f4f6f7; --card: #fff; --line: #dfe5e8; --ink: #1d2b33; --muted: #5d6f78; --red: #b3261e; --amber: #a86b00; --green: #3c7d16; }\n* { box-sizing: border-box; }\nbody { margin: 0; font-family: -apple-system, BlinkMacSystemFont, \"Segoe UI\", Roboto, Helvetica, Arial, sans-serif; background: var(--bg); color: var(--ink); font-size: 15px; }\nheader { background: var(--deep); color: #fff; padding: 14px 20px; display: flex; align-items: center; gap: 16px; flex-wrap: wrap; }\nheader h1 { font-size: 18px; margin: 0; font-weight: 600; }\nheader h1 span { color: var(--olive); }\nnav { display: flex; gap: 4px; flex-wrap: wrap; }\nnav button { background: transparent; color: #cfe0e7; border: 0; padding: 8px 14px; border-radius: 6px; font: inherit; cursor: pointer; }\nnav button.on { background: var(--teal); color: #fff; }\nheader .right { margin-left: auto; display: flex; gap: 10px; align-items: center; font-size: 13px; color: #cfe0e7; }\nmain { max-width: 1200px; margin: 0 auto; padding: 20px 16px 60px; }\n.card { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 18px; margin-bottom: 16px; }\n.card h2 { font-size: 16px; margin: 0 0 12px; color: var(--deep); }\n.tiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: 12px; margin-bottom: 16px; }\n.tile { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; }\n.tile .n { font-size: 26px; font-weight: 700; color: var(--deep); }\n.tile .l { font-size: 13px; color: var(--muted); margin-top: 2px; }\ntable { width: 100%; border-collapse: collapse; font-size: 14px; }\nth, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--line); vertical-align: top; }\nth { font-size: 12px; text-transform: uppercase; letter-spacing: .03em; color: var(--muted); font-weight: 600; }\ntd.num, th.num { text-align: right; white-space: nowrap; }\ntr.click { cursor: pointer; }\ntr.click:hover td { background: #f0f6f8; }\n.wrap { overflow-x: auto; }\n.pill { display: inline-block; padding: 2px 8px; border-radius: 99px; font-size: 12px; font-weight: 600; background: #e8eef0; color: var(--deep); white-space: nowrap; }\n.pill.on { background: #e9f3dc; color: var(--green); }\n.pill.trial { background: #fff2d6; color: var(--amber); }\n.pill.off { background: #fbe4e2; color: var(--red); }\n.pill.test { background: #ece7f6; color: #5b3e96; }\n.muted { color: var(--muted); font-size: 13px; }\n.bar { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; margin-bottom: 12px; }\ninput, select, textarea { font: inherit; padding: 8px 10px; border: 1px solid #c4cfd4; border-radius: 6px; background: #fff; color: var(--ink); }\ntextarea { width: 100%; min-height: 60px; }\ninput[type=number] { width: 80px; }\nlabel { display: block; font-size: 13px; color: var(--muted); margin-bottom: 4px; }\n.grid2 { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 12px; }\n.btn { background: var(--teal); color: #fff; border: 0; border-radius: 6px; padding: 9px 16px; font: inherit; font-weight: 600; cursor: pointer; }\n.btn:hover { background: var(--deep); }\n.btn.alt { background: #fff; color: var(--teal); border: 1px solid var(--teal); }\n.btn.olive { background: var(--olive); }\n.btn:disabled { opacity: .5; cursor: default; }\n.msg { margin-top: 10px; font-size: 14px; }\n.msg.err { color: var(--red); }\n.msg.ok { color: var(--green); }\n#login { max-width: 380px; margin: 80px auto; }\n.hide { display: none !important; }\n.detail { border-left: 4px solid var(--olive); }\n.kv { display: grid; grid-template-columns: 160px 1fr; gap: 6px 12px; font-size: 14px; margin-bottom: 14px; }\n.kv div:nth-child(odd) { color: var(--muted); }\n.actions { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 12px; }\n@media (max-width: 640px) { .kv { grid-template-columns: 1fr; } .kv div:nth-child(odd) { margin-top: 6px; } header .right { margin-left: 0; } }\n</style>\n</head>\n<body>\n<header>\n  <h1>Valuation <span>Secrets</span> Admin</h1>\n  <nav id=\"tabs\" class=\"hide\">\n    <button data-tab=\"overview\" class=\"on\">Overview</button>\n    <button data-tab=\"members\">Members</button>\n    <button data-tab=\"valuations\">Valuations</button>\n    <button data-tab=\"plans\">Plans</button>\n    <button data-tab=\"content\">Site content</button>\n  </nav>\n  <div class=\"right hide\" id=\"who\"><span id=\"stamp\"></span><button class=\"btn alt\" id=\"refresh\" style=\"padding:5px 10px\">Refresh</button><button class=\"btn alt\" id=\"logout\" style=\"padding:5px 10px\">Sign out</button></div>\n</header>\n\n<main>\n  <div id=\"login\" class=\"card\">\n    <h2>Admin sign-in</h2>\n    <p class=\"muted\">Enter the admin passcode. It is kept in this browser tab only and forgotten when you close it.</p>\n    <form id=\"loginForm\">\n      <input type=\"password\" id=\"pass\" autocomplete=\"current-password\" style=\"width:100%\" placeholder=\"Admin passcode\" required>\n      <div class=\"actions\"><button class=\"btn\" type=\"submit\">Sign in</button></div>\n      <div class=\"msg err\" id=\"loginMsg\"></div>\n    </form>\n  </div>\n\n  <section id=\"overview\" class=\"hide\"></section>\n  <section id=\"members\" class=\"hide\"></section>\n  <section id=\"valuations\" class=\"hide\"></section>\n  <section id=\"plans\" class=\"hide\"></section>\n  <section id=\"content\" class=\"hide\"></section>\n</main>\n\n<script>\n(function () {\n  var KEY = \"vsAdminKey\";\n  var key = \"\";\n  try { key = sessionStorage.getItem(KEY) || \"\"; } catch (e) {}\n  var cache = {};\n  var STATUSES = [\"active\", \"trialing\", \"past_due\", \"paused\", \"cancelled\"];\n  var PLAN_NAMES = { trial: \"Free trial\", starter: \"Starter\", pro: \"Pro\", investor: \"Investor\", partner: \"Partner\" };\n  var TOOL_NAMES = { commercial: \"Commercial valuation\", hmo: \"HMO Valuation\", reno: \"Renovation estimate\" };\n\n  function $(id) { return document.getElementById(id); }\n  function el(tag, attrs, kids) {\n    var e = document.createElement(tag);\n    if (attrs) Object.keys(attrs).forEach(function (k) {\n      if (k === \"text\") e.textContent = attrs[k];\n      else if (k === \"cls\") e.className = attrs[k];\n      else if (k.slice(0, 2) === \"on\") e.addEventListener(k.slice(2), attrs[k]);\n      else e.setAttribute(k, attrs[k]);\n    });\n    (kids || []).forEach(function (c) { if (c != null) e.appendChild(typeof c === \"string\" ? document.createTextNode(c) : c); });\n    return e;\n  }\n  function gbp(n, dp) { if (n == null || n === \"\") return \"\"; return \"£\" + Number(n).toLocaleString(\"en-GB\", { minimumFractionDigits: dp || 0, maximumFractionDigits: dp || 0 }); }\n  function day(t) { if (!t) return \"\"; var d = new Date(t); return isNaN(d) ? String(t) : d.toLocaleDateString(\"en-GB\", { day: \"numeric\", month: \"short\", year: \"numeric\" }); }\n  function when(t) { if (!t) return \"\"; var d = new Date(t); return isNaN(d) ? String(t) : d.toLocaleString(\"en-GB\", { day: \"numeric\", month: \"short\", hour: \"2-digit\", minute: \"2-digit\", timeZone: \"Europe/London\" }); }\n  function statusPill(m) {\n    if (!m.active) return el(\"span\", { cls: \"pill off\", text: (m.status || \"off\").replace(/_/g, \" \") });\n    if (/^trial/.test(m.status)) return el(\"span\", { cls: \"pill trial\", text: \"trial\" });\n    return el(\"span\", { cls: \"pill on\", text: \"active\" });\n  }\n  function table(head, rows, opts) {\n    opts = opts || {};\n    var thead = el(\"tr\", null, head.map(function (h) { return el(\"th\", { cls: /^(Value|Used|Price|Monthly|Annual|Cost|Count|Range)/.test(h) ? \"num\" : \"\", text: h }); }));\n    var body = rows.length ? rows : [el(\"tr\", null, [el(\"td\", { colspan: String(head.length), cls: \"muted\", text: opts.empty || \"Nothing yet.\" })])];\n    return el(\"div\", { cls: \"wrap\" }, [el(\"table\", null, [el(\"thead\", null, [thead]), el(\"tbody\", null, body)])]);\n  }\n  function td(v, cls) { return el(\"td\", { cls: cls || \"\" }, [typeof v === \"string\" || typeof v === \"number\" ? String(v) : v]); }\n\n  function api(path, body) {\n    var init = { headers: { Authorization: \"Bearer \" + key } };\n    if (body) { init.method = \"POST\"; init.headers[\"Content-Type\"] = \"application/json\"; init.body = JSON.stringify(body); }\n    return fetch(path, init).then(function (r) {\n      return r.json().catch(function () { return {}; }).then(function (d) {\n        if (r.status === 401) { signOut(\"That passcode did not work.\"); throw new Error(d.error || \"Wrong passcode.\"); }\n        if (!r.ok) throw new Error(d.error || (\"Error \" + r.status));\n        return d;\n      });\n    });\n  }\n\n  function signOut(msg) {\n    key = \"\"; cache = {};\n    try { sessionStorage.removeItem(KEY); } catch (e) {}\n    $(\"login\").classList.remove(\"hide\"); $(\"tabs\").classList.add(\"hide\"); $(\"who\").classList.add(\"hide\");\n    [\"overview\", \"members\", \"valuations\", \"plans\", \"content\"].forEach(function (t) { $(t).classList.add(\"hide\"); });\n    $(\"loginMsg\").textContent = msg || \"\";\n  }\n\n  var current = \"overview\";\n  function show(tab) {\n    current = tab;\n    Array.prototype.forEach.call(document.querySelectorAll(\"#tabs button\"), function (b) { b.classList.toggle(\"on\", b.getAttribute(\"data-tab\") === tab); });\n    [\"overview\", \"members\", \"valuations\", \"plans\", \"content\"].forEach(function (t) { $(t).classList.toggle(\"hide\", t !== tab); });\n    try { history.replaceState(null, \"\", \"#\" + tab); } catch (e) {}\n    load(tab);\n  }\n  function loading(sec) { sec.textContent = \"\"; sec.appendChild(el(\"div\", { cls: \"card muted\", text: \"Loading...\" })); }\n  function failed(sec, e) { sec.textContent = \"\"; sec.appendChild(el(\"div\", { cls: \"card msg err\", text: e.message })); }\n  function stamp() { $(\"stamp\").textContent = \"Updated \" + new Date().toLocaleTimeString(\"en-GB\", { hour: \"2-digit\", minute: \"2-digit\" }); }\n\n  function load(tab, force) {\n    var sec = $(tab);\n    if (cache[tab] && !force) return;\n    cache[tab] = true;\n    loading(sec);\n    var p = tab === \"overview\" ? loadOverview(sec) : tab === \"members\" ? loadMembers(sec) : tab === \"valuations\" ? loadValuations(sec) : tab === \"content\" ? loadContent(sec) : loadPlans(sec);\n    p.then(stamp).catch(function (e) { cache[tab] = false; failed(sec, e); });\n  }\n\n  // ---------- Overview ----------\n  function loadOverview(sec) {\n    return api(\"/admin/overview\").then(function (d) {\n      sec.textContent = \"\";\n      var m = d.members, t = d.thisMonth;\n      var monthName = new Date(d.month + \"-01T00:00:00Z\").toLocaleDateString(\"en-GB\", { month: \"long\", year: \"numeric\", timeZone: \"UTC\" });\n      function tile(n, l) { return el(\"div\", { cls: \"tile\" }, [el(\"div\", { cls: \"n\", text: String(n) }), el(\"div\", { cls: \"l\", text: l })]); }\n      sec.appendChild(el(\"div\", { cls: \"tiles\" }, [\n        tile(m.paying, \"Paying members\"), tile(m.trialing, \"On free trial\"), tile(gbp(d.revenue.monthly), \"Estimated monthly revenue\"),\n        tile(m.newThisMonth, \"New in \" + monthName), tile(m.offThisMonth, \"Cancelled or lapsed in \" + monthName),\n      ]));\n      sec.appendChild(el(\"div\", { cls: \"tiles\" }, [\n        tile(t.valuations, \"Instant Valuations in \" + monthName), tile(t.aiChecks, \"HMO, commercial and renovation checks in \" + monthName),\n        tile(gbp(t.aiCostGbp, 2), \"AI check cost in \" + monthName), tile(t.xrays, \"Equity X-Ray requests in \" + monthName),\n      ]));\n      var rows = Object.keys(m.byPlan).map(function (k) {\n        var b = m.byPlan[k];\n        return el(\"tr\", null, [td(PLAN_NAMES[k] || k), td(String(b.active), \"num\"), td(String(b.trialing), \"num\"), td(String(b.off), \"num\")]);\n      });\n      sec.appendChild(el(\"div\", { cls: \"card\" }, [el(\"h2\", { text: \"Members by plan\" }), table([\"Plan\", \"Count active\", \"Count on trial\", \"Count cancelled\"], rows),\n        el(\"p\", { cls: \"muted\", text: \"Test accounts (\" + m.test + \") are left out of these numbers and the revenue. Revenue is an estimate from each member's plan and billing period; Stripe in GHL Payments has the real figures.\" })]));\n      var vrows = d.recentValuations.map(function (v) {\n        return el(\"tr\", null, [td(when(v.t)), td([v.address, v.postcode].filter(Boolean).join(\", \")), td(gbp(v.saleValue), \"num\"), td(v.memberName || v.member)]);\n      });\n      sec.appendChild(el(\"div\", { cls: \"card\" }, [el(\"h2\", { text: \"Latest Instant Valuations\" }), table([\"When\", \"Property\", \"Value\", \"Member\"], vrows, { empty: \"No valuations yet.\" })]));\n    });\n  }\n\n  // ---------- Members ----------\n  var members = [];\n  function loadMembers(sec) {\n    return api(\"/admin/members\").then(function (d) {\n      members = d.members;\n      sec.textContent = \"\";\n      var q = el(\"input\", { type: \"search\", placeholder: \"Search name, email or id\", style: \"min-width:260px\" });\n      var planSel = el(\"select\", null, [el(\"option\", { value: \"\", text: \"All plans\" })].concat([\"starter\", \"pro\", \"investor\", \"partner\"].map(function (p) { return el(\"option\", { value: p, text: PLAN_NAMES[p] }); })));\n      var stSel = el(\"select\", null, [[\"\", \"Any status\"], [\"on\", \"Active\"], [\"trial\", \"On trial\"], [\"off\", \"Cancelled or off\"], [\"test\", \"Test accounts\"]].map(function (o) { return el(\"option\", { value: o[0], text: o[1] }); }));\n      var addBtn = el(\"button\", { cls: \"btn olive\", text: \"Add a member\", onclick: function () { openMember(null); } });\n      var list = el(\"div\");\n      var detail = el(\"div\", { id: \"memberDetail\" });\n      function draw() {\n        var s = q.value.trim().toLowerCase(), pl = planSel.value, st = stSel.value;\n        var rows = members.filter(function (m) {\n          if (s && (m.name + \" \" + m.email + \" \" + m.id).toLowerCase().indexOf(s) < 0) return false;\n          if (pl && m.plan !== pl) return false;\n          if (st === \"on\" && !(m.active && !/^trial/.test(m.status))) return false;\n          if (st === \"trial\" && !(m.active && /^trial/.test(m.status))) return false;\n          if (st === \"off\" && m.active) return false;\n          if (st === \"test\" && !m.test) return false;\n          return true;\n        }).map(function (m) {\n          var a = m.allowances || { pd: 0, ai: 0 };\n          return el(\"tr\", { cls: \"click\", onclick: function () { openMember(m); } }, [\n            td(el(\"div\", null, [el(\"div\", { text: m.name || \"(no name)\" }), el(\"div\", { cls: \"muted\", text: m.email })])),\n            td(PLAN_NAMES[m.plan] || m.plan), td(el(\"span\", null, [statusPill(m), m.test ? \" \" : null, m.test ? el(\"span\", { cls: \"pill test\", text: \"test\" }) : null])),\n            a.valuations ? td((m.used.pd + m.used.ai) + \" of \" + a.pd, \"num\") : td(m.used.pd + \" of \" + a.pd, \"num\"), a.valuations ? td(String(m.used.ai), \"num\") : td(m.used.ai + \" of \" + a.ai, \"num\"), td(day(m.joined)),\n          ]);\n        });\n        list.textContent = \"\";\n        list.appendChild(table([\"Member\", \"Plan\", \"Status\", \"Used valuations\", \"Used HMO, commercial or renovation checks\", \"Joined\"], rows, { empty: members.length ? \"No members match.\" : \"No members yet.\" }));\n      }\n      [q, planSel, stSel].forEach(function (x) { x.addEventListener(\"input\", draw); });\n      sec.appendChild(detail);\n      sec.appendChild(el(\"div\", { cls: \"card\" }, [el(\"h2\", { text: \"Members (\" + members.length + \")\" }), el(\"div\", { cls: \"bar\" }, [q, planSel, stSel, addBtn]), list,\n        el(\"p\", { cls: \"muted\", text: \"Use this month counts reset on the 1st. Click a member to see more or make changes.\" })]));\n      draw();\n    });\n  }\n\n  function field(lbl, input) { return el(\"div\", null, [el(\"label\", { text: lbl }), input]); }\n  function sel(opts, val) { return el(\"select\", null, opts.map(function (o) { var e = el(\"option\", { value: o[0], text: o[1] }); if (o[0] === val) e.selected = true; return e; })); }\n\n  function reopen(id, text) {\n    cache.overview = false; cache.valuations = false; cache.members = true;\n    return loadMembers($(\"members\")).then(function () {\n      stamp();\n      var m = members.filter(function (x) { return x.id === id; })[0];\n      if (m) openMember(m, text);\n    });\n  }\n\n  function openMember(m, note) {\n    var box = $(\"memberDetail\");\n    box.textContent = \"\";\n    var isNew = !m;\n    m = m || { id: \"\", name: \"\", email: \"\", plan: \"starter\", status: \"active\", billing: \"monthly\", test: false, note: \"\", bonus: { pd: 0, ai: 0, xray: 0 }, used: { pd: 0, ai: 0 } };\n    var msg = el(\"div\", { cls: \"msg\" });\n    function say(text, ok) { msg.className = \"msg \" + (ok ? \"ok\" : \"err\"); msg.textContent = text; }\n    if (note) say(note, true);\n    var idIn = el(\"input\", { value: m.id, placeholder: \"GHL contact id\", style: \"width:100%\" });\n    var nameIn = el(\"input\", { value: m.name, style: \"width:100%\" });\n    var emailIn = el(\"input\", { type: \"email\", value: m.email, style: \"width:100%\" });\n    var planIn = sel([[\"starter\", \"Starter\"], [\"pro\", \"Pro\"], [\"investor\", \"Investor\"], [\"partner\", \"Partner\"]], m.plan);\n    var statusIn = sel(STATUSES.map(function (s) { return [s, s.replace(/_/g, \" \")]; }).concat(STATUSES.indexOf(m.status) < 0 && m.status ? [[m.status, m.status.replace(/_/g, \" \")]] : []), m.status);\n    var billIn = sel([[\"monthly\", \"Monthly\"], [\"annual\", \"Annual\"]], m.billing || \"monthly\");\n    var testIn = el(\"input\", { type: \"checkbox\" }); testIn.checked = !!m.test;\n    var noteIn = el(\"textarea\", { placeholder: \"Private note (only shown here)\" }); noteIn.value = m.note || \"\";\n    var save = el(\"button\", { cls: \"btn\", text: isNew ? \"Add member\" : \"Save changes\" });\n    save.addEventListener(\"click\", function () {\n      save.disabled = true;\n      var body = { id: idIn.value.trim(), name: nameIn.value.trim(), email: emailIn.value.trim(), plan: planIn.value, status: statusIn.value, billing: billIn.value, test: testIn.checked, note: noteIn.value };\n      api(\"/admin/member\", body).then(function () {\n        return reopen(body.id, isNew ? \"Member added.\" : \"Saved. Access follows the status straight away.\");\n      }).catch(function (e) { say(e.message); save.disabled = false; });\n    });\n\n    var kids = [el(\"h2\", { text: isNew ? \"Add a member\" : (m.name || m.email || m.id) })];\n    if (isNew) kids.push(el(\"p\", { cls: \"muted\", text: \"Normally members are added by GHL after checkout. Add one by hand only for a comp or a fix. The id must be their GHL contact id, so sign-in emails reach them.\" }));\n    else kids.push(el(\"div\", { cls: \"kv\" }, [\n      el(\"div\", { text: \"Member id\" }), el(\"div\", { text: m.id }),\n      el(\"div\", { text: \"Joined\" }), el(\"div\", { text: when(m.joined) }),\n      el(\"div\", { text: \"Last change\" }), el(\"div\", { text: when(m.updated) }),\n      el(\"div\", { text: \"Password\" }), el(\"div\", { text: m.passwordSet ? \"Set \" + day(m.passwordSet) : (m.setupSent ? \"Not set yet (account email sent \" + day(m.setupSent) + \")\" : \"Not set yet\") }),\n      el(\"div\", { text: \"This month\" }), el(\"div\", { text: m.used.pd + \" Instant Valuations, \" + m.used.ai + \" HMO, commercial or renovation checks\" }),\n      el(\"div\", { text: \"Allowance\" }), el(\"div\", { text: m.allowances ? (m.allowances.valuations ? m.allowances.pd + \" valuations (any tool) and \" : m.allowances.pd + \" valuations, \" + m.allowances.ai + \" AI checks, \") + m.allowances.xray + \" X-Rays a month\" : \"None (not active)\" }),\n      el(\"div\", { text: \"Monthly value\" }), el(\"div\", { text: gbp(m.monthly, 2) }),\n    ]));\n    kids.push(el(\"div\", { cls: \"grid2\" }, [\n      isNew ? field(\"GHL contact id\", idIn) : null, field(\"Name\", nameIn), field(\"Email\", emailIn), field(\"Plan\", planIn), field(\"Status\", statusIn), field(\"Billing\", billIn),\n      el(\"div\", null, [el(\"label\", { text: \"Test account\" }), el(\"label\", { style: \"color:inherit\" }, [testIn, \" Leave out of numbers and revenue\"])]),\n    ]));\n    kids.push(el(\"div\", { style: \"margin-top:12px\" }, [field(\"Note\", noteIn)]));\n    kids.push(el(\"p\", { cls: \"muted\", text: \"Changing the plan or status here changes access on the site straight away. It does not change billing: cancel, refund or change a subscription in GHL Payments, which then updates this record.\" }));\n    var acts = [save];\n    if (!isNew) {\n      var linkBtn = el(\"button\", { cls: \"btn alt\", text: m.passwordSet ? \"Email a password reset link\" : \"Resend the Create your account email\" });\n      linkBtn.addEventListener(\"click\", function () {\n        linkBtn.disabled = true;\n        api(\"/admin/member/link\", { id: m.id }).then(function (d) { say(\"Sent the \\\"\" + d.sent + \"\\\" email.\", true); }).catch(function (e) { say(e.message); }).then(function () { linkBtn.disabled = false; });\n      });\n      acts.push(linkBtn);\n    }\n    acts.push(el(\"button\", { cls: \"btn alt\", text: \"Close\", onclick: function () { box.textContent = \"\"; } }));\n    kids.push(el(\"div\", { cls: \"actions\" }, acts));\n    if (!isNew) {\n      var b = m.bonus || { pd: 0, ai: 0, xray: 0 };\n      var pd = el(\"input\", { type: \"number\", min: \"0\", max: \"100\", value: String(b.pd) });\n      var shared = !!(m.allowances && m.allowances.valuations);\n      var ai = el(\"input\", { type: shared ? \"hidden\" : \"number\", min: \"0\", max: \"100\", value: String(b.ai) });\n      var xr = el(\"input\", { type: \"number\", min: \"0\", max: \"100\", value: String(b.xray) });\n      var give = el(\"button\", { cls: \"btn alt\", text: \"Save extra allowance\" });\n      give.addEventListener(\"click\", function () {\n        give.disabled = true;\n        api(\"/admin/member/bonus\", { id: m.id, pd: pd.value, ai: ai.value, xray: xr.value }).then(function () {\n          return reopen(m.id, \"Extra allowance saved for this month.\");\n        }).catch(function (e) { say(e.message); give.disabled = false; });\n      });\n      kids.push(el(\"h2\", { text: \"Extra allowance this month\", style: \"margin-top:20px\" }));\n      kids.push(el(\"p\", { cls: \"muted\", text: \"On top of the plan, until the end of this month. Use it for goodwill or a top-up paid outside the site.\" }));\n      kids.push(el(\"div\", { cls: \"bar\" }, [field(shared ? \"Valuations (any tool)\" : \"Instant Valuations\", pd), shared ? ai : field(\"AI checks\", ai), field(\"Equity X-Rays\", xr), el(\"div\", { style: \"align-self:flex-end\" }, [give])]));\n    }\n    kids.push(msg);\n    box.appendChild(el(\"div\", { cls: \"card detail\" }, kids));\n    box.scrollIntoView({ behavior: \"smooth\", block: \"start\" });\n  }\n\n  // ---------- Valuations ----------\n  function loadValuations(sec) {\n    return Promise.all([api(\"/admin/valuations\"), api(\"/admin/history\"), api(\"/admin/xray\"), members.length ? Promise.resolve({ members: members }) : api(\"/admin/members\")]).then(function (r) {\n      var vals = r[0].items, checks = r[1].items, xrays = r[2].items;\n      members = r[3].members;\n      var names = {};\n      members.forEach(function (m) { names[m.id] = m.name || m.email || m.id; });\n      var all = vals.map(function (v) {\n        return { t: v.t, kind: \"Instant Valuation\", member: v.member, place: [v.address, v.postcode].filter(Boolean).join(\", \"),\n          detail: [v.type ? v.type.replace(/_/g, \" \") : \"\", v.beds != null ? v.beds + \" bed\" : \"\", v.sqft ? Number(v.sqft).toLocaleString(\"en-GB\") + \" sq ft\" : \"\"].filter(Boolean).join(\", \"),\n          result: gbp(v.saleValue) + (v.low && v.high ? \" (\" + gbp(v.low) + \" to \" + gbp(v.high) + \")\" : \"\") + (v.refinanceValue ? \", refinance \" + gbp(v.refinanceValue) : \"\") + (v.resaleValue ? \", resale \" + gbp(v.resaleValue) : \"\"),\n          test: false };\n      }).concat(checks.map(function (c) {\n        return { t: c.t, kind: TOOL_NAMES[c.tool] || c.tool, member: c.member || \"\", place: c.place, detail: c.detail, result: c.result, cost: c.cost && c.cost.gbp, test: !!c.test };\n      })).concat(xrays.map(function (x) {\n        return { t: x.t, kind: \"Equity X-Ray request\", member: x.member || \"\", place: [(x.property || {}).address, (x.property || {}).postcode].filter(Boolean).join(\", \") || x.ref, detail: x.ref || \"\", result: \"Request received\", test: !!x.test };\n      })).sort(function (a, b) { return String(b.t).localeCompare(String(a.t)); });\n\n      sec.textContent = \"\";\n      var months = {};\n      all.forEach(function (x) { months[String(x.t).slice(0, 7)] = 1; });\n      var monthSel = el(\"select\", null, [el(\"option\", { value: \"\", text: \"All months\" })].concat(Object.keys(months).sort().reverse().map(function (k) {\n        return el(\"option\", { value: k, text: new Date(k + \"-01T00:00:00Z\").toLocaleDateString(\"en-GB\", { month: \"long\", year: \"numeric\", timeZone: \"UTC\" }) });\n      })));\n      var kindSel = el(\"select\", null, [[\"\", \"Everything\"], [\"Instant Valuation\", \"Instant Valuations\"], [\"ai\", \"AI checks\"], [\"Equity X-Ray request\", \"Equity X-Ray requests\"]].map(function (o) { return el(\"option\", { value: o[0], text: o[1] }); }));\n      var memSel = el(\"select\", null, [el(\"option\", { value: \"\", text: \"All members\" })].concat(Object.keys(names).sort(function (a, b) { return names[a].localeCompare(names[b]); }).map(function (id) { return el(\"option\", { value: id, text: names[id] }); })));\n      var testIn = el(\"input\", { type: \"checkbox\" });\n      var count = el(\"span\", { cls: \"muted\" });\n      var list = el(\"div\");\n      function draw() {\n        var rows = all.filter(function (x) {\n          if (monthSel.value && String(x.t).slice(0, 7) !== monthSel.value) return false;\n          if (kindSel.value === \"ai\" ? x.kind === \"Instant Valuation\" || x.kind === \"Equity X-Ray request\" : kindSel.value && x.kind !== kindSel.value) return false;\n          if (memSel.value && x.member !== memSel.value) return false;\n          if (!testIn.checked && x.test) return false;\n          return true;\n        });\n        count.textContent = rows.length + \" shown\";\n        list.textContent = \"\";\n        list.appendChild(table([\"When\", \"Type\", \"Member\", \"Property\", \"Details\", \"Result\", \"Cost\"], rows.slice(0, 500).map(function (x) {\n          return el(\"tr\", null, [td(when(x.t)), td(el(\"span\", null, [x.kind, x.test ? \" \" : null, x.test ? el(\"span\", { cls: \"pill test\", text: \"test\" }) : null])), td(names[x.member] || x.member || \"\"), td(x.place || \"\"), td(x.detail || \"\"), td(x.result || \"\"), td(x.cost != null ? gbp(x.cost, 2) : \"\", \"num\")]);\n        }), { empty: \"Nothing matches.\" }));\n      }\n      [monthSel, kindSel, memSel, testIn].forEach(function (x) { x.addEventListener(\"input\", draw); });\n      sec.appendChild(el(\"div\", { cls: \"card\" }, [el(\"h2\", { text: \"Valuations and checks run\" }),\n        el(\"div\", { cls: \"bar\" }, [monthSel, kindSel, memSel, el(\"label\", { style: \"margin:0;color:inherit\" }, [testIn, \" Show tests\"]), count]), list,\n        el(\"p\", { cls: \"muted\", text: \"Instant Valuations are listed in full from today. Earlier ones come from each member's last 50. Cost is the AI cost of each check. X-Ray files and the full request are on the X-Ray requests page.\" })]));\n      draw();\n    });\n  }\n\n  // ---------- Plans ----------\n  function loadPlans(sec) {\n    return Promise.all([api(\"/admin/plans\"), members.length ? Promise.resolve({ members: members }) : api(\"/admin/members\")]).then(function (r) {\n      members = r[1].members;\n      sec.textContent = \"\";\n      var rows = r[0].plans.map(function (p) {\n        var n = members.filter(function (m) { return m.plan === p.id && m.active && !m.test && !/^trial/.test(m.status); }).length;\n        return el(\"tr\", null, [td(p.name), td(p.monthly ? gbp(p.monthly) : \"Free\", \"num\"), td(p.annual ? gbp(p.annual) : \"\", \"num\"), td(String(p.pd), \"num\"), r[0].shared ? null : td(String(p.ai), \"num\"), td(String(p.xray), \"num\"), td(p.id === \"trial\" ? \"\" : String(n), \"num\")]);\n      });\n      sec.appendChild(el(\"div\", { cls: \"card\" }, [el(\"h2\", { text: \"Plans and allowances\" }),\n        table([\"Plan\", \"Monthly\", \"Annual\", \"Valuations a month\" + (r[0].shared ? \" (any tool)\" : \"\"), r[0].shared ? null : \"AI checks a month\", \"X-Rays a month\", \"Count paying\"].filter(Boolean), rows),\n        el(\"p\", { cls: \"muted\", text: \"Prices include VAT. The free trial is 7 days on Starter. Allowances reset on the 1st of each month.\" + (r[0].shared ? \" One valuations allowance covers Instant Valuations and the HMO, commercial and renovation checks.\" : \"\") + \" Prices are charged by Stripe through GHL, so a price change is made there (and here, so the revenue estimate matches). To give one member more this month, use Extra allowance on their page in Members.\" })]));\n    });\n  }\n\n  // ---------- Site content ----------\n  function loadContent(sec) {\n    return api(\"/admin/content\").then(function (d) {\n      var c = d.content || {};\n      var bn = c.banner || { show: true }, q = c.quick || {};\n      sec.textContent = \"\";\n      function inp(v, max, ph) { var e = el(\"input\", { maxlength: String(max), placeholder: ph || \"\", style: \"width:100%\" }); e.value = v || \"\"; return e; }\n      var show = el(\"input\", { type: \"checkbox\" }); show.checked = bn.show !== false;\n      var bTitle = inp(bn.title, 60, \"Free live training:\");\n      var bText = inp(bn.text, 160, \"Finding below-market-value deals in 2027 · Thu 7pm GMT\");\n      var bButton = inp(bn.button, 30, \"Save my seat\");\n      var bLink = inp(bn.link, 300, \"https://...\");\n      var qEyebrow = inp(q.eyebrow, 40, \"Quick valuation\");\n      var qHead = inp(q.headline, 80, \"What's it really worth?\");\n      var qIntro = el(\"textarea\", { maxlength: \"300\", placeholder: \"Enter a postcode and house number. You'll get an estimated value...\" }); qIntro.value = q.intro || \"\";\n      var msg = el(\"div\", { cls: \"msg\" });\n      var preview = el(\"div\", { style: \"display:flex;gap:12px;align-items:center;justify-content:space-between;flex-wrap:wrap;background:#eef3d6;border-radius:8px;padding:12px 14px;margin:12px 0\" });\n      function drawPreview() {\n        preview.textContent = \"\";\n        preview.style.opacity = show.checked ? \"1\" : \".35\";\n        preview.appendChild(el(\"span\", null, [el(\"b\", { text: bTitle.value || bTitle.placeholder }), \" \", el(\"span\", { cls: \"muted\", text: bText.value || bText.placeholder })]));\n        if (bButton.value || !bLink.value) preview.appendChild(el(\"span\", { cls: \"btn\", style: \"background:var(--deep);padding:6px 12px;font-size:13px\", text: bButton.value || bButton.placeholder }));\n      }\n      [show, bTitle, bText, bButton, bLink].forEach(function (x) { x.addEventListener(\"input\", drawPreview); });\n      drawPreview();\n      var save = el(\"button\", { cls: \"btn\", text: \"Save and publish\" });\n      save.addEventListener(\"click\", function () {\n        save.disabled = true; msg.textContent = \"\";\n        api(\"/admin/content\", { banner: { show: show.checked, title: bTitle.value, text: bText.value, button: bButton.value, link: bLink.value }, quick: { eyebrow: qEyebrow.value, headline: qHead.value, intro: qIntro.value } })\n          .then(function (r) { msg.className = \"msg ok\"; msg.textContent = \"Saved \" + when(r.content.updated) + \". The site shows it within a minute (refresh the page to see it).\"; })\n          .catch(function (e) { msg.className = \"msg err\"; msg.textContent = e.message; })\n          .then(function () { save.disabled = false; });\n      });\n      sec.appendChild(el(\"div\", { cls: \"card\" }, [\n        el(\"h2\", { text: \"Announcement banner (top of the members' dashboard)\" }),\n        el(\"label\", { style: \"color:inherit;margin-bottom:12px\" }, [show, \" Show the banner\"]),\n        el(\"div\", { cls: \"grid2\" }, [field(\"Bold start\", bTitle), field(\"Message\", bText), field(\"Button text\", bButton), field(\"Button link (optional)\", bLink)]),\n        el(\"p\", { cls: \"muted\", text: \"Preview:\" }), preview,\n        el(\"p\", { cls: \"muted\", text: \"With a link, the button opens it in a new tab. Without a link, the button keeps the page's own behaviour.\" }),\n      ]));\n      sec.appendChild(el(\"div\", { cls: \"card\" }, [\n        el(\"h2\", { text: \"Quick valuation box\" }),\n        el(\"div\", { cls: \"grid2\" }, [field(\"Small label above\", qEyebrow), field(\"Headline\", qHead)]),\n        el(\"div\", { style: \"margin-top:12px\" }, [field(\"Intro text\", qIntro)]),\n      ]));\n      sec.appendChild(el(\"div\", { cls: \"card\" }, [\n        el(\"p\", { cls: \"muted\", text: \"Leave a box empty to keep the site's own wording. Changes go live on the site within a minute, with no GHL editing.\" + (c.updated ? \" Last saved \" + when(c.updated) + \".\" : \"\") }),\n        el(\"div\", { cls: \"actions\" }, [save]), msg,\n      ]));\n    });\n  }\n\n  // ---------- Start ----------\n  function start() {\n    $(\"login\").classList.add(\"hide\"); $(\"tabs\").classList.remove(\"hide\"); $(\"who\").classList.remove(\"hide\");\n    var h = (location.hash || \"\").slice(1);\n    show([\"overview\", \"members\", \"valuations\", \"plans\", \"content\"].indexOf(h) >= 0 ? h : \"overview\");\n  }\n  $(\"loginForm\").addEventListener(\"submit\", function (e) {\n    e.preventDefault();\n    key = $(\"pass\").value.trim();\n    $(\"loginMsg\").textContent = \"\";\n    api(\"/admin/plans\").then(function () {\n      try { sessionStorage.setItem(KEY, key); } catch (e2) {}\n      $(\"pass\").value = \"\";\n      start();\n    }).catch(function (err) { if (key) $(\"loginMsg\").textContent = err.message; });\n  });\n  Array.prototype.forEach.call(document.querySelectorAll(\"#tabs button\"), function (b) { b.addEventListener(\"click\", function () { show(b.getAttribute(\"data-tab\")); }); });\n  $(\"refresh\").addEventListener(\"click\", function () { cache = {}; load(current, true); });\n  $(\"logout\").addEventListener(\"click\", function () { signOut(\"\"); });\n  if (key) start();\n})();\n</script>\n</body>\n</html>\n";
+const ADMIN_HTML = "<!doctype html>\n<html lang=\"en-GB\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<meta name=\"robots\" content=\"noindex, nofollow\">\n<title>Valuation Secrets Admin</title>\n<style>\n:root { --olive: #9FA725; --teal: #074F6E; --deep: #063F58; --bg: #f4f6f7; --card: #fff; --line: #dfe5e8; --ink: #1d2b33; --muted: #5d6f78; --red: #b3261e; --amber: #a86b00; --green: #3c7d16; }\n* { box-sizing: border-box; }\nbody { margin: 0; font-family: -apple-system, BlinkMacSystemFont, \"Segoe UI\", Roboto, Helvetica, Arial, sans-serif; background: var(--bg); color: var(--ink); font-size: 15px; }\nheader { background: var(--deep); color: #fff; padding: 14px 20px; display: flex; align-items: center; gap: 16px; flex-wrap: wrap; }\nheader h1 { font-size: 18px; margin: 0; font-weight: 600; }\nheader h1 span { color: var(--olive); }\nnav { display: flex; gap: 4px; flex-wrap: wrap; }\nnav button { background: transparent; color: #cfe0e7; border: 0; padding: 8px 14px; border-radius: 6px; font: inherit; cursor: pointer; }\nnav button.on { background: var(--teal); color: #fff; }\nheader .right { margin-left: auto; display: flex; gap: 10px; align-items: center; font-size: 13px; color: #cfe0e7; }\nmain { max-width: 1200px; margin: 0 auto; padding: 20px 16px 60px; }\n.card { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 18px; margin-bottom: 16px; }\n.card h2 { font-size: 16px; margin: 0 0 12px; color: var(--deep); }\n.tiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: 12px; margin-bottom: 16px; }\n.tile { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; }\n.tile .n { font-size: 26px; font-weight: 700; color: var(--deep); }\n.tile .l { font-size: 13px; color: var(--muted); margin-top: 2px; }\ntable { width: 100%; border-collapse: collapse; font-size: 14px; }\nth, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--line); vertical-align: top; }\nth { font-size: 12px; text-transform: uppercase; letter-spacing: .03em; color: var(--muted); font-weight: 600; }\ntd.num, th.num { text-align: right; white-space: nowrap; }\ntr.click { cursor: pointer; }\ntr.click:hover td { background: #f0f6f8; }\n.wrap { overflow-x: auto; }\n.pill { display: inline-block; padding: 2px 8px; border-radius: 99px; font-size: 12px; font-weight: 600; background: #e8eef0; color: var(--deep); white-space: nowrap; }\n.pill.on { background: #e9f3dc; color: var(--green); }\n.pill.trial { background: #fff2d6; color: var(--amber); }\n.pill.off { background: #fbe4e2; color: var(--red); }\n.pill.test { background: #ece7f6; color: #5b3e96; }\n.muted { color: var(--muted); font-size: 13px; }\n.bar { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; margin-bottom: 12px; }\ninput, select, textarea { font: inherit; padding: 8px 10px; border: 1px solid #c4cfd4; border-radius: 6px; background: #fff; color: var(--ink); }\ntextarea { width: 100%; min-height: 60px; }\ninput[type=number] { width: 80px; }\nlabel { display: block; font-size: 13px; color: var(--muted); margin-bottom: 4px; }\n#login label { margin-top: 10px; }\n#login a { color: var(--teal); }\n.grid2 { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 12px; }\n.btn { background: var(--teal); color: #fff; border: 0; border-radius: 6px; padding: 9px 16px; font: inherit; font-weight: 600; cursor: pointer; }\n.btn:hover { background: var(--deep); }\n.btn.alt { background: #fff; color: var(--teal); border: 1px solid var(--teal); }\n.btn.olive { background: var(--olive); }\n.btn:disabled { opacity: .5; cursor: default; }\n.msg { margin-top: 10px; font-size: 14px; }\n.msg.err { color: var(--red); }\n.msg.ok { color: var(--green); }\n#login { max-width: 380px; margin: 80px auto; }\n.hide { display: none !important; }\n.detail { border-left: 4px solid var(--olive); }\n.kv { display: grid; grid-template-columns: 160px 1fr; gap: 6px 12px; font-size: 14px; margin-bottom: 14px; }\n.kv div:nth-child(odd) { color: var(--muted); }\n.actions { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 12px; }\n@media (max-width: 640px) { .kv { grid-template-columns: 1fr; } .kv div:nth-child(odd) { margin-top: 6px; } header .right { margin-left: 0; } }\n.charts { display: grid; grid-template-columns: repeat(auto-fit, minmax(460px, 1fr)); gap: 16px; }\n.chart h3 { font-size: 15px; margin: 0 0 2px; color: var(--deep); }\n.chart .sub { font-size: 13px; color: var(--muted); margin-bottom: 8px; }\n.chart .plot { position: relative; }\n.chart svg { display: block; width: 100%; height: 230px; overflow: visible; }\n.chart svg text { font-size: 11px; fill: var(--muted); }\n.chart .legend { display: flex; gap: 14px; flex-wrap: wrap; font-size: 13px; margin: 6px 0 4px; }\n.chart .legend span::before { content: \"\"; display: inline-block; width: 10px; height: 10px; border-radius: 2px; background: var(--c); margin-right: 6px; vertical-align: -1px; }\n.chart .tip { position: absolute; pointer-events: none; background: #fff; border: 1px solid var(--line); border-radius: 8px; box-shadow: 0 4px 14px rgba(6,63,88,.12); padding: 8px 10px; font-size: 13px; min-width: 150px; display: none; z-index: 2; }\n.chart .tip b { display: block; margin-bottom: 4px; color: var(--ink); }\n.chart .tip div { display: flex; justify-content: space-between; gap: 14px; }\n.chart .tip i { display: inline-block; width: 8px; height: 8px; border-radius: 2px; margin-right: 6px; }\n.chart details { margin-top: 6px; font-size: 13px; }\n.chart details summary { cursor: pointer; color: var(--teal); }\n.seg { display: inline-flex; border: 1px solid #c4cfd4; border-radius: 8px; overflow: hidden; }\n.seg button { border: 0; background: #fff; padding: 7px 12px; font: inherit; font-size: 14px; cursor: pointer; color: var(--ink); }\n.seg button.on { background: var(--teal); color: #fff; }\n@media (max-width: 640px) { .charts { grid-template-columns: 1fr; } }\n</style>\n</head>\n<body>\n<header>\n  <h1>Valuation <span>Secrets</span> Admin</h1>\n  <nav id=\"tabs\" class=\"hide\">\n    <button data-tab=\"overview\" class=\"on\">Overview</button>\n    <button data-tab=\"members\">Members</button>\n    <button data-tab=\"valuations\">Valuations</button>\n    <button data-tab=\"plans\">Plans</button>\n    <button data-tab=\"content\">Site content</button>\n    <button data-tab=\"admins\">Admin users</button>\n  </nav>\n  <div class=\"right hide\" id=\"who\"><span id=\"meName\"></span><span id=\"stamp\"></span><button class=\"btn alt\" id=\"refresh\" style=\"padding:5px 10px\">Refresh</button><button class=\"btn alt\" id=\"logout\" style=\"padding:5px 10px\">Sign out</button></div>\n</header>\n\n<main>\n  <div id=\"login\" class=\"card\">\n    <h2>Admin sign-in</h2>\n    <form id=\"emailForm\">\n      <label for=\"lemail\">Email</label>\n      <input type=\"email\" id=\"lemail\" autocomplete=\"username\" style=\"width:100%\" required>\n      <label for=\"lpw\">Password</label>\n      <input type=\"password\" id=\"lpw\" autocomplete=\"current-password\" style=\"width:100%\" required>\n      <div class=\"actions\"><button class=\"btn\" type=\"submit\">Sign in</button></div>\n      <p class=\"muted\">You stay signed in on this computer for 12 hours. No password yet? Ask another admin to send you a link from Admin users.</p>\n      <p><a href=\"#\" id=\"usePass\">Use the admin passcode instead</a></p>\n    </form>\n    <form id=\"loginForm\" class=\"hide\">\n      <p class=\"muted\">Enter the admin passcode. It is kept in this browser tab only and forgotten when you close it.</p>\n      <input type=\"password\" id=\"pass\" autocomplete=\"off\" style=\"width:100%\" placeholder=\"Admin passcode\" required>\n      <div class=\"actions\"><button class=\"btn\" type=\"submit\">Sign in</button></div>\n      <p><a href=\"#\" id=\"useEmail\">Sign in with email instead</a></p>\n    </form>\n    <form id=\"setForm\" class=\"hide\">\n      <p id=\"setIntro\"></p>\n      <label for=\"spw\">New password (at least 8 characters)</label>\n      <input type=\"password\" id=\"spw\" autocomplete=\"new-password\" minlength=\"8\" style=\"width:100%\" required>\n      <label for=\"spw2\">Type it again</label>\n      <input type=\"password\" id=\"spw2\" autocomplete=\"new-password\" minlength=\"8\" style=\"width:100%\" required>\n      <div class=\"actions\"><button class=\"btn\" type=\"submit\">Save password and sign in</button></div>\n    </form>\n    <div class=\"msg err\" id=\"loginMsg\"></div>\n  </div>\n\n  <section id=\"overview\" class=\"hide\"></section>\n  <section id=\"members\" class=\"hide\"></section>\n  <section id=\"valuations\" class=\"hide\"></section>\n  <section id=\"plans\" class=\"hide\"></section>\n  <section id=\"content\" class=\"hide\"></section>\n  <section id=\"admins\" class=\"hide\"></section>\n</main>\n\n<script>\n(function () {\n  var KEY = \"vsAdminKey\", TOK = \"vsAdminToken\";\n  var key = \"\", meEmail = \"\";\n  try { key = sessionStorage.getItem(KEY) || \"\"; } catch (e) {}\n  if (!key) try {\n    var saved = JSON.parse(localStorage.getItem(TOK) || \"null\");\n    if (saved && saved.token && saved.exp > Date.now()) { key = saved.token; meEmail = saved.email || \"\"; }\n  } catch (e) {}\n  var TABS = [\"overview\", \"members\", \"valuations\", \"plans\", \"content\", \"admins\"];\n  var cache = {};\n  var STATUSES = [\"active\", \"trialing\", \"past_due\", \"paused\", \"cancelled\"];\n  var PLAN_NAMES = { trial: \"Free trial\", starter: \"Starter\", pro: \"Pro\", investor: \"Investor\", partner: \"Partner\" };\n  var TOOL_NAMES = { commercial: \"Commercial valuation\", hmo: \"HMO Valuation\", reno: \"Renovation estimate\" };\n\n  function $(id) { return document.getElementById(id); }\n  function el(tag, attrs, kids) {\n    var e = document.createElement(tag);\n    if (attrs) Object.keys(attrs).forEach(function (k) {\n      if (k === \"text\") e.textContent = attrs[k];\n      else if (k === \"cls\") e.className = attrs[k];\n      else if (k.slice(0, 2) === \"on\") e.addEventListener(k.slice(2), attrs[k]);\n      else e.setAttribute(k, attrs[k]);\n    });\n    (kids || []).forEach(function (c) { if (c != null) e.appendChild(typeof c === \"string\" ? document.createTextNode(c) : c); });\n    return e;\n  }\n  function gbp(n, dp) { if (n == null || n === \"\") return \"\"; return \"£\" + Number(n).toLocaleString(\"en-GB\", { minimumFractionDigits: dp || 0, maximumFractionDigits: dp || 0 }); }\n  function day(t) { if (!t) return \"\"; var d = new Date(t); return isNaN(d) ? String(t) : d.toLocaleDateString(\"en-GB\", { day: \"numeric\", month: \"short\", year: \"numeric\" }); }\n  function when(t) { if (!t) return \"\"; var d = new Date(t); return isNaN(d) ? String(t) : d.toLocaleString(\"en-GB\", { day: \"numeric\", month: \"short\", hour: \"2-digit\", minute: \"2-digit\", timeZone: \"Europe/London\" }); }\n  function statusPill(m) {\n    if (!m.active) return el(\"span\", { cls: \"pill off\", text: (m.status || \"off\").replace(/_/g, \" \") });\n    if (/^trial/.test(m.status)) return el(\"span\", { cls: \"pill trial\", text: \"trial\" });\n    return el(\"span\", { cls: \"pill on\", text: \"active\" });\n  }\n  function table(head, rows, opts) {\n    opts = opts || {};\n    var thead = el(\"tr\", null, head.map(function (h, i) { var num = opts.num ? opts.num.indexOf(i) >= 0 : /^(Value|Used|Price|Monthly|Annual|Cost|Count|Range)/.test(h); return el(\"th\", { cls: num ? \"num\" : \"\", text: h }); }));\n    var body = rows.length ? rows : [el(\"tr\", null, [el(\"td\", { colspan: String(head.length), cls: \"muted\", text: opts.empty || \"Nothing yet.\" })])];\n    return el(\"div\", { cls: \"wrap\" }, [el(\"table\", null, [el(\"thead\", null, [thead]), el(\"tbody\", null, body)])]);\n  }\n  function td(v, cls) { return el(\"td\", { cls: cls || \"\" }, [typeof v === \"string\" || typeof v === \"number\" ? String(v) : v]); }\n\n  function api(path, body) {\n    var init = { headers: { Authorization: \"Bearer \" + key } };\n    if (body) { init.method = \"POST\"; init.headers[\"Content-Type\"] = \"application/json\"; init.body = JSON.stringify(body); }\n    return fetch(path, init).then(function (r) {\n      return r.json().catch(function () { return {}; }).then(function (d) {\n        if (r.status === 401) { signOut(d.error || \"Please sign in again.\"); throw new Error(d.error || \"Please sign in again.\"); }\n        if (!r.ok) throw new Error(d.error || (\"Error \" + r.status));\n        return d;\n      });\n    });\n  }\n\n  function signOut(msg) {\n    key = \"\"; meEmail = \"\"; cache = {};\n    try { sessionStorage.removeItem(KEY); } catch (e) {}\n    try { localStorage.removeItem(TOK); } catch (e) {}\n    $(\"login\").classList.remove(\"hide\"); $(\"tabs\").classList.add(\"hide\"); $(\"who\").classList.add(\"hide\");\n    TABS.forEach(function (t) { $(t).classList.add(\"hide\"); });\n    form(\"emailForm\");\n    $(\"loginMsg\").textContent = msg || \"\";\n  }\n\n  var current = \"overview\";\n  function show(tab) {\n    current = tab;\n    Array.prototype.forEach.call(document.querySelectorAll(\"#tabs button\"), function (b) { b.classList.toggle(\"on\", b.getAttribute(\"data-tab\") === tab); });\n    TABS.forEach(function (t) { $(t).classList.toggle(\"hide\", t !== tab); });\n    try { history.replaceState(null, \"\", \"#\" + tab); } catch (e) {}\n    load(tab);\n  }\n  function loading(sec) { sec.textContent = \"\"; sec.appendChild(el(\"div\", { cls: \"card muted\", text: \"Loading...\" })); }\n  function failed(sec, e) { sec.textContent = \"\"; sec.appendChild(el(\"div\", { cls: \"card msg err\", text: e.message })); }\n  function stamp() { $(\"stamp\").textContent = \"Updated \" + new Date().toLocaleTimeString(\"en-GB\", { hour: \"2-digit\", minute: \"2-digit\" }); }\n\n  function load(tab, force) {\n    var sec = $(tab);\n    if (cache[tab] && !force) return;\n    cache[tab] = true;\n    loading(sec);\n    var p = tab === \"overview\" ? loadOverview(sec) : tab === \"members\" ? loadMembers(sec) : tab === \"valuations\" ? loadValuations(sec) : tab === \"content\" ? loadContent(sec) : tab === \"admins\" ? loadAdmins(sec) : loadPlans(sec);\n    p.then(stamp).catch(function (e) { cache[tab] = false; failed(sec, e); });\n  }\n\n\n  // ---------- Graphs (Overview) ----------\n  var SERIES = [\"#257de0\", \"#f47230\", \"#00b894\", \"#f2a600\"]; // validated categorical order (4th only in stacks: adjacent pairs pass)\n  var ONE = \"#074F6E\"; // brand teal for single-series charts\n  var trendRange = \"30d\", trendFrom = \"\", trendTo = \"\";\n  function trendQuery() { return \"/admin/trends?range=\" + trendRange + (trendRange === \"custom\" ? \"&from=\" + trendFrom + \"&to=\" + trendTo : \"\"); }\n  function periodNote(d) {\n    if (d.range !== \"custom\") return null;\n    var f = function (x) { return new Date(x + \"T00:00:00Z\").toLocaleDateString(\"en-GB\", { day: \"numeric\", month: \"short\", year: \"numeric\", timeZone: \"UTC\" }); };\n    return el(\"p\", { cls: \"muted\", style: \"margin:0 0 8px\", text: \"Showing \" + f(d.from) + \" to \" + f(d.to) + \", by \" + (d.unit === \"12m\" ? \"month\" : d.unit === \"12w\" ? \"week\" : \"day\") + \".\" });\n  }\n  var SVGNS = \"http://www.w3.org/2000/svg\";\n  function sv(tag, attrs) { var e = document.createElementNS(SVGNS, tag); Object.keys(attrs || {}).forEach(function (k) { e.setAttribute(k, attrs[k]); }); return e; }\n  function niceMax(v) { if (v <= 0) return 1; var p = Math.pow(10, Math.floor(Math.log10(v))), n = v / p; return (n <= 1 ? 1 : n <= 2 ? 2 : n <= 5 ? 5 : 10) * p; }\n  function bucketLabel(label, range, short) {\n    if (range === \"12m\") return new Date(label + \"-01T00:00:00Z\").toLocaleDateString(\"en-GB\", { month: \"short\", year: short ? undefined : \"numeric\", timeZone: \"UTC\" });\n    var d = new Date(label + \"T00:00:00Z\").toLocaleDateString(\"en-GB\", { day: \"numeric\", month: \"short\", timeZone: \"UTC\" });\n    return range === \"12w\" && !short ? \"Week of \" + d : d;\n  }\n  // opts: { title, sub, kind: \"line\" | \"bars\" | \"stack\", series: [{ key, name, color }], fmt }\n  function chart(rows, range, opts) {\n    var fmt = opts.fmt || function (v) { return String(v); };\n    var box = el(\"div\", { cls: \"card chart\" }, [el(\"h3\", { text: opts.title }), el(\"div\", { cls: \"sub\", text: opts.sub || \"\" })]);\n    if (opts.series.length > 1) box.appendChild(el(\"div\", { cls: \"legend\" }, opts.series.map(function (s) { return el(\"span\", { style: \"--c:\" + s.color, text: s.name }); })));\n    var plot = el(\"div\", { cls: \"plot\" }); box.appendChild(plot);\n    var W = 560, H = 230, L = 44, R = 12, T = 10, B = 26, iw = W - L - R, ih = H - T - B;\n    var svg = sv(\"svg\", { viewBox: \"0 0 \" + W + \" \" + H, preserveAspectRatio: \"none\", role: \"img\", \"aria-label\": opts.title });\n    var n = rows.length;\n    var totals = rows.map(function (r) { return opts.kind === \"stack\" ? opts.series.reduce(function (a, s) { return a + (r[s.key] || 0); }, 0) : Math.max.apply(null, opts.series.map(function (s) { return r[s.key] || 0; })); });\n    var max = niceMax(Math.max.apply(null, totals.concat([0])) * 1.1 / 4) * 4;\n    if (opts.integer && max < 4) max = 4;\n    var y = function (v) { return T + ih - (v / max) * ih; };\n    var step = iw / n, x = function (i) { return L + step * (i + 0.5); };\n    for (var g = 0; g <= 4; g++) {\n      var v = (max / 4) * g;\n      svg.appendChild(sv(\"line\", { x1: L, x2: W - R, y1: y(v), y2: y(v), stroke: g ? \"#e6ecef\" : \"#b8c4ca\", \"stroke-width\": 1 }));\n      var tl = sv(\"text\", { x: L - 6, y: y(v) + 4, \"text-anchor\": \"end\" }); tl.textContent = opts.integer && v % 1 ? \"\" : fmt(v); svg.appendChild(tl);\n    }\n    var every = Math.ceil(n / 6);\n    rows.forEach(function (r, i) {\n      if ((n - 1 - i) % every) return;\n      var t = sv(\"text\", { x: x(i), y: H - 8, \"text-anchor\": \"middle\" }); t.textContent = bucketLabel(r.label, range, true); svg.appendChild(t);\n    });\n    if (opts.kind === \"line\") {\n      opts.series.forEach(function (s) {\n        var d = rows.map(function (r, i) { return (i ? \"L\" : \"M\") + x(i).toFixed(1) + \" \" + y(r[s.key] || 0).toFixed(1); }).join(\" \");\n        if (opts.series.length === 1) svg.appendChild(sv(\"path\", { d: d + \" L\" + x(n - 1) + \" \" + y(0) + \" L\" + x(0) + \" \" + y(0) + \" Z\", fill: s.color, opacity: 0.08 }));\n        svg.appendChild(sv(\"path\", { d: d, fill: \"none\", stroke: s.color, \"stroke-width\": 2, \"stroke-linejoin\": \"round\", \"vector-effect\": \"non-scaling-stroke\" }));\n        var lastV = rows[n - 1][s.key] || 0;\n        svg.appendChild(sv(\"circle\", { cx: x(n - 1), cy: y(lastV), r: 4, fill: s.color, stroke: \"#fff\", \"stroke-width\": 2 }));\n      });\n    } else {\n      var gap = 2, bw = Math.max(2, Math.min(28, step * 0.7));\n      rows.forEach(function (r, i) {\n        if (opts.kind === \"stack\") {\n          var acc = 0;\n          opts.series.forEach(function (s, k) {\n            var v = r[s.key] || 0; if (!v) return;\n            var y0 = y(acc), y1 = y(acc + v); acc += v;\n            var top = opts.series.slice(k + 1).every(function (z) { return !(r[z.key] || 0); });\n            svg.appendChild(sv(\"rect\", { x: x(i) - bw / 2, y: y1, width: bw, height: Math.max(0, y0 - y1 - (acc > v ? gap : 0)), fill: s.color, rx: top ? 3 : 0 }));\n          });\n        } else {\n          var w = (bw - gap * (opts.series.length - 1)) / opts.series.length;\n          opts.series.forEach(function (s, k) {\n            var v = r[s.key] || 0; if (!v) return;\n            svg.appendChild(sv(\"rect\", { x: x(i) - bw / 2 + k * (w + gap), y: y(v), width: w, height: y(0) - y(v), fill: s.color, rx: Math.min(3, w / 2) }));\n          });\n        }\n      });\n    }\n    var hair = sv(\"line\", { y1: T, y2: T + ih, stroke: \"#5d6f78\", \"stroke-width\": 1, \"stroke-dasharray\": \"3 3\", opacity: 0 });\n    svg.appendChild(hair);\n    var tip = el(\"div\", { cls: \"tip\" });\n    var hit = sv(\"rect\", { x: L, y: T, width: iw, height: ih, fill: \"transparent\" });\n    function show(evt) {\n      var rect = svg.getBoundingClientRect(), px = (evt.clientX - rect.left) * (W / rect.width);\n      var i = Math.max(0, Math.min(n - 1, Math.floor((px - L) / step))), r = rows[i];\n      hair.setAttribute(\"x1\", x(i)); hair.setAttribute(\"x2\", x(i)); hair.setAttribute(\"opacity\", 1);\n      tip.textContent = \"\";\n      tip.appendChild(el(\"b\", { text: bucketLabel(r.label, range) }));\n      opts.series.forEach(function (s) { tip.appendChild(el(\"div\", null, [el(\"span\", null, [el(\"i\", { style: \"background:\" + s.color }), s.name]), el(\"span\", { text: fmt(r[s.key] || 0) })])); });\n      if (opts.kind === \"stack\") tip.appendChild(el(\"div\", { style: \"border-top:1px solid var(--line);margin-top:4px;padding-top:4px\" }, [el(\"span\", { text: \"Total\" }), el(\"span\", { text: fmt(totals[i]) })]));\n      tip.style.display = \"block\";\n      var left = (x(i) / W) * rect.width + 12;\n      if (left + 190 > rect.width) left = (x(i) / W) * rect.width - 200;\n      tip.style.left = Math.max(0, left) + \"px\"; tip.style.top = \"8px\";\n    }\n    hit.addEventListener(\"pointermove\", show);\n    hit.addEventListener(\"pointerleave\", function () { tip.style.display = \"none\"; hair.setAttribute(\"opacity\", 0); });\n    svg.appendChild(hit);\n    plot.appendChild(svg); plot.appendChild(tip);\n    var trs = rows.slice().reverse().map(function (r) { return el(\"tr\", null, [td(bucketLabel(r.label, range))].concat(opts.series.map(function (s) { return td(fmt(r[s.key] || 0), \"num\"); }))); });\n    box.appendChild(el(\"details\", null, [el(\"summary\", { text: \"Show as a table\" }), table([range === \"12m\" ? \"Month\" : range === \"12w\" ? \"Week\" : \"Day\"].concat(opts.series.map(function (s) { return s.name; })), trs, { num: opts.series.map(function (s, k) { return k + 1; }) })]));\n    return box;\n  }\n  function drawTrends(holder) {\n    holder.textContent = \"\";\n    holder.appendChild(el(\"div\", { cls: \"card muted\", text: \"Loading graphs...\" }));\n    return api(trendQuery()).then(function (d) {\n      var rows = d.buckets, u = d.unit || trendRange, per = u === \"12m\" ? \"month\" : u === \"12w\" ? \"week\" : \"day\";\n      var int = function (v) { return String(Math.round(v)); };\n      holder.textContent = \"\";\n      var pn = periodNote(d); if (pn) holder.appendChild(pn);\n      holder.appendChild(el(\"div\", { cls: \"charts\" }, [\n        chart(rows, u, { title: \"Members\", sub: \"Paying and on free trial, at the end of each \" + per, kind: \"line\", integer: true, fmt: int,\n          series: [{ key: \"paying\", name: \"Paying\", color: SERIES[0] }, { key: \"trialing\", name: \"On free trial\", color: SERIES[1] }] }),\n        chart(rows, u, { title: \"Estimated monthly revenue\", sub: \"From paying members' plans, at the end of each \" + per, kind: \"line\", fmt: function (v) { return gbp(v); },\n          series: [{ key: \"revenue\", name: \"Monthly revenue\", color: ONE }] }),\n        chart(rows, u, { title: \"Sign-ups and cancellations\", sub: \"New members and members who cancelled or lapsed, each \" + per, kind: \"bars\", integer: true, fmt: int,\n          series: [{ key: \"signups\", name: \"Sign-ups\", color: SERIES[0] }, { key: \"cancels\", name: \"Cancellations\", color: SERIES[1] }] }),\n        chart(rows, u, { title: \"Valuations and checks run\", sub: \"By members, each \" + per + \" (tests left out)\", kind: \"stack\", integer: true, fmt: int,\n          series: [{ key: \"valuations\", name: \"Instant Valuations\", color: SERIES[0] }, { key: \"checks\", name: \"HMO, commercial and renovation checks\", color: SERIES[1] }, { key: \"xrays\", name: \"Equity X-Ray requests\", color: SERIES[2] }] }),\n        chart(rows, u, { title: \"AI check cost\", sub: \"What the HMO, commercial and renovation checks cost us, each \" + per, kind: \"bars\", fmt: function (v) { return gbp(v, 2); },\n          series: [{ key: \"aiCost\", name: \"Cost\", color: ONE }] }),\n      ]));\n      holder.appendChild(el(\"p\", { cls: \"muted\", text: \"Test accounts are left out. Plan and status changes are recorded from 4 December 2026; before that, the graphs work them out from each member's join date and, for cancelled members, the date of their last change. Revenue uses today's plan prices.\" }));\n    });\n  }\n  function trendsCard(title, draw) {\n    title = title || \"How the business is going\"; draw = draw || drawTrends;\n    var holder = el(\"div\");\n    function redraw() { draw(holder).catch(function (e) { holder.textContent = \"\"; holder.appendChild(el(\"div\", { cls: \"card msg err\", text: e.message })); }); }\n    var today = new Date().toISOString().slice(0, 10);\n    var fromIn = el(\"input\", { type: \"date\", max: today, \"aria-label\": \"From\" }), toIn = el(\"input\", { type: \"date\", max: today, \"aria-label\": \"To\" });\n    if (!trendFrom) { trendFrom = new Date(Date.now() - 89 * 86400000).toISOString().slice(0, 10); trendTo = today; }\n    fromIn.value = trendFrom; toIn.value = trendTo;\n    var apply = el(\"button\", { cls: \"btn\", text: \"Show\" });\n    var customBox = el(\"div\", { cls: \"bar\", style: \"margin:0;display:\" + (trendRange === \"custom\" ? \"flex\" : \"none\") }, [el(\"label\", { style: \"margin:0\", text: \"From\" }), fromIn, el(\"label\", { style: \"margin:0\", text: \"to\" }), toIn, apply]);\n    apply.addEventListener(\"click\", function () {\n      if (!fromIn.value || !toIn.value) return;\n      trendFrom = fromIn.value; trendTo = toIn.value; trendRange = \"custom\"; redraw();\n    });\n    var seg = el(\"div\", { cls: \"seg\" }, [[\"30d\", \"Last 30 days\"], [\"12w\", \"Last 12 weeks\"], [\"12m\", \"Last 12 months\"], [\"custom\", \"Custom\"]].map(function (o) {\n      var b = el(\"button\", { cls: o[0] === trendRange ? \"on\" : \"\", text: o[1] });\n      b.addEventListener(\"click\", function () {\n        Array.prototype.forEach.call(seg.children, function (c) { c.classList.toggle(\"on\", c === b); });\n        customBox.style.display = o[0] === \"custom\" ? \"flex\" : \"none\";\n        trendRange = o[0];\n        redraw();\n      });\n      return b;\n    }));\n    var wrap = el(\"div\", null, [el(\"div\", { cls: \"bar\", style: \"margin:8px 0 12px\" }, [el(\"h2\", { text: title, style: \"margin:0;font-size:16px;color:var(--deep)\" }), seg, customBox]), holder]);\n    draw(holder).catch(function (e) { holder.textContent = \"\"; holder.appendChild(el(\"div\", { cls: \"card msg err\", text: e.message })); });\n    return wrap;\n  }\n\n  // ---------- Overview ----------\n  function loadOverview(sec) {\n    return api(\"/admin/overview\").then(function (d) {\n      sec.textContent = \"\";\n      var m = d.members, t = d.thisMonth;\n      var monthName = new Date(d.month + \"-01T00:00:00Z\").toLocaleDateString(\"en-GB\", { month: \"long\", year: \"numeric\", timeZone: \"UTC\" });\n      function tile(n, l) { return el(\"div\", { cls: \"tile\" }, [el(\"div\", { cls: \"n\", text: String(n) }), el(\"div\", { cls: \"l\", text: l })]); }\n      sec.appendChild(el(\"div\", { cls: \"tiles\" }, [\n        tile(m.paying, \"Paying members\"), tile(m.trialing, \"On free trial\"), tile(gbp(d.revenue.monthly), \"Estimated monthly revenue\"),\n        tile(m.newThisMonth, \"New in \" + monthName), tile(m.offThisMonth, \"Cancelled or lapsed in \" + monthName),\n      ]));\n      sec.appendChild(el(\"div\", { cls: \"tiles\" }, [\n        tile(t.valuations, \"Instant Valuations in \" + monthName), tile(t.aiChecks, \"HMO, commercial and renovation checks in \" + monthName),\n        tile(gbp(t.aiCostGbp, 2), \"AI check cost in \" + monthName), tile(t.xrays, \"Equity X-Ray requests in \" + monthName),\n      ]));\n      sec.appendChild(trendsCard());\n      var rows = Object.keys(m.byPlan).map(function (k) {\n        var b = m.byPlan[k];\n        return el(\"tr\", null, [td(PLAN_NAMES[k] || k), td(String(b.active), \"num\"), td(String(b.trialing), \"num\"), td(String(b.off), \"num\")]);\n      });\n      sec.appendChild(el(\"div\", { cls: \"card\" }, [el(\"h2\", { text: \"Members by plan\" }), table([\"Plan\", \"Active\", \"On trial\", \"Cancelled\"], rows, { num: [1, 2, 3] }),\n        el(\"p\", { cls: \"muted\", text: \"Test accounts (\" + m.test + \") are left out of these numbers and the revenue. Revenue is an estimate from each member's plan and billing period; Stripe in GHL Payments has the real figures.\" })]));\n      var vrows = d.recentValuations.map(function (v) {\n        return el(\"tr\", null, [td(when(v.t)), td([v.address, v.postcode].filter(Boolean).join(\", \")), td(gbp(v.saleValue), \"num\"), td(v.memberName || v.member)]);\n      });\n      sec.appendChild(el(\"div\", { cls: \"card\" }, [el(\"h2\", { text: \"Latest Instant Valuations\" }), table([\"When\", \"Property\", \"Value\", \"Member\"], vrows, { empty: \"No valuations yet.\" })]));\n    });\n  }\n\n  // ---------- Members ----------\n  var members = [];\n  // Filters and sort are kept while you work, so they survive saving a member.\n  var mState = { q: \"\", plan: \"\", status: \"\", billing: \"\", pw: \"\", from: \"\", to: \"\", hideTest: false, sort: \"joined\", dir: -1 };\n  function usedVals(m) { var a = m.allowances || {}; return a.valuations ? (m.used.pd + m.used.ai) : m.used.pd; }\n  function statusKey(m) { return !m.active ? \"3 \" + m.status : /^trial/.test(m.status) ? \"2 trial\" : \"1 active\"; }\n  var SORTS = {\n    name: function (m) { return (m.name || m.email || \"\").toLowerCase(); },\n    plan: function (m) { return [\"starter\", \"pro\", \"investor\", \"partner\"].indexOf(m.plan); },\n    status: statusKey,\n    used: usedVals,\n    checks: function (m) { return m.used.ai; },\n    monthly: function (m) { return m.monthly || 0; },\n    joined: function (m) { return m.joined || \"\"; },\n  };\n  function filtered() {\n    var s = mState.q.trim().toLowerCase();\n    var rows = members.filter(function (m) {\n      if (s && (m.name + \" \" + m.email + \" \" + m.id + \" \" + (m.note || \"\")).toLowerCase().indexOf(s) < 0) return false;\n      if (mState.plan && m.plan !== mState.plan) return false;\n      var st = mState.status;\n      if (st === \"on\" && !(m.active && !/^trial/.test(m.status))) return false;\n      if (st === \"trial\" && !(m.active && /^trial/.test(m.status))) return false;\n      if (st === \"off\" && m.active) return false;\n      if (st === \"test\" && !m.test) return false;\n      if (mState.hideTest && m.test) return false;\n      if (mState.billing && (m.billing || \"monthly\") !== mState.billing) return false;\n      if (mState.pw === \"yes\" && !m.passwordSet) return false;\n      if (mState.pw === \"no\" && m.passwordSet) return false;\n      var j = String(m.joined || \"\").slice(0, 10);\n      if (mState.from && j < mState.from) return false;\n      if (mState.to && j > mState.to) return false;\n      return true;\n    });\n    var key = SORTS[mState.sort] || SORTS.joined, dir = mState.dir;\n    return rows.sort(function (a, b) { var x = key(a), y = key(b); return (x < y ? -1 : x > y ? 1 : 0) * dir || String(a.name).localeCompare(String(b.name)); });\n  }\n  function csvCell(v) {\n    var t = v == null ? \"\" : String(v);\n    if (/^[=+\\-@\\t\\r]/.test(t)) t = \"'\" + t; // stops spreadsheets running a cell as a formula\n    return /[\",\\n]/.test(t) ? '\"' + t.replace(/\"/g, '\"\"') + '\"' : t;\n  }\n  function exportMembers(rows) {\n    var head = [\"Member id\", \"Name\", \"Email\", \"Plan\", \"Status\", \"Test account\", \"Billing\", \"Monthly value (GBP)\", \"Joined\", \"Last change\", \"Password set\", \"Valuations used this month\", \"Valuation allowance\", \"HMO, commercial or renovation checks used\", \"Extra valuations this month\", \"Extra checks this month\", \"Extra X-Rays this month\", \"Note\"];\n    var lines = [head.map(csvCell).join(\",\")].concat(rows.map(function (m) {\n      var a = m.allowances || {}, b = m.bonus || {};\n      return [m.id, m.name, m.email, PLAN_NAMES[m.plan] || m.plan, m.active ? (/^trial/.test(m.status) ? \"trial\" : \"active\") : m.status, m.test ? \"yes\" : \"no\", m.billing || \"monthly\", m.monthly, String(m.joined || \"\").slice(0, 10), String(m.updated || \"\").slice(0, 10), m.passwordSet ? \"yes\" : \"no\", usedVals(m), a.pd != null ? a.pd : \"\", m.used.ai, b.pd || 0, b.ai || 0, b.xray || 0, m.note || \"\"].map(csvCell).join(\",\");\n    }));\n    var blob = new Blob([\"\\ufeff\" + lines.join(\"\\r\\n\")], { type: \"text/csv;charset=utf-8\" });\n    var a = el(\"a\", { href: URL.createObjectURL(blob), download: \"vs-members-\" + new Date().toISOString().slice(0, 10) + \".csv\" });\n    document.body.appendChild(a); a.click(); setTimeout(function () { URL.revokeObjectURL(a.href); a.remove(); }, 1000);\n  }\n\n  function loadMembers(sec) {\n    return api(\"/admin/members\").then(function (d) {\n      members = d.members;\n      sec.textContent = \"\";\n      function bind(e, k, evt) { e.value = mState[k]; e.addEventListener(evt || \"input\", function () { mState[k] = e.value; draw(); }); return e; }\n      function opts(list) { return list.map(function (o) { return el(\"option\", { value: o[0], text: o[1] }); }); }\n      var q = bind(el(\"input\", { type: \"search\", placeholder: \"Search name, email, id or note\", style: \"min-width:240px\" }), \"q\");\n      var planSel = bind(el(\"select\", null, opts([[\"\", \"All plans\"], [\"starter\", \"Starter\"], [\"pro\", \"Pro\"], [\"investor\", \"Investor\"], [\"partner\", \"Partner\"]])), \"plan\");\n      var stSel = bind(el(\"select\", null, opts([[\"\", \"Any status\"], [\"on\", \"Active (paying)\"], [\"trial\", \"On trial\"], [\"off\", \"Cancelled or off\"], [\"test\", \"Test accounts only\"]])), \"status\");\n      var billSel = bind(el(\"select\", null, opts([[\"\", \"Any billing\"], [\"monthly\", \"Monthly\"], [\"annual\", \"Annual\"]])), \"billing\");\n      var pwSel = bind(el(\"select\", null, opts([[\"\", \"Password: any\"], [\"yes\", \"Password set\"], [\"no\", \"No password yet\"]])), \"pw\");\n      var from = bind(el(\"input\", { type: \"date\", title: \"Joined from\" }), \"from\");\n      var to = bind(el(\"input\", { type: \"date\", title: \"Joined to\" }), \"to\");\n      var hide = el(\"input\", { type: \"checkbox\" }); hide.checked = mState.hideTest; hide.addEventListener(\"input\", function () { mState.hideTest = hide.checked; draw(); });\n      var sortSel = el(\"select\", null, opts([[\"joined:-1\", \"Sort: newest first\"], [\"joined:1\", \"Sort: oldest first\"], [\"name:1\", \"Sort: name A to Z\"], [\"name:-1\", \"Sort: name Z to A\"], [\"plan:-1\", \"Sort: plan, highest first\"], [\"status:1\", \"Sort: status\"], [\"used:-1\", \"Sort: most valuations used\"], [\"monthly:-1\", \"Sort: highest monthly value\"]]));\n      function syncSort() { sortSel.value = mState.sort + \":\" + mState.dir; if (sortSel.selectedIndex < 0) sortSel.value = \"\"; }\n      sortSel.addEventListener(\"input\", function () { var p = sortSel.value.split(\":\"); mState.sort = p[0]; mState.dir = Number(p[1]); draw(); });\n      var clear = el(\"button\", { cls: \"btn alt\", text: \"Clear filters\", onclick: function () {\n        [\"q\", \"plan\", \"status\", \"billing\", \"pw\", \"from\", \"to\"].forEach(function (k) { mState[k] = \"\"; });\n        mState.hideTest = false; reopenList();\n      } });\n      var exportBtn = el(\"button\", { cls: \"btn alt\", text: \"Export CSV\" });\n      var addBtn = el(\"button\", { cls: \"btn olive\", text: \"Add a member\", onclick: function () { openMember(null); } });\n      var count = el(\"span\", { cls: \"muted\" });\n      var list = el(\"div\");\n      var detail = el(\"div\", { id: \"memberDetail\" });\n      var cols = [[\"Member\", \"name\"], [\"Plan\", \"plan\"], [\"Status\", \"status\"], [\"Used valuations\", \"used\", \"num\"], [\"Used HMO, commercial or renovation checks\", \"checks\", \"num\"], [\"Monthly value\", \"monthly\", \"num\"], [\"Joined\", \"joined\"]];\n      function draw() {\n        var rows = filtered();\n        syncSort();\n        count.textContent = \"Showing \" + rows.length + \" of \" + members.length;\n        exportBtn.onclick = function () { exportMembers(rows); };\n        var thead = el(\"tr\", null, cols.map(function (c) {\n          var on = mState.sort === c[1];\n          return el(\"th\", { cls: (c[2] || \"\") + \" sortable\", title: \"Sort by \" + c[0].toLowerCase(), style: \"cursor:pointer;user-select:none\", onclick: function () {\n            if (mState.sort === c[1]) mState.dir = -mState.dir; else { mState.sort = c[1]; mState.dir = c[1] === \"name\" || c[1] === \"status\" ? 1 : -1; }\n            draw();\n          } }, [c[0] + (on ? (mState.dir > 0 ? \" ▲\" : \" ▼\") : \"\")]);\n        }));\n        var body = rows.map(function (m) {\n          var a = m.allowances || { pd: 0, ai: 0 };\n          return el(\"tr\", { cls: \"click\", onclick: function () { openMember(m); } }, [\n            td(el(\"div\", null, [el(\"div\", { text: m.name || \"(no name)\" }), el(\"div\", { cls: \"muted\", text: m.email })])),\n            td(PLAN_NAMES[m.plan] || m.plan), td(el(\"span\", null, [statusPill(m), m.test ? \" \" : null, m.test ? el(\"span\", { cls: \"pill test\", text: \"test\" }) : null])),\n            a.valuations ? td(usedVals(m) + \" of \" + a.pd, \"num\") : td(m.used.pd + \" of \" + a.pd, \"num\"), a.valuations ? td(String(m.used.ai), \"num\") : td(m.used.ai + \" of \" + a.ai, \"num\"),\n            td(m.monthly ? gbp(m.monthly, 2) : \"\", \"num\"), td(day(m.joined)),\n          ]);\n        });\n        if (!body.length) body = [el(\"tr\", null, [el(\"td\", { colspan: String(cols.length), cls: \"muted\", text: members.length ? \"No members match.\" : \"No members yet.\" })])];\n        list.textContent = \"\";\n        list.appendChild(el(\"div\", { cls: \"wrap\" }, [el(\"table\", null, [el(\"thead\", null, [thead]), el(\"tbody\", null, body)])]));\n      }\n      function reopenList() { loadMembers(sec); }\n      sec.appendChild(detail);\n      sec.appendChild(el(\"div\", { cls: \"card\" }, [el(\"h2\", { text: \"Members (\" + members.length + \")\" }),\n        el(\"div\", { cls: \"bar\" }, [q, planSel, stSel, billSel, pwSel]),\n        el(\"div\", { cls: \"bar\" }, [el(\"label\", { style: \"margin:0\" }, [\"Joined from\"]), from, el(\"label\", { style: \"margin:0\" }, [\"to\"]), to, el(\"label\", { style: \"margin:0;color:inherit\" }, [hide, \" Hide test accounts\"]), clear]),\n        el(\"div\", { cls: \"bar\" }, [sortSel, exportBtn, addBtn, count]), list,\n        el(\"p\", { cls: \"muted\", text: \"Click a column heading to sort by it, click again to reverse. Export CSV downloads the members shown, with your filters applied. Use this month counts reset on the 1st.\" })]));\n      draw();\n      return null;\n    });\n  }\n\n  function field(lbl, input) { return el(\"div\", null, [el(\"label\", { text: lbl }), input]); }\n  function sel(opts, val) { return el(\"select\", null, opts.map(function (o) { var e = el(\"option\", { value: o[0], text: o[1] }); if (o[0] === val) e.selected = true; return e; })); }\n\n  function reopen(id, text) {\n    cache.overview = false; cache.valuations = false; cache.members = true;\n    return loadMembers($(\"members\")).then(function () {\n      stamp();\n      var m = members.filter(function (x) { return x.id === id; })[0];\n      if (m) openMember(m, text);\n    });\n  }\n\n  function openMember(m, note) {\n    var box = $(\"memberDetail\");\n    box.textContent = \"\";\n    var isNew = !m;\n    m = m || { id: \"\", name: \"\", email: \"\", plan: \"starter\", status: \"active\", billing: \"monthly\", test: false, note: \"\", bonus: { pd: 0, ai: 0, xray: 0 }, used: { pd: 0, ai: 0 } };\n    var msg = el(\"div\", { cls: \"msg\" });\n    function say(text, ok) { msg.className = \"msg \" + (ok ? \"ok\" : \"err\"); msg.textContent = text; }\n    if (note) say(note, true);\n    var idIn = el(\"input\", { value: m.id, placeholder: \"GHL contact id\", style: \"width:100%\" });\n    var nameIn = el(\"input\", { value: m.name, style: \"width:100%\" });\n    var emailIn = el(\"input\", { type: \"email\", value: m.email, style: \"width:100%\" });\n    var planIn = sel([[\"starter\", \"Starter\"], [\"pro\", \"Pro\"], [\"investor\", \"Investor\"], [\"partner\", \"Partner\"]], m.plan);\n    var statusIn = sel(STATUSES.map(function (s) { return [s, s.replace(/_/g, \" \")]; }).concat(STATUSES.indexOf(m.status) < 0 && m.status ? [[m.status, m.status.replace(/_/g, \" \")]] : []), m.status);\n    var billIn = sel([[\"monthly\", \"Monthly\"], [\"annual\", \"Annual\"]], m.billing || \"monthly\");\n    var testIn = el(\"input\", { type: \"checkbox\" }); testIn.checked = !!m.test;\n    var noteIn = el(\"textarea\", { placeholder: \"Private note (only shown here)\" }); noteIn.value = m.note || \"\";\n    var save = el(\"button\", { cls: \"btn\", text: isNew ? \"Add member\" : \"Save changes\" });\n    save.addEventListener(\"click\", function () {\n      save.disabled = true;\n      var body = { id: idIn.value.trim(), name: nameIn.value.trim(), email: emailIn.value.trim(), plan: planIn.value, status: statusIn.value, billing: billIn.value, test: testIn.checked, note: noteIn.value };\n      api(\"/admin/member\", body).then(function () {\n        return reopen(body.id, isNew ? \"Member added.\" : \"Saved. Access follows the status straight away.\");\n      }).catch(function (e) { say(e.message); save.disabled = false; });\n    });\n\n    var kids = [el(\"h2\", { text: isNew ? \"Add a member\" : (m.name || m.email || m.id) })];\n    if (isNew) kids.push(el(\"p\", { cls: \"muted\", text: \"Normally members are added by GHL after checkout. Add one by hand only for a comp or a fix. The id must be their GHL contact id, so sign-in emails reach them.\" }));\n    else kids.push(el(\"div\", { cls: \"kv\" }, [\n      el(\"div\", { text: \"Member id\" }), el(\"div\", { text: m.id }),\n      el(\"div\", { text: \"Joined\" }), el(\"div\", { text: when(m.joined) }),\n      el(\"div\", { text: \"Last change\" }), el(\"div\", { text: when(m.updated) }),\n      el(\"div\", { text: \"Password\" }), el(\"div\", { text: m.passwordSet ? \"Set \" + day(m.passwordSet) : (m.setupSent ? \"Not set yet (account email sent \" + day(m.setupSent) + \")\" : \"Not set yet\") }),\n      el(\"div\", { text: \"This month\" }), el(\"div\", { text: m.used.pd + \" Instant Valuations, \" + m.used.ai + \" HMO, commercial or renovation checks\" }),\n      el(\"div\", { text: \"Allowance\" }), el(\"div\", { text: m.allowances ? (m.allowances.valuations ? m.allowances.pd + \" valuations (any tool) and \" : m.allowances.pd + \" valuations, \" + m.allowances.ai + \" AI checks, \") + m.allowances.xray + \" X-Rays a month\" : \"None (not active)\" }),\n      el(\"div\", { text: \"Monthly value\" }), el(\"div\", { text: gbp(m.monthly, 2) }),\n    ]));\n    kids.push(el(\"div\", { cls: \"grid2\" }, [\n      isNew ? field(\"GHL contact id\", idIn) : null, field(\"Name\", nameIn), field(\"Email\", emailIn), field(\"Plan\", planIn), field(\"Status\", statusIn), field(\"Billing\", billIn),\n      el(\"div\", null, [el(\"label\", { text: \"Test account\" }), el(\"label\", { style: \"color:inherit\" }, [testIn, \" Leave out of numbers and revenue\"])]),\n    ]));\n    kids.push(el(\"div\", { style: \"margin-top:12px\" }, [field(\"Note\", noteIn)]));\n    kids.push(el(\"p\", { cls: \"muted\", text: \"Changing the plan or status here changes access on the site straight away. It does not change billing: cancel, refund or change a subscription in GHL Payments, which then updates this record.\" }));\n    var acts = [save];\n    if (!isNew) {\n      var linkBtn = el(\"button\", { cls: \"btn alt\", text: m.passwordSet ? \"Email a password reset link\" : \"Resend the Create your account email\" });\n      linkBtn.addEventListener(\"click\", function () {\n        linkBtn.disabled = true;\n        api(\"/admin/member/link\", { id: m.id }).then(function (d) { say(\"Sent the \\\"\" + d.sent + \"\\\" email.\", true); }).catch(function (e) { say(e.message); }).then(function () { linkBtn.disabled = false; });\n      });\n      acts.push(linkBtn);\n    }\n    acts.push(el(\"button\", { cls: \"btn alt\", text: \"Close\", onclick: function () { box.textContent = \"\"; } }));\n    kids.push(el(\"div\", { cls: \"actions\" }, acts));\n    if (!isNew) {\n      var b = m.bonus || { pd: 0, ai: 0, xray: 0 };\n      var pd = el(\"input\", { type: \"number\", min: \"0\", max: \"100\", value: String(b.pd) });\n      var shared = !!(m.allowances && m.allowances.valuations);\n      var ai = el(\"input\", { type: shared ? \"hidden\" : \"number\", min: \"0\", max: \"100\", value: String(b.ai) });\n      var xr = el(\"input\", { type: \"number\", min: \"0\", max: \"100\", value: String(b.xray) });\n      var give = el(\"button\", { cls: \"btn alt\", text: \"Save extra allowance\" });\n      give.addEventListener(\"click\", function () {\n        give.disabled = true;\n        api(\"/admin/member/bonus\", { id: m.id, pd: pd.value, ai: ai.value, xray: xr.value }).then(function () {\n          return reopen(m.id, \"Extra allowance saved for this month.\");\n        }).catch(function (e) { say(e.message); give.disabled = false; });\n      });\n      kids.push(el(\"h2\", { text: \"Extra allowance this month\", style: \"margin-top:20px\" }));\n      kids.push(el(\"p\", { cls: \"muted\", text: \"On top of the plan, until the end of this month. Use it for goodwill or a top-up paid outside the site.\" }));\n      kids.push(el(\"div\", { cls: \"bar\" }, [field(shared ? \"Valuations (any tool)\" : \"Instant Valuations\", pd), shared ? ai : field(\"AI checks\", ai), field(\"Equity X-Rays\", xr), el(\"div\", { style: \"align-self:flex-end\" }, [give])]));\n    }\n    kids.push(msg);\n    box.appendChild(el(\"div\", { cls: \"card detail\" }, kids));\n    box.scrollIntoView({ behavior: \"smooth\", block: \"start\" });\n  }\n\n  // ---------- Valuations ----------\n  var vState = { q: \"\", month: \"\", kind: \"\", member: \"\", from: \"\", to: \"\", tests: false, sort: \"t\", dir: -1 };\n  function loadValuations(sec) {\n    return Promise.all([api(\"/admin/valuations\"), api(\"/admin/history\"), api(\"/admin/xray\"), members.length ? Promise.resolve({ members: members }) : api(\"/admin/members\")]).then(function (r) {\n      var vals = r[0].items, checks = r[1].items, xrays = r[2].items;\n      members = r[3].members;\n      var names = {}, testIds = {};\n      members.forEach(function (m) { names[m.id] = m.name || m.email || m.id; if (m.test) testIds[m.id] = 1; });\n      var all = vals.map(function (v) {\n        return { t: v.t, kind: \"Instant Valuation\", member: v.member, place: [v.address, v.postcode].filter(Boolean).join(\", \"), postcode: v.postcode || \"\",\n          detail: [v.type ? v.type.replace(/_/g, \" \") : \"\", v.beds != null ? v.beds + \" bed\" : \"\", v.sqft ? Number(v.sqft).toLocaleString(\"en-GB\") + \" sq ft\" : \"\"].filter(Boolean).join(\", \"),\n          result: gbp(v.saleValue) + (v.low && v.high ? \" (\" + gbp(v.low) + \" to \" + gbp(v.high) + \")\" : \"\") + (v.refinanceValue ? \", refinance \" + gbp(v.refinanceValue) : \"\") + (v.resaleValue ? \", resale \" + gbp(v.resaleValue) : \"\"),\n          value: v.saleValue || null, low: v.low, high: v.high, refinance: v.refinanceValue, resale: v.resaleValue, confidence: v.confidence || \"\",\n          test: !!testIds[v.member] };\n      }).concat(checks.map(function (c) {\n        return { t: c.t, kind: TOOL_NAMES[c.tool] || c.tool, check: true, member: c.member || \"\", place: c.place, detail: c.detail, result: c.result, cost: c.cost && c.cost.gbp, confidence: c.confidence || \"\", test: !!c.test || !!testIds[c.member] };\n      })).concat(xrays.map(function (x) {\n        return { t: x.t, kind: \"Equity X-Ray request\", member: x.member || \"\", place: [(x.property || {}).address, (x.property || {}).postcode].filter(Boolean).join(\", \") || x.ref, detail: x.ref || \"\", result: \"Request received\", test: !!x.test || !!testIds[x.member] };\n      }));\n\n      sec.textContent = \"\";\n      function bind(e, k) { if (e.type === \"checkbox\") e.checked = vState[k]; else e.value = vState[k]; e.addEventListener(\"input\", function () { vState[k] = e.type === \"checkbox\" ? e.checked : e.value; draw(); }); return e; }\n      function opts(list) { return list.map(function (o) { return el(\"option\", { value: o[0], text: o[1] }); }); }\n      var months = {};\n      all.forEach(function (x) { months[String(x.t).slice(0, 7)] = 1; });\n      var q = bind(el(\"input\", { type: \"search\", placeholder: \"Search property, postcode, details or result\", style: \"min-width:280px\" }), \"q\");\n      var monthSel = bind(el(\"select\", null, opts([[\"\", \"All months\"]].concat(Object.keys(months).sort().reverse().map(function (k) {\n        return [k, new Date(k + \"-01T00:00:00Z\").toLocaleDateString(\"en-GB\", { month: \"long\", year: \"numeric\", timeZone: \"UTC\" })];\n      })))), \"month\");\n      var kindSel = bind(el(\"select\", null, opts([[\"\", \"Everything\"], [\"Instant Valuation\", \"Instant Valuations\"], [\"checks\", \"HMO, commercial and renovation checks\"], [\"Equity X-Ray request\", \"Equity X-Ray requests\"]])), \"kind\");\n      var memSel = bind(el(\"select\", null, opts([[\"\", \"All members\"]].concat(Object.keys(names).sort(function (a, b) { return names[a].localeCompare(names[b]); }).map(function (id) { return [id, names[id]]; })))), \"member\");\n      var from = bind(el(\"input\", { type: \"date\", title: \"From\" }), \"from\");\n      var to = bind(el(\"input\", { type: \"date\", title: \"To\" }), \"to\");\n      var testIn = bind(el(\"input\", { type: \"checkbox\" }), \"tests\");\n      var sortSel = el(\"select\", null, opts([[\"t:-1\", \"Sort: newest first\"], [\"t:1\", \"Sort: oldest first\"], [\"value:-1\", \"Sort: highest value\"], [\"value:1\", \"Sort: lowest value\"], [\"cost:-1\", \"Sort: highest cost\"], [\"member:1\", \"Sort: member A to Z\"], [\"kind:1\", \"Sort: type\"]]));\n      sortSel.addEventListener(\"input\", function () { var p = sortSel.value.split(\":\"); vState.sort = p[0]; vState.dir = Number(p[1]); draw(); });\n      var clear = el(\"button\", { cls: \"btn alt\", text: \"Clear filters\", onclick: function () {\n        [\"q\", \"month\", \"kind\", \"member\", \"from\", \"to\"].forEach(function (k) { vState[k] = \"\"; }); vState.tests = false; loadValuations(sec);\n      } });\n      var exportBtn = el(\"button\", { cls: \"btn alt\", text: \"Export CSV\" });\n      var count = el(\"span\", { cls: \"muted\" });\n      var list = el(\"div\");\n      var KEYS = {\n        t: function (x) { return x.t || \"\"; }, kind: function (x) { return x.kind; }, member: function (x) { return String(names[x.member] || x.member || \"\").toLowerCase(); },\n        place: function (x) { return String(x.place || \"\").toLowerCase(); }, value: function (x) { return x.value == null ? -1 : x.value; }, cost: function (x) { return x.cost == null ? -1 : x.cost; },\n      };\n      var cols = [[\"When\", \"t\"], [\"Type\", \"kind\"], [\"Member\", \"member\"], [\"Property\", \"place\"], [\"Details\"], [\"Result\", \"value\"], [\"Cost\", \"cost\", \"num\"]];\n      function filtered() {\n        var s = vState.q.trim().toLowerCase();\n        var rows = all.filter(function (x) {\n          if (s && [x.place, x.detail, x.result, x.postcode].join(\" \").toLowerCase().indexOf(s) < 0) return false;\n          if (vState.month && String(x.t).slice(0, 7) !== vState.month) return false;\n          if (vState.kind === \"checks\" ? !x.check : vState.kind && x.kind !== vState.kind) return false;\n          if (vState.member && x.member !== vState.member) return false;\n          var d = String(x.t).slice(0, 10);\n          if (vState.from && d < vState.from) return false;\n          if (vState.to && d > vState.to) return false;\n          if (!vState.tests && x.test) return false;\n          return true;\n        });\n        var key = KEYS[vState.sort] || KEYS.t, dir = vState.dir;\n        return rows.sort(function (a, b) { var p = key(a), q2 = key(b); return (p < q2 ? -1 : p > q2 ? 1 : 0) * dir || String(b.t).localeCompare(String(a.t)); });\n      }\n      function exportRows(rows) {\n        var head = [\"Date and time (UK)\", \"Type\", \"Member\", \"Member id\", \"Property\", \"Details\", \"Value (GBP)\", \"Low (GBP)\", \"High (GBP)\", \"Refinance (GBP)\", \"Resale (GBP)\", \"Confidence\", \"Result\", \"AI cost (GBP)\", \"Test\"];\n        var lines = [head.map(csvCell).join(\",\")].concat(rows.map(function (x) {\n          var t = new Date(x.t).toLocaleString(\"en-GB\", { timeZone: \"Europe/London\", day: \"2-digit\", month: \"2-digit\", year: \"numeric\", hour: \"2-digit\", minute: \"2-digit\" }).replace(\",\", \"\");\n          return [t, x.kind, names[x.member] || \"\", x.member, x.place, x.detail, x.value, x.low, x.high, x.refinance, x.resale, x.confidence, x.result, x.cost, x.test ? \"yes\" : \"no\"].map(csvCell).join(\",\");\n        }));\n        var blob = new Blob([\"﻿\" + lines.join(\"\\r\\n\")], { type: \"text/csv;charset=utf-8\" });\n        var a = el(\"a\", { href: URL.createObjectURL(blob), download: \"vs-valuations-\" + new Date().toISOString().slice(0, 10) + \".csv\" });\n        document.body.appendChild(a); a.click(); setTimeout(function () { URL.revokeObjectURL(a.href); a.remove(); }, 1000);\n      }\n      function draw() {\n        var rows = filtered();\n        sortSel.value = vState.sort + \":\" + vState.dir; if (sortSel.selectedIndex < 0) sortSel.value = \"\";\n        count.textContent = \"Showing \" + rows.length + \" of \" + all.length + (rows.length > 500 ? \" (first 500 on screen, all in the export)\" : \"\");\n        exportBtn.onclick = function () { exportRows(rows); };\n        var thead = el(\"tr\", null, cols.map(function (c) {\n          if (!c[1]) return el(\"th\", { text: c[0] });\n          var on = vState.sort === c[1];\n          return el(\"th\", { cls: c[2] || \"\", title: \"Sort by \" + c[0].toLowerCase(), style: \"cursor:pointer;user-select:none\", onclick: function () {\n            if (vState.sort === c[1]) vState.dir = -vState.dir; else { vState.sort = c[1]; vState.dir = c[1] === \"member\" || c[1] === \"kind\" || c[1] === \"place\" ? 1 : -1; }\n            draw();\n          } }, [c[0] + (on ? (vState.dir > 0 ? \" ▲\" : \" ▼\") : \"\")]);\n        }));\n        var body = rows.slice(0, 500).map(function (x) {\n          return el(\"tr\", null, [td(when(x.t)), td(el(\"span\", null, [x.kind, x.test ? \" \" : null, x.test ? el(\"span\", { cls: \"pill test\", text: \"test\" }) : null])), td(names[x.member] || x.member || \"\"), td(x.place || \"\"), td(x.detail || \"\"), td(x.result || \"\"), td(x.cost != null ? gbp(x.cost, 2) : \"\", \"num\")]);\n        });\n        if (!body.length) body = [el(\"tr\", null, [el(\"td\", { colspan: String(cols.length), cls: \"muted\", text: \"Nothing matches.\" })])];\n        list.textContent = \"\";\n        list.appendChild(el(\"div\", { cls: \"wrap\" }, [el(\"table\", null, [el(\"thead\", null, [thead]), el(\"tbody\", null, body)])]));\n      }\n      sec.appendChild(el(\"div\", { cls: \"card\" }, [el(\"h2\", { text: \"Valuations and checks run\" }),\n        el(\"div\", { cls: \"bar\" }, [q, kindSel, memSel, monthSel]),\n        el(\"div\", { cls: \"bar\" }, [el(\"label\", { style: \"margin:0\" }, [\"From\"]), from, el(\"label\", { style: \"margin:0\" }, [\"to\"]), to, el(\"label\", { style: \"margin:0;color:inherit\" }, [testIn, \" Show tests\"]), clear]),\n        el(\"div\", { cls: \"bar\" }, [sortSel, exportBtn, count]), list,\n        el(\"p\", { cls: \"muted\", text: \"Click a column heading to sort by it, click again to reverse. Export CSV downloads everything shown, with your filters applied. Instant Valuations are listed in full from 3 December; earlier ones come from each member's last 50. Cost is the AI cost of each check. Valuations by test accounts are marked test.\" })]));\n      draw();\n    });\n  }\n\n  function drawPlanTrends(holder) {\n    holder.textContent = \"\";\n    holder.appendChild(el(\"div\", { cls: \"card muted\", text: \"Loading graphs...\" }));\n    return api(trendQuery()).then(function (d) {\n      var rows = d.buckets, u = d.unit || trendRange, per = u === \"12m\" ? \"month\" : u === \"12w\" ? \"week\" : \"day\";\n      var int = function (v) { return String(Math.round(v)); };\n      var keys = [\"starter\", \"pro\", \"investor\", \"partner\"];\n      function ser(prefix) { return keys.map(function (k, i) { return { key: prefix + k, name: PLAN_NAMES[k], color: SERIES[i] }; }); }\n      holder.textContent = \"\";\n      var pn = periodNote(d); if (pn) holder.appendChild(pn);\n      holder.appendChild(el(\"div\", { cls: \"charts\" }, [\n        chart(rows, u, { title: \"Paying members by plan\", sub: \"At the end of each \" + per, kind: \"stack\", integer: true, fmt: int, series: ser(\"plan_\") }),\n        chart(rows, u, { title: \"Estimated monthly revenue by plan\", sub: \"At the end of each \" + per + \", annual plans counted as a twelfth\", kind: \"stack\", fmt: function (v) { return gbp(v); }, series: ser(\"rev_\") }),\n        chart(rows, u, { title: \"Free trials by plan\", sub: \"Members on a free trial at the end of each \" + per, kind: \"stack\", integer: true, fmt: int, series: ser(\"trial_\") }),\n      ]));\n      holder.appendChild(el(\"p\", { cls: \"muted\", text: \"Test accounts are left out. Plan changes are recorded from 4 December 2026; before that, each member is counted on the plan they are on now. Revenue uses today's plan prices.\" }));\n    });\n  }\n\n  // ---------- Plans ----------\n  function loadPlans(sec) {\n    return Promise.all([api(\"/admin/plans\"), members.length ? Promise.resolve({ members: members }) : api(\"/admin/members\")]).then(function (r) {\n      members = r[1].members;\n      sec.textContent = \"\";\n      var rows = r[0].plans.map(function (p) {\n        var n = members.filter(function (m) { return m.plan === p.id && m.active && !m.test && !/^trial/.test(m.status); }).length;\n        return el(\"tr\", null, [td(p.name), td(p.monthly ? gbp(p.monthly) : \"Free\", \"num\"), td(p.annual ? gbp(p.annual) : \"\", \"num\"), td(String(p.pd), \"num\"), r[0].shared ? null : td(String(p.ai), \"num\"), td(String(p.xray), \"num\"), td(p.id === \"trial\" ? \"\" : String(n), \"num\")]);\n      });\n      sec.appendChild(el(\"div\", { cls: \"card\" }, [el(\"h2\", { text: \"Plans and allowances\" }),\n        table([\"Plan\", \"Monthly\", \"Annual\", \"Valuations a month\" + (r[0].shared ? \" (any tool)\" : \"\"), r[0].shared ? null : \"AI checks a month\", \"X-Rays a month\", \"Paying now\"].filter(Boolean), rows, { num: r[0].shared ? [1, 2, 3, 4, 5] : [1, 2, 3, 4, 5, 6] }),\n        el(\"p\", { cls: \"muted\", text: \"Prices include VAT. The free trial is 7 days on Starter. Allowances reset on the 1st of each month.\" + (r[0].shared ? \" One valuations allowance covers Instant Valuations and the HMO, commercial and renovation checks.\" : \"\") + \" Prices are charged by Stripe through GHL, so a price change is made there (and here, so the revenue estimate matches). To give one member more this month, use Extra allowance on their page in Members.\" })]));\n      sec.appendChild(trendsCard(\"Plans over time\", drawPlanTrends));\n    });\n  }\n\n  // ---------- Site content ----------\n  function loadContent(sec) {\n    return api(\"/admin/content\").then(function (d) {\n      var c = d.content || {};\n      var bn = c.banner || { show: true }, q = c.quick || {};\n      sec.textContent = \"\";\n      function inp(v, max, ph) { var e = el(\"input\", { maxlength: String(max), placeholder: ph || \"\", style: \"width:100%\" }); e.value = v || \"\"; return e; }\n      var show = el(\"input\", { type: \"checkbox\" }); show.checked = bn.show !== false;\n      var bTitle = inp(bn.title, 60, \"Free live training:\");\n      var bText = inp(bn.text, 160, \"Finding below-market-value deals in 2027 · Thu 7pm GMT\");\n      var bButton = inp(bn.button, 30, \"Save my seat\");\n      var bLink = inp(bn.link, 300, \"https://...\");\n      var qEyebrow = inp(q.eyebrow, 40, \"Quick valuation\");\n      var qHead = inp(q.headline, 80, \"What's it really worth?\");\n      var qIntro = el(\"textarea\", { maxlength: \"300\", placeholder: \"Enter a postcode and house number. You'll get an estimated value...\" }); qIntro.value = q.intro || \"\";\n      var msg = el(\"div\", { cls: \"msg\" });\n      var preview = el(\"div\", { style: \"display:flex;gap:12px;align-items:center;justify-content:space-between;flex-wrap:wrap;background:#eef3d6;border-radius:8px;padding:12px 14px;margin:12px 0\" });\n      function drawPreview() {\n        preview.textContent = \"\";\n        preview.style.opacity = show.checked ? \"1\" : \".35\";\n        preview.appendChild(el(\"span\", null, [el(\"b\", { text: bTitle.value || bTitle.placeholder }), \" \", el(\"span\", { cls: \"muted\", text: bText.value || bText.placeholder })]));\n        if (bButton.value || !bLink.value) preview.appendChild(el(\"span\", { cls: \"btn\", style: \"background:var(--deep);padding:6px 12px;font-size:13px\", text: bButton.value || bButton.placeholder }));\n      }\n      [show, bTitle, bText, bButton, bLink].forEach(function (x) { x.addEventListener(\"input\", drawPreview); });\n      drawPreview();\n      var save = el(\"button\", { cls: \"btn\", text: \"Save and publish\" });\n      save.addEventListener(\"click\", function () {\n        save.disabled = true; msg.textContent = \"\";\n        api(\"/admin/content\", { banner: { show: show.checked, title: bTitle.value, text: bText.value, button: bButton.value, link: bLink.value }, quick: { eyebrow: qEyebrow.value, headline: qHead.value, intro: qIntro.value } })\n          .then(function (r) { msg.className = \"msg ok\"; msg.textContent = \"Saved \" + when(r.content.updated) + \". The site shows it within a minute (refresh the page to see it).\"; })\n          .catch(function (e) { msg.className = \"msg err\"; msg.textContent = e.message; })\n          .then(function () { save.disabled = false; });\n      });\n      sec.appendChild(el(\"div\", { cls: \"card\" }, [\n        el(\"h2\", { text: \"Announcement banner (top of the members' dashboard)\" }),\n        el(\"label\", { style: \"color:inherit;margin-bottom:12px\" }, [show, \" Show the banner\"]),\n        el(\"div\", { cls: \"grid2\" }, [field(\"Bold start\", bTitle), field(\"Message\", bText), field(\"Button text\", bButton), field(\"Button link (optional)\", bLink)]),\n        el(\"p\", { cls: \"muted\", text: \"Preview:\" }), preview,\n        el(\"p\", { cls: \"muted\", text: \"With a link, the button opens it in a new tab. Without a link, the button keeps the page's own behaviour.\" }),\n      ]));\n      sec.appendChild(el(\"div\", { cls: \"card\" }, [\n        el(\"h2\", { text: \"Quick valuation box\" }),\n        el(\"div\", { cls: \"grid2\" }, [field(\"Small label above\", qEyebrow), field(\"Headline\", qHead)]),\n        el(\"div\", { style: \"margin-top:12px\" }, [field(\"Intro text\", qIntro)]),\n      ]));\n      sec.appendChild(el(\"div\", { cls: \"card\" }, [\n        el(\"p\", { cls: \"muted\", text: \"Leave a box empty to keep the site's own wording. Changes go live on the site within a minute, with no GHL editing.\" + (c.updated ? \" Last saved \" + when(c.updated) + \".\" : \"\") }),\n        el(\"div\", { cls: \"actions\" }, [save]), msg,\n      ]));\n    });\n  }\n\n  // ---------- Admin users ----------\n  function loadAdmins(sec) {\n    return api(\"/admin/users\").then(function (d) {\n      sec.textContent = \"\";\n      var linkBox = el(\"div\");\n      function showLink(email, link) {\n        linkBox.textContent = \"\";\n        var inp = el(\"input\", { readonly: \"readonly\", style: \"width:100%\" }); inp.value = link;\n        var copy = el(\"button\", { cls: \"btn\", text: \"Copy link\" });\n        copy.addEventListener(\"click\", function () {\n          inp.select();\n          var done = function () { copy.textContent = \"Copied\"; };\n          if (navigator.clipboard) navigator.clipboard.writeText(link).then(done, function () { document.execCommand(\"copy\"); done(); }); else { document.execCommand(\"copy\"); done(); }\n        });\n        linkBox.appendChild(el(\"div\", { cls: \"card\", style: \"border-color:var(--olive)\" }, [\n          el(\"h3\", { text: \"Password link for \" + email }),\n          el(\"p\", { cls: \"muted\", text: \"Send this link to them yourself (or open it if it's for you). It works once and lasts 7 days. Anyone with the link can set the password, so only send it to that person.\" }),\n          inp, el(\"div\", { cls: \"actions\" }, [copy])]));\n      }\n      var rows = d.users.map(function (u) {\n        var again = el(\"button\", { cls: \"btn alt\", text: u.passwordSet ? \"Password reset link\" : \"New set-up link\" });\n        again.addEventListener(\"click\", function () { api(\"/admin/users/link\", { email: u.email }).then(function (r) { showLink(u.email, r.link); }).catch(function (e) { alert(e.message); }); });\n        var rm = el(\"button\", { cls: \"btn alt\", text: \"Remove\" });\n        if (u.email === d.me) rm.disabled = true;\n        rm.addEventListener(\"click\", function () {\n          if (!confirm(\"Remove \" + u.email + \"? They will be signed out and can't sign in again.\")) return;\n          api(\"/admin/users/remove\", { email: u.email }).then(function () { load(\"admins\", true); }).catch(function (e) { alert(e.message); });\n        });\n        return el(\"tr\", null, [td(u.name || \"\"), td(u.email + (u.email === d.me ? \" (you)\" : \"\")), td(u.passwordSet ? \"Set\" : \"Not yet\"), td(u.last ? when(u.last) : \"Never\"), td(el(\"div\", { cls: \"bar\", style: \"margin:0\" }, [again, rm]))]);\n      });\n      var nm = el(\"input\", { placeholder: \"Name\", maxlength: \"80\" }), em = el(\"input\", { type: \"email\", placeholder: \"Email address\", style: \"min-width:260px\" });\n      var add = el(\"button\", { cls: \"btn olive\", text: \"Add admin user\" }), msg = el(\"div\", { cls: \"msg err\" });\n      add.addEventListener(\"click\", function () {\n        msg.textContent = \"\";\n        api(\"/admin/users\", { email: em.value, name: nm.value }).then(function (r) {\n          cache.admins = false; return loadAdmins(sec).then(function () { var lb = sec.querySelector(\"[data-linkbox]\"); if (lb) lb.__show(r.user.email, r.link); });\n        }).catch(function (e) { msg.textContent = e.message; });\n      });\n      linkBox.setAttribute(\"data-linkbox\", \"1\"); linkBox.__show = showLink;\n      sec.appendChild(el(\"div\", { cls: \"card\" }, [el(\"h2\", { text: \"Admin users\" }),\n        el(\"p\", { cls: \"muted\", text: \"People who can sign in to this dashboard with their email and password. Add someone, then send them the link so they can choose a password. The admin passcode still works as a backup.\" }),\n        el(\"div\", { cls: \"bar\" }, [nm, em, add]), msg,\n        table([\"Name\", \"Email\", \"Password\", \"Last signed in\", \"\"], rows, { empty: \"No admin users yet. Add yourself first.\" })]));\n      sec.appendChild(linkBox);\n    });\n  }\n\n  // ---------- Start ----------\n  function start() {\n    $(\"login\").classList.add(\"hide\"); $(\"tabs\").classList.remove(\"hide\"); $(\"who\").classList.remove(\"hide\");\n    $(\"meName\").textContent = meEmail ? meEmail + \"  \" : \"\";\n    var h = (location.hash || \"\").slice(1);\n    show(TABS.indexOf(h) >= 0 ? h : \"overview\");\n  }\n  function signedIn(r) {\n    key = r.token; meEmail = r.user.email;\n    try { localStorage.setItem(TOK, JSON.stringify({ token: r.token, email: r.user.email, exp: Date.now() + 11.5 * 3600 * 1000 })); } catch (e) {}\n    $(\"lpw\").value = \"\"; $(\"spw\").value = \"\"; $(\"spw2\").value = \"\";\n    try { history.replaceState(null, \"\", \"#overview\"); } catch (e) {}\n    start();\n  }\n  function post(path, body) {\n    return fetch(path, { method: \"POST\", headers: { \"Content-Type\": \"application/json\" }, body: JSON.stringify(body) }).then(function (r) {\n      return r.json().catch(function () { return {}; }).then(function (d) { if (!r.ok) throw new Error(d.error || (\"Error \" + r.status)); return d; });\n    });\n  }\n  function form(which) {\n    [\"emailForm\", \"loginForm\", \"setForm\"].forEach(function (f) { $(f).classList.toggle(\"hide\", f !== which); });\n    $(\"loginMsg\").textContent = \"\";\n  }\n  $(\"usePass\").addEventListener(\"click\", function (e) { e.preventDefault(); form(\"loginForm\"); });\n  $(\"useEmail\").addEventListener(\"click\", function (e) { e.preventDefault(); form(\"emailForm\"); });\n  $(\"emailForm\").addEventListener(\"submit\", function (e) {\n    e.preventDefault();\n    $(\"loginMsg\").textContent = \"\";\n    post(\"/admin/login\", { email: $(\"lemail\").value, password: $(\"lpw\").value }).then(signedIn).catch(function (err) { $(\"loginMsg\").textContent = err.message; });\n  });\n  $(\"loginForm\").addEventListener(\"submit\", function (e) {\n    e.preventDefault();\n    key = $(\"pass\").value.trim();\n    $(\"loginMsg\").textContent = \"\";\n    api(\"/admin/plans\").then(function () {\n      try { sessionStorage.setItem(KEY, key); } catch (e2) {}\n      $(\"pass\").value = \"\";\n      start();\n    }).catch(function (err) { if (key) $(\"loginMsg\").textContent = err.message; });\n  });\n  var setCode = ((location.hash || \"\").match(/^#set=([a-f0-9]{48})$/) || [])[1];\n  $(\"setForm\").addEventListener(\"submit\", function (e) {\n    e.preventDefault();\n    if ($(\"spw\").value !== $(\"spw2\").value) { $(\"loginMsg\").textContent = \"The two passwords don't match.\"; return; }\n    $(\"loginMsg\").textContent = \"\";\n    post(\"/admin/setpw\", { code: setCode, password: $(\"spw\").value }).then(signedIn).catch(function (err) { $(\"loginMsg\").textContent = err.message; });\n  });\n  if (setCode) {\n    key = \"\"; form(\"setForm\");\n    $(\"setIntro\").textContent = \"Checking your link...\";\n    post(\"/admin/setpw\", { code: setCode, check: true }).then(function (r) {\n      $(\"setIntro\").textContent = (r.setup ? \"Choose a password for \" : \"Choose a new password for \") + r.email + \".\";\n    }).catch(function (err) { form(\"emailForm\"); $(\"loginMsg\").textContent = err.message + \" Ask another admin for a new link.\"; });\n  }\n  Array.prototype.forEach.call(document.querySelectorAll(\"#tabs button\"), function (b) { b.addEventListener(\"click\", function () { show(b.getAttribute(\"data-tab\")); }); });\n  $(\"refresh\").addEventListener(\"click\", function () { cache = {}; load(current, true); });\n  $(\"logout\").addEventListener(\"click\", function () { signOut(\"\"); });\n  if (key && !setCode) start();\n})();\n</script>\n</body>\n</html>\n";
 // ADMIN_HTML end
 
 // ---------------------------------------------------------------------------
@@ -3470,4 +4256,227 @@ async function siteContentResponse(env, cors) {
     status: 200,
     headers: { "Content-Type": "application/json", "Cache-Control": "public, max-age=60", ...cors },
   });
+}
+
+// ---------------------------------------------------------------------------
+// Admin Dashboard graphs: members, revenue, sign-ups and usage over time.
+// Buckets: 30d = days, 12w = weeks (Monday start), 12m = calendar months (all UTC).
+// A member's plan and status at a moment come from their history (recorded from 4 Dec 2026).
+// Before that, it is worked out from what we know: joined date, current status, and
+// for cancelled members the date of their last change.
+
+// Custom period: from/to are YYYY-MM-DD (inclusive). Up to 62 days shows days, up to 26 weeks shows
+// weeks, longer shows months (at most 60).
+export function customPeriod(from, to, now) {
+  const ok = (v) => /^\d{4}-\d{2}-\d{2}$/.test(String(v || "")) && !isNaN(Date.parse(v + "T00:00:00Z"));
+  if (!ok(from) || !ok(to)) return null;
+  let a = new Date(from + "T00:00:00Z"), b = new Date(to + "T00:00:00Z");
+  if (a > b) [a, b] = [b, a];
+  const today = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
+  if (b > today) b = today;
+  if (a > b) a = b;
+  const days = Math.round((b - a) / 86400000) + 1;
+  const unit = days <= 62 ? "30d" : days <= 182 ? "12w" : "12m";
+  return { from: a, to: b, unit };
+}
+
+export function trendBuckets(range, now, custom) {
+  const d0 = (d) => new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate()));
+  const out = [];
+  if (custom) {
+    const { from, to, unit } = custom;
+    const endAll = new Date(to.getTime() + 86400000);
+    if (unit === "12m") {
+      for (let s = new Date(Date.UTC(from.getUTCFullYear(), from.getUTCMonth(), 1)); s < endAll && out.length < 60;) {
+        const e = new Date(Date.UTC(s.getUTCFullYear(), s.getUTCMonth() + 1, 1));
+        out.push({ start: s, end: e, label: s.toISOString().slice(0, 7) });
+        s = e;
+      }
+    } else {
+      const step = unit === "12w" ? 7 : 1;
+      let s = unit === "12w" ? new Date(from.getTime() - ((from.getUTCDay() + 6) % 7) * 86400000) : from;
+      for (; s < endAll; s = new Date(s.getTime() + step * 86400000)) {
+        out.push({ start: s, end: new Date(s.getTime() + step * 86400000), label: s.toISOString().slice(0, 10) });
+      }
+    }
+    return out;
+  }
+  if (range === "12m") {
+    for (let i = 11; i >= 0; i--) {
+      const s = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - i, 1));
+      const e = new Date(Date.UTC(s.getUTCFullYear(), s.getUTCMonth() + 1, 1));
+      out.push({ start: s, end: e, label: s.toISOString().slice(0, 7) });
+    }
+  } else if (range === "12w") {
+    const today = d0(now);
+    const monday = new Date(today.getTime() - ((today.getUTCDay() + 6) % 7) * 86400000);
+    for (let i = 11; i >= 0; i--) {
+      const s = new Date(monday.getTime() - i * 7 * 86400000);
+      out.push({ start: s, end: new Date(s.getTime() + 7 * 86400000), label: s.toISOString().slice(0, 10) });
+    }
+  } else {
+    const today = d0(now);
+    for (let i = 29; i >= 0; i--) {
+      const s = new Date(today.getTime() - i * 86400000);
+      out.push({ start: s, end: new Date(s.getTime() + 86400000), label: s.toISOString().slice(0, 10) });
+    }
+  }
+  return out;
+}
+
+// { plan, status, billing, test } at time t, or null if not a member yet.
+export function memberStateAt(m, t) {
+  const ts = t.toISOString();
+  if (!m.joined || ts < m.joined) return null;
+  const h = Array.isArray(m.history) ? m.history.filter((x) => x && x.t) : [];
+  const last = h.filter((x) => x.t <= ts).pop();
+  if (last) return { plan: last.plan, status: last.status, billing: last.billing || "monthly", test: !!last.test };
+  if (h.length) {
+    // Before the first recorded change: assume they were on the first recorded plan, as a trial if it says so, else active.
+    const f = h[0];
+    return { plan: f.plan, status: String(f.status).startsWith("trial") ? f.status : (statusOn(f.status) ? f.status : "active"), billing: f.billing || "monthly", test: !!f.test };
+  }
+  if (!m.active && m.updated && ts >= m.updated) return { plan: m.plan, status: m.status, billing: m.billing || "monthly", test: !!m.test };
+  return { plan: m.plan, status: m.active ? m.status : "active", billing: m.billing || "monthly", test: !!m.test };
+}
+
+export function memberTrends(all, vals, checks, xrays, range, now, custom) {
+  const buckets = trendBuckets(range, now, custom);
+  const nowIso = now.toISOString();
+  const inB = (t, b) => { const x = String(t || ""); return x >= b.start.toISOString() && x < b.end.toISOString(); };
+  const testIds = new Set(all.filter((m) => m.test).map((m) => m.id));
+  const real = all.filter((m) => !m.test);
+  const rows = buckets.map((b) => {
+    const at = b.end.toISOString() > nowIso ? now : new Date(b.end.getTime() - 1);
+    let paying = 0, trialing = 0, revenue = 0, signups = 0, cancels = 0;
+    const byPlan = {};
+    for (const k of Object.keys(PLAN_PRICES)) { byPlan["plan_" + k] = 0; byPlan["rev_" + k] = 0; byPlan["trial_" + k] = 0; }
+    for (const m of real) {
+      const st = memberStateAt(m, at);
+      if (st && !st.test && statusOn(st.status)) {
+        if (String(st.status).startsWith("trial")) {
+          trialing++;
+          if (("trial_" + st.plan) in byPlan) byPlan["trial_" + st.plan]++;
+        } else {
+          paying++;
+          const p = PLAN_PRICES[st.plan] || 0;
+          const r = st.billing === "annual" ? (p * 10) / 12 : p;
+          revenue += r;
+          if (("plan_" + st.plan) in byPlan) { byPlan["plan_" + st.plan]++; byPlan["rev_" + st.plan] += r; }
+        }
+      }
+      if (inB(m.joined, b)) signups++;
+      const before = memberStateAt(m, new Date(b.start.getTime() - 1));
+      if (before && statusOn(before.status) && st && !statusOn(st.status)) cancels++;
+    }
+    return {
+      label: b.label, start: b.start.toISOString(), end: b.end.toISOString(),
+      paying, trialing, revenue: Math.round(revenue * 100) / 100, signups, cancels,
+      ...Object.fromEntries(Object.entries(byPlan).map(([k, v]) => [k, Math.round(v * 100) / 100])),
+      valuations: vals.filter((v) => inB(v.t, b) && !testIds.has(v.member)).length,
+      checks: checks.filter((c) => inB(c.t, b) && !c.test).length,
+      xrays: xrays.filter((x) => inB(x.t, b) && !x.test).length,
+      aiCost: Math.round(checks.filter((c) => inB(c.t, b)).reduce((s, c) => s + ((c.cost && c.cost.gbp) || 0), 0) * 100) / 100,
+    };
+  });
+  return { buckets: rows, historyFrom: "2026-12-04" };
+}
+
+// ---------- Admin users: email and password sign-in for the Admin Dashboard ----------
+// KV: adminuser:<email> = { email, name, added, by, pw: { salt, iter, hash, set }, last, sv },
+//     adminlink:<sha of code> = email (7 days). Sessions are signed with ADMIN_KEY, so changing the
+//     passcode in Cloudflare signs every admin out. Removing a user (or a new password) ends their sessions.
+const ADMIN_SESSION_HOURS = 12;
+const ADMIN_LINK_TTL = 7 * 86400;
+function b64u(s) { return btoa(unescape(encodeURIComponent(s))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, ""); }
+function unb64u(s) { return decodeURIComponent(escape(atob(s.replace(/-/g, "+").replace(/_/g, "/")))); }
+async function getAdminUser(env, email) {
+  try { return JSON.parse((await env.USAGE.get("adminuser:" + email)) || "null"); } catch (e) { return null; }
+}
+async function makeAdminToken(env, u) {
+  const exp = Math.floor(Date.now() / 1000) + ADMIN_SESSION_HOURS * 3600;
+  const body = `adm.${b64u(u.email)}.${u.sv || 0}.${exp}`;
+  return `${body}.${await hmacHex(env.ADMIN_KEY, body)}`;
+}
+export async function verifyAdminToken(env, token) {
+  const m = /^adm\.([A-Za-z0-9_-]{1,400})\.(\d{1,9})\.(\d{10})\.([a-f0-9]{64})$/.exec(String(token || ""));
+  if (!m || Number(m[3]) < Date.now() / 1000) return null;
+  const body = `adm.${m[1]}.${m[2]}.${m[3]}`;
+  if (!sameKey(m[4], await hmacHex(env.ADMIN_KEY, body))) return null;
+  let email; try { email = unb64u(m[1]); } catch (e) { return null; }
+  const u = await getAdminUser(env, email);
+  if (!u || !u.pw || String(u.sv || 0) !== m[2]) return null;
+  return { email: u.email, name: u.name || "" };
+}
+async function makeAdminLink(env, url, email) {
+  const code = newCode();
+  await env.USAGE.put("adminlink:" + (await sha(code)), email, { expirationTtl: ADMIN_LINK_TTL });
+  return `${url.origin}/admin#set=${code}`;
+}
+function adminUserView(u) { return { email: u.email, name: u.name || "", added: u.added || "", by: u.by || "", passwordSet: !!u.pw, last: u.last || "" }; }
+
+async function adminUserAuth(request, env, url, cors, ip) {
+  let b; try { b = await request.json(); } catch (e) { b = null; }
+  if (!b || typeof b !== "object") return json({ error: "Invalid request." }, 400, cors);
+  if (url.pathname === "/admin/setpw") {
+    if (!(await underLimit(env, "adminsetpw:" + ip, 20, 3600))) return json({ error: "Too many tries. Please try again in an hour." }, 429, cors);
+    const code = String(b.code || "");
+    if (!/^[a-f0-9]{48}$/.test(code)) return json({ error: "This link has expired or was already used." }, 401, cors);
+    const key = "adminlink:" + (await sha(code));
+    const email = await env.USAGE.get(key);
+    const u = email && (await getAdminUser(env, email));
+    if (!u) return json({ error: "This link has expired or was already used." }, 401, cors);
+    if (b.check) return json({ ok: true, email: u.email, name: u.name || "", setup: !u.pw }, 200, cors);
+    const problem = passwordProblem(b.password, u.email);
+    if (problem) return json({ error: problem }, 400, cors);
+    await env.USAGE.delete(key);
+    const salt = hex(crypto.getRandomValues(new Uint8Array(16)));
+    const saved = { ...u, pw: { salt, iter: PW_ITERATIONS, hash: await pwHash(b.password, salt, PW_ITERATIONS), set: new Date().toISOString() }, sv: (u.sv || 0) + 1, last: new Date().toISOString() };
+    await env.USAGE.put("adminuser:" + u.email, JSON.stringify(saved));
+    await env.USAGE.delete("adminpwfail:" + u.email);
+    return json({ ok: true, token: await makeAdminToken(env, saved), user: adminUserView(saved) }, 200, cors);
+  }
+  // /admin/login
+  const email = cleanEmail(b.email);
+  const wrong = json({ error: "That email and password don't match." }, 401, cors);
+  if (!email || typeof b.password !== "string" || !b.password) return wrong;
+  if (!(await underLimit(env, "adminlogin:" + ip, 20, 3600))) return json({ error: "Too many sign-in attempts. Please try again in an hour." }, 429, cors);
+  const failKey = "adminpwfail:" + email;
+  if (parseInt((await env.USAGE.get(failKey)) || "0", 10) >= 10) return json({ error: "Too many wrong passwords for this email. Please try again in an hour." }, 429, cors);
+  const u = await getAdminUser(env, email);
+  const ok = !!(u && u.pw && sameKey(await pwHash(b.password.slice(0, 200), u.pw.salt, u.pw.iter || PW_ITERATIONS), u.pw.hash));
+  if (!ok) { await underLimit(env, failKey, 1000, 3600); return wrong; }
+  await env.USAGE.delete(failKey);
+  const today = new Date().toISOString().slice(0, 10);
+  if (String(u.last || "").slice(0, 10) !== today) await env.USAGE.put("adminuser:" + u.email, JSON.stringify({ ...u, last: new Date().toISOString() }));
+  return json({ ok: true, token: await makeAdminToken(env, u), user: adminUserView(u) }, 200, cors);
+}
+
+async function adminUsersRoute(request, env, url, cors, who) {
+  const by = who.passcode ? "passcode" : who.email;
+  if (request.method === "GET" && url.pathname === "/admin/users") {
+    const list = await listAll(env, "adminuser:", 200);
+    return json({ ok: true, me: who.passcode ? null : who.email, users: list.map(adminUserView).sort((a, b) => a.email.localeCompare(b.email)) }, 200, cors);
+  }
+  if (request.method !== "POST") return json({ error: "Not found" }, 404, cors);
+  let b; try { b = await request.json(); } catch (e) { b = null; }
+  const email = cleanEmail(b && b.email);
+  if (!email) return json({ error: "Please enter a valid email address." }, 400, cors);
+  if (url.pathname === "/admin/users") {
+    const old = await getAdminUser(env, email);
+    const name = String((b && b.name) || (old && old.name) || "").trim().slice(0, 80);
+    const u = old ? { ...old, name } : { email, name, added: new Date().toISOString(), by, sv: 0 };
+    await env.USAGE.put("adminuser:" + email, JSON.stringify(u));
+    return json({ ok: true, user: adminUserView(u), link: await makeAdminLink(env, url, email) }, 200, cors);
+  }
+  if (url.pathname === "/admin/users/link") {
+    if (!(await getAdminUser(env, email))) return json({ error: "That person isn't an admin user." }, 404, cors);
+    return json({ ok: true, link: await makeAdminLink(env, url, email) }, 200, cors);
+  }
+  if (url.pathname === "/admin/users/remove") {
+    if (!who.passcode && who.email === email) return json({ error: "You can't remove yourself. Ask another admin, or use the passcode." }, 400, cors);
+    await env.USAGE.delete("adminuser:" + email);
+    return json({ ok: true }, 200, cors);
+  }
+  return json({ error: "Not found" }, 404, cors);
 }

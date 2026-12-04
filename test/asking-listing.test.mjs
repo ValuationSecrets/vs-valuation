@@ -67,3 +67,21 @@ test("back-test can use our Land Registry sales as test subjects and labels conf
   assert.ok(withLr.rows.filter((r) => r.source === "lr").length > 0);
   assert.ok(withLr.rows.every((r) => r.skipped || ["high", "medium", "low"].includes(r.confidence)));
 });
+
+import { avmDisagreement, avmQueueAdd } from "../worker.js";
+test("a figure more than 20% from the last sale or PropertyData drops to Low", () => {
+  const a = { ok: true, asIsValue: 300000, confidence: "high", refinanceConfidence: "high", resaleConfidence: "medium", evidence: {} };
+  assert.equal(avmDisagreement(a, { lastSale: 280000, propertyData: 310000 }), a);
+  const r = avmDisagreement(a, { lastSale: 230000, propertyData: null });
+  assert.equal(r.confidence, "low"); assert.equal(r.resaleConfidence, "low");
+  assert.equal(r.evidence.disagreement[0].check, "lastSale");
+  assert.equal(r.asIsValue, 300000, "the figure itself is unchanged");
+});
+test("database queue adds each postcode once and caps its length", () => {
+  let q = avmQueueAdd(null, "LS6 3HN");
+  assert.deepEqual(q.list, ["LS6 3HN"]);
+  assert.equal(avmQueueAdd(q, "LS6 3HN"), null);
+  q = avmQueueAdd(q, "M20 2LN");
+  assert.equal(q.list.length, 2);
+  assert.equal(avmQueueAdd({ list: ["A", "B"] }, "C", 2), null);
+});

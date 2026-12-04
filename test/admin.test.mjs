@@ -146,3 +146,107 @@ test("old plans stay until PRICING_V2=1 is set", async () => {
   const on = await (await call(envNew(), "/admin/plans")).json();
   assert.equal(on.shared, true);
 });
+
+test("trends: members, revenue, sign-ups, cancellations and usage over time", async () => {
+  const { memberTrends, memberStateAt, trendBuckets } = await import("../worker.js");
+  const now = new Date("2026-12-04T05:00:00Z");
+  assert.equal(trendBuckets("30d", now).length, 30);
+  assert.equal(trendBuckets("12w", now)[11].label, "2026-11-30", "weeks start on Monday");
+  assert.equal(trendBuckets("12m", now)[0].label, "2026-01");
+  const all = [
+    { id: "a", plan: "pro", status: "active", active: true, joined: "2026-11-20T10:00:00Z", billing: "monthly" },
+    { id: "b", plan: "starter", status: "cancelled", active: false, joined: "2026-11-25T10:00:00Z", updated: "2026-12-02T10:00:00Z" },
+    { id: "c", plan: "investor", status: "active", active: true, joined: "2026-12-01T09:00:00Z", billing: "annual",
+      history: [{ t: "2026-12-01T09:00:00Z", plan: "investor", status: "trialing" }, { t: "2026-12-03T09:00:00Z", plan: "investor", status: "active", billing: "annual" }] },
+    { id: "t", plan: "partner", status: "active", active: true, joined: "2026-11-01T00:00:00Z", test: true },
+  ];
+  assert.equal(memberStateAt(all[2], new Date("2026-12-02T00:00:00Z")).status, "trialing");
+  assert.equal(memberStateAt(all[1], new Date("2026-11-30T00:00:00Z")).status, "active");
+  assert.equal(memberStateAt(all[1], new Date("2026-12-03T00:00:00Z")).status, "cancelled");
+  const vals = [{ t: "2026-12-03T12:00:00Z", member: "a" }, { t: "2026-12-03T13:00:00Z", member: "t" }];
+  const checks = [{ t: "2026-12-03T12:00:00Z", cost: { gbp: 0.2 } }, { t: "2026-12-03T14:00:00Z", test: true, cost: { gbp: 0.1 } }];
+  const r = memberTrends(all, vals, checks, [], "30d", now).buckets;
+  const day = (l) => r.find((x) => x.label === l);
+  assert.deepEqual([day("2026-11-30").paying, day("2026-11-30").trialing], [2, 0]);
+  assert.deepEqual([day("2026-12-01").paying, day("2026-12-01").trialing, day("2026-12-01").signups], [2, 1, 1]);
+  assert.equal(day("2026-12-02").cancels, 1);
+  assert.deepEqual([day("2026-12-03").paying, day("2026-12-03").trialing], [2, 0]);
+  const P = (await import("../worker.js")).PLAN_PRICES;
+  assert.equal(day("2026-12-04").revenue, Math.round((P.pro + P.investor * 10 / 12) * 100) / 100);
+  assert.deepEqual([day("2026-11-30").plan_starter, day("2026-11-30").plan_pro, day("2026-11-30").plan_partner], [1, 1, 0], "paying by plan, tests left out");
+  assert.equal(day("2026-12-01").trial_investor, 1);
+  assert.equal(day("2026-12-04").rev_investor, Math.round(P.investor * 10 / 12 * 100) / 100, "annual counted as a twelfth");
+  assert.equal(day("2026-12-03").valuations, 1, "test member's valuation left out");
+  assert.equal(day("2026-12-03").checks, 1);
+  assert.equal(day("2026-12-03").aiCost, 0.3, "cost includes tests (real money)");
+  const m = memberTrends(all, vals, checks, [], "12m", now).buckets;
+  assert.equal(m[11].signups, 1); assert.equal(m[10].signups, 2);
+});
+
+test("trends: custom period picks days, weeks or months", async () => {
+  const { customPeriod, trendBuckets } = await import("../worker.js");
+  const now = new Date("2026-12-04T05:00:00Z");
+  const d = customPeriod("2026-11-01", "2026-11-30", now);
+  assert.equal(d.unit, "30d");
+  const b = trendBuckets("custom", now, d);
+  assert.equal(b.length, 30); assert.equal(b[0].label, "2026-11-01"); assert.equal(b[29].label, "2026-11-30");
+  const w = customPeriod("2026-09-01", "2026-12-04", now);
+  assert.equal(w.unit, "12w");
+  assert.equal(trendBuckets("custom", now, w)[0].label, "2026-08-31", "weeks start on the Monday");
+  const m = customPeriod("2026-12-31", "2025-03-15", now);
+  assert.equal(m.unit, "12m", "dates swapped and future end clipped to today");
+  const mb = trendBuckets("custom", now, m);
+  assert.equal(mb[0].label, "2025-03"); assert.equal(mb[mb.length - 1].label, "2026-12");
+  assert.equal(customPeriod("bad", "2026-01-01", now), null);
+});
+
+test("member history is recorded when plan or status changes", async () => {
+  const env = envNew();
+  await hook(env, { contact_id: "hist11aaa", email: "h@x.co", plan: "Pro", status: "trialing" });
+  await hook(env, { contact_id: "hist11aaa", plan: "Pro", status: "trialing" });
+  await hook(env, { contact_id: "hist11aaa", plan: "Pro", status: "active" });
+  const m = JSON.parse(env.USAGE._m.get("member:hist11aaa"));
+  assert.deepEqual(m.history.map((h) => h.status), ["trialing", "active"]);
+  const d = await (await call(env, "/admin/trends?range=12w")).json();
+  assert.equal(d.buckets.length, 12);
+  assert.equal(d.buckets[11].paying, 1);
+});
+
+test("admin users: add, set a password from the link, sign in with email, remove", async () => {
+  const env = envNew();
+  const add = await (await call(env, "/admin/users", { method: "POST", body: { email: "Boss@Example.com", name: "Boss" } })).json();
+  assert.equal(add.user.email, "boss@example.com");
+  assert.equal(add.user.passwordSet, false);
+  const code = add.link.match(/#set=([a-f0-9]{48})$/)[1];
+  assert.ok(add.link.startsWith("https://w/admin#set="));
+  // signing in before a password is set fails
+  assert.equal((await call(env, "/admin/login", { method: "POST", key: "", body: { email: "boss@example.com", password: "whatever1" } })).status, 401);
+  const chk = await (await call(env, "/admin/setpw", { method: "POST", key: "", body: { code, check: true } })).json();
+  assert.equal(chk.setup, true);
+  assert.equal((await call(env, "/admin/setpw", { method: "POST", key: "", body: { code, password: "short" } })).status, 400);
+  const set = await (await call(env, "/admin/setpw", { method: "POST", key: "", body: { code, password: "a good password" } })).json();
+  assert.match(set.token, /^adm\./);
+  assert.equal((await call(env, "/admin/setpw", { method: "POST", key: "", body: { code, password: "a good password" } })).status, 401, "link works once");
+  // the session opens admin data
+  assert.equal((await call(env, "/admin/members", { key: set.token })).status, 200);
+  assert.equal((await call(env, "/admin/login", { method: "POST", key: "", body: { email: "boss@example.com", password: "wrong pass" } })).status, 401);
+  const login = await (await call(env, "/admin/login", { method: "POST", key: "", body: { email: "BOSS@example.com", password: "a good password" } })).json();
+  assert.match(login.token, /^adm\./);
+  const list = await (await call(env, "/admin/users", { key: login.token })).json();
+  assert.equal(list.me, "boss@example.com");
+  assert.equal(list.users[0].passwordSet, true);
+  assert.ok(!JSON.stringify(list).includes("hash"), "no password data in the list");
+  assert.equal((await call(env, "/admin/users/remove", { method: "POST", key: login.token, body: { email: "boss@example.com" } })).status, 400, "can't remove yourself");
+  // a forged or tampered token is refused
+  assert.equal((await call(env, "/admin/members", { key: login.token.slice(0, -1) + (login.token.endsWith("0") ? "1" : "0") })).status, 401);
+  // a new password ends old sessions
+  const reset = await (await call(env, "/admin/users/link", { method: "POST", body: { email: "boss@example.com" } })).json();
+  await call(env, "/admin/setpw", { method: "POST", key: "", body: { code: reset.link.split("#set=")[1], password: "another password" } });
+  assert.equal((await call(env, "/admin/members", { key: login.token })).status, 401);
+  // removed users are signed out
+  const again = await (await call(env, "/admin/login", { method: "POST", key: "", body: { email: "boss@example.com", password: "another password" } })).json();
+  await call(env, "/admin/users/remove", { method: "POST", body: { email: "boss@example.com" } });
+  assert.equal((await call(env, "/admin/members", { key: again.token })).status, 401);
+  // other websites can't use the sign-in
+  assert.equal((await call(env, "/admin/login", { method: "POST", key: "", origin: "https://evil.example", body: { email: "x@y.co", password: "12345678" } })).status, 403);
+});
