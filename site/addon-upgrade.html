@@ -1,0 +1,198 @@
+<!-- addon-upgrade: upgrade and top-up prompts (plan pill, near-limit banner, limit pop-up, real checkout links in the plans box) -->
+<style>
+.vsu-pill{position:fixed;top:12px;right:14px;z-index:9998;display:flex;align-items:center;gap:8px;background:#fff;border:1px solid #d7e3e8;border-radius:999px;padding:6px 6px 6px 14px;box-shadow:0 4px 14px rgba(6,63,88,.12);font:500 13px/1.2 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;color:#063F58}
+.vsu-pill b{font-weight:700}
+.vsu-pill.low{border-color:#9FA725}
+.vsu-pill button,.vsu-btn{font:600 13px/1 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;border:0;border-radius:999px;padding:8px 14px;cursor:pointer;background:#9FA725;color:#fff;text-decoration:none;display:inline-block}
+.vsu-btn.teal{background:#074F6E}
+.vsu-btn.ghost{background:transparent;color:#074F6E;border:1px solid #074F6E}
+.vsu-banner{display:flex;flex-wrap:wrap;align-items:center;gap:10px 14px;background:#f4f7e3;border:1px solid #cfd58a;border-radius:12px;padding:12px 16px;margin:0 0 16px;font:14px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;color:#063F58}
+.vsu-banner span{flex:1 1 260px}
+.vsu-banner .x{background:none;border:0;color:#063F58;font-size:18px;cursor:pointer;padding:0 4px}
+.vsu-ov{position:fixed;inset:0;z-index:10000;background:rgba(6,63,88,.45);display:flex;align-items:center;justify-content:center;padding:16px}
+.vsu-box{background:#fff;border-radius:16px;max-width:460px;width:100%;padding:24px;font:15px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;color:#063F58;box-shadow:0 20px 50px rgba(0,0,0,.25)}
+.vsu-box h3{margin:0 0 8px;font-size:20px;line-height:1.3;color:#063F58}
+.vsu-box p{margin:0 0 16px;color:#3c5a66}
+.vsu-opts{display:grid;gap:10px}
+.vsu-opts a{display:flex;justify-content:space-between;align-items:center;gap:10px;border:1px solid #d7e3e8;border-radius:12px;padding:12px 14px;text-decoration:none;color:#063F58}
+.vsu-opts a:hover{border-color:#074F6E}
+.vsu-opts a.up{background:#074F6E;border-color:#074F6E;color:#fff}
+.vsu-opts small{display:block;font-size:12px;opacity:.8}
+.vsu-close{margin-top:14px;background:none;border:0;color:#074F6E;cursor:pointer;font:600 14px -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif}
+.vsu-plan .vsu-go{margin-top:10px}
+.vsu-top{grid-column:1/-1;display:flex;flex-wrap:wrap;align-items:center;gap:10px;border:1px dashed #9FA725;border-radius:12px;padding:12px 14px;font-size:14px;color:#063F58}
+.vsu-top span{flex:1 1 220px}
+.vsu-note{margin:12px 0 0;padding:10px 14px;border-radius:10px;background:#eef4f6;font:14px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;color:#063F58;display:flex;flex-wrap:wrap;gap:8px 12px;align-items:center}
+.vsu-note span{flex:1 1 240px}
+@media (max-width:640px){.vsu-pill{top:auto;bottom:12px;right:12px;left:12px;justify-content:space-between}}
+</style>
+<script>
+(function(){
+  if(window.__vsUp) return; window.__vsUp=1;
+  var W='https://vs-valuation.still-bonus-0cfa.workers.dev';
+  var CO='https://checkout.valuationsecrets.co.uk/';
+  var LINK={starter:CO+'starter-checkout-page',pro:CO+'pro-checkout',investor:CO+'investor-checkout',partner:CO+'partner-checkout',t1:CO+'topup-1-valuation',t10:CO+'topup-10-valuations'};
+  var PL=[
+    {id:'starter',name:'Starter',price:19,v:8,f:['8 valuations a month','All calculators and training','7-day free trial']},
+    {id:'pro',name:'Pro',price:39,v:25,f:['25 valuations a month','Saved deals and the Deal Stacker PDF','Everything in Starter']},
+    {id:'investor',name:'Investor',price:97,v:50,f:['50 valuations a month','3 Equity X-Rays a month','Everything in Pro']},
+    {id:'partner',name:'Partner',price:197,v:100,f:['100 valuations a month','8 white-label Equity X-Rays a month','Your own branding on reports']}
+  ];
+  var S={plan:'',trial:false,used:0,limit:0,topup:0,me:false,status:false,resets:''};
+  var realFetch=window.fetch.bind(window);
+  function tok(){try{return localStorage.getItem('vsTok')||''}catch(e){return ''}}
+  function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]})}
+  function idx(p){for(var i=0;i<PL.length;i++)if(PL[i].id===p)return i;return -1}
+  function next(){var i=idx(S.plan);return PL[i+1]||null}
+  function planLabel(){var i=idx(S.plan);if(i<0)return 'Free';return PL[i].name+(S.trial?' trial':'')}
+  function left(){return Math.max(0,S.limit-S.used)+S.topup}
+  function when(){try{var d=S.resets?new Date(S.resets+'T00:00:00Z'):null;return d?d.toLocaleDateString('en-GB',{day:'numeric',month:'long',timeZone:'UTC'}):'the 1st of next month'}catch(e){return 'the 1st of next month'}}
+
+  // Watch the page's own calls to the Worker, so the prompts always match the real allowance.
+  window.fetch=function(input,init){
+    var u=typeof input==='string'?input:(input&&input.url)||'';
+    var p=realFetch(input,init);
+    if(u.indexOf(W)===0){
+      p.then(function(r){
+        if(!/\/auth\/me|\/pd\/status/.test(u)&&r.status!==429) return;
+        r.clone().json().then(function(d){
+          if(/\/auth\/me/.test(u)) fromMe(d);
+          else if(/\/pd\/status/.test(u)) fromStatus(d);
+          if(r.status===429&&d&&d.limitReached) limitHit(d);
+        }).catch(function(){});
+      }).catch(function(){});
+    }
+    return p;
+  };
+  function fromMe(d){
+    if(!d||!d.member) return;
+    S.plan=idx(d.member.plan)>=0?d.member.plan:'';
+    S.trial=/^trial/i.test(d.member.status||'');
+    if(d.topups) S.topup=d.topups.pd||0;
+    S.me=true; draw();
+  }
+  function fromStatus(d){
+    if(!d||typeof d.limit!=='number') return;
+    S.used=d.used||0; S.limit=d.limit; S.topup=d.topup||0; S.resets=d.resetsOn||S.resets; S.status=true; draw();
+  }
+  function load(){
+    var t=tok(); if(!t) return;
+    var h={headers:{'X-Member-Token':t}};
+    realFetch(W+'/auth/me',h).then(function(r){return r.ok?r.json():null}).then(fromMe).catch(function(){});
+    realFetch(W+'/pd/status',h).then(function(r){return r.ok?r.json():null}).then(fromStatus).catch(function(){});
+  }
+
+  // 1. Plan and valuations left, always in view, with an upgrade button.
+  function pill(){
+    var el=document.getElementById('vsuPill');
+    if(!tok()||!S.status){if(el)el.remove();return}
+    if(!el){el=document.createElement('div');el.id='vsuPill';el.className='vsu-pill';document.body.appendChild(el)}
+    var n=next(), l=left();
+    el.className='vsu-pill'+(l<=1?' low':'');
+    el.innerHTML='<span><b>'+esc(planLabel())+'</b> &middot; '+l+' valuation'+(l===1?'':'s')+' left</span>'+
+      '<button type="button" data-vsu="plans">'+(n?(S.plan?'Upgrade':'Upgrade now'):'Buy more')+'</button>';
+  }
+  // 2. A banner on the dashboard when 1 or 0 valuations are left.
+  function banner(){
+    var dash=document.getElementById('v-dashboard'), el=document.getElementById('vsuBanner'), l=left();
+    var off=false;try{off=sessionStorage.getItem('vsuBannerOff')==='1'}catch(e){}
+    if(!dash||!S.status||l>1||off){if(el)el.remove();return}
+    if(!el){el=document.createElement('div');el.id='vsuBanner';el.className='vsu-banner';dash.insertBefore(el,dash.firstChild)}
+    var n=next();
+    el.innerHTML='<span>'+(l===1?'<b>You have 1 valuation left this month.</b> Top up or upgrade so you can keep going.':'<b>You\'ve used all your valuations this month.</b> Buy extra valuations or upgrade to carry on now.')+'</span>'+
+      '<a class="vsu-btn ghost" href="'+LINK.t1+'">Buy 1 for &pound;5</a><a class="vsu-btn ghost" href="'+LINK.t10+'">10 for &pound;35</a>'+
+      (n?'<a class="vsu-btn teal" href="'+LINK[n.id]+'">'+(S.plan?'Upgrade to '+n.name:'Start '+n.name)+'</a>':'')+
+      '<button type="button" class="x" aria-label="Hide" data-vsu="hide">&times;</button>';
+  }
+  // 3. A pop-up the moment a valuation is refused for being over the allowance.
+  function limitHit(d){
+    if(document.getElementById('vsuOv')) return;
+    if(typeof d.used==='number') S.used=d.used; if(typeof d.limit==='number') S.limit=d.limit;
+    if(d.topup) S.topup=d.topup.balance||0; if(d.resets) S.resets=d.resets;
+    if(d.plan!==undefined&&idx(d.plan)>=0) S.plan=d.plan;
+    S.status=true; draw();
+    var n=d.upgrade?{id:d.upgrade.plan,name:d.upgrade.name,price:d.upgrade.price,v:d.upgrade.valuations}:next();
+    var ov=document.createElement('div'); ov.id='vsuOv'; ov.className='vsu-ov';
+    ov.innerHTML='<div class="vsu-box" role="dialog" aria-modal="true" aria-labelledby="vsuT">'+
+      '<h3 id="vsuT">You\'ve used all '+(d.limit||S.limit)+' of this month\'s valuations</h3>'+
+      '<p>Carry on now with extra valuations or a bigger plan. Otherwise your allowance resets on '+esc(when())+'.</p>'+
+      '<div class="vsu-opts">'+
+      (n?'<a class="up" href="'+LINK[n.id]+'"><span>'+(S.plan?'Upgrade to ':'Start ')+esc(n.name)+'<small>'+n.v+' valuations a month</small></span><b>&pound;'+n.price+'/month</b></a>':'')+
+      '<a href="'+LINK.t10+'"><span>10 extra valuations<small>&pound;3.50 each, last 12 months</small></span><b>&pound;35</b></a>'+
+      '<a href="'+LINK.t1+'"><span>1 extra valuation<small>Added straight after payment</small></span><b>&pound;5</b></a>'+
+      '</div><button type="button" class="vsu-close" data-vsu="close">Not now</button></div>';
+    document.body.appendChild(ov);
+  }
+  // 4. The plans box: real checkout links (never a pretend switch), plus top-ups.
+  function plans(){
+    var g=document.getElementById('planGrid'); if(!g) return;
+    var cur=idx(S.plan);
+    g.innerHTML=PL.map(function(p,i){
+      var isCur=i===cur, lower=cur>=0&&i<cur;
+      var act=isCur?'<span class="pill">Current plan'+(S.trial?' (trial)':'')+'</span>':
+        lower?'':'<a class="vsu-btn '+(i===cur+1?'':'teal ')+'vsu-go" href="'+LINK[p.id]+'">'+(cur<0&&p.id==='starter'?'Start free trial':(cur<0?'Choose ':'Upgrade to ')+p.name)+'</a>';
+      return '<div class="plan vsu-plan'+(isCur?' cur':'')+'"><span class="eyebrow">'+p.name+'</span><span class="num">&pound;'+p.price+'<span class="muted" style="font-size:14px;font-weight:500"> /month</span></span><ul>'+
+        p.f.map(function(x){return '<li>'+x+'</li>'}).join('')+'</ul>'+act+'</div>';
+    }).join('')+
+    '<div class="vsu-top"><span><b>Just need a few more this month?</b> Extra valuations are added to your account straight after payment and last 12 months.</span>'+
+    '<a class="vsu-btn ghost" href="'+LINK.t1+'">1 for &pound;5</a><a class="vsu-btn" href="'+LINK.t10+'">10 for &pound;35</a></div>'+
+    '';
+    var box=g.parentNode, ps=box?box.querySelectorAll('p'):[];
+    for(var k=0;k<ps.length;k++){if(/preview|Prices include VAT/.test(ps[k].textContent)){ps[k].textContent='Prices include VAT. One valuations allowance covers Instant Valuations and the HMO, commercial and renovation checks. Equity X-Rays are separate. A new plan starts as soon as you pay: use the same email you sign in with.'}}
+  }
+  // 5. A gentle prompt under a valuation result for Free and Starter members.
+  function resultNote(){
+    var v=document.getElementById('vspdVal'); if(!v||idx(S.plan)>0||!S.status) return;
+    if(!v.textContent.trim()||v.offsetParent===null) return;
+    if(v.nextElementSibling&&v.nextElementSibling.id==='vsuNote') return;
+    var n=next(); if(!n) return;
+    var el=document.createElement('div'); el.id='vsuNote'; el.className='vsu-note';
+    var l=left();
+    el.innerHTML='<span>'+(l<=2?'<b>'+l+' valuation'+(l===1?'':'s')+' left this month.</b> ':'')+(S.plan?n.name+' gives you '+n.v+' valuations a month for &pound;'+n.price+'.':'Start '+n.name+' for '+n.v+' valuations a month, free for 7 days.')+'</span>'+
+      '<a class="vsu-btn teal" href="'+LINK[n.id]+'">'+(S.plan?'Upgrade to ':'Start ')+n.name+'</a>';
+    v.parentNode.insertBefore(el,v.nextSibling);
+  }
+  function lockText(){
+    var lb=document.getElementById('lockBox'); if(!lb) return;
+    var s=lb.querySelector('span.muted'); if(s&&!s.dataset.vsu){s.dataset.vsu='1';s.textContent='Buy extra valuations or upgrade to carry on now, or wait until your allowance resets on the 1st of the month.'}
+    var b=lb.querySelector('.open-plans'); if(b) b.textContent='Upgrade or buy more';
+  }
+  // 6. Keep the side panel and gauge on the member's real plan (the page falls back to Starter otherwise).
+  function rail(){
+    if(!S.status) return;
+    var tot=S.limit+S.topup, l=left(), set=function(id,v){var e=document.getElementById(id);if(e&&e.textContent!==v)e.textContent=v};
+    set('planName',planLabel()); set('credTxt',l+' of '+tot);
+    var bar=document.getElementById('credBar'), w=(tot?Math.round(l/tot*100):0)+'%'; if(bar&&bar.style.width!==w) bar.style.width=w;
+    var gt=document.getElementById('gaugeTxt'); if(gt&&/plan/.test(gt.textContent)){var v=idx(S.plan)<0?'used this month':'used on the '+planLabel()+' plan';if(gt.textContent!==v)gt.textContent=v}
+    if(idx(S.plan)<0){var sp=document.querySelectorAll('.pd-card span,.xr-credits span');for(var q=0;q<sp.length;q++){var o=sp[q];if(o.children.length)continue;var x=o.textContent.replace('used on the Starter plan','used this month').replace('included in the Starter plan','included on the Free plan');if(x!==o.textContent)o.textContent=x}}
+    var up=document.querySelector('.rail-foot .open-plans'); if(up&&!next()&&up.textContent!=='Buy more valuations') up.textContent='Buy more valuations';
+  }
+  function draw(){try{pill();banner();resultNote();lockText();rail()}catch(e){}}
+
+  document.addEventListener('click',function(e){
+    var t=e.target.closest&&e.target.closest('[data-vsu],[data-plan],.open-plans');
+    if(!t) return;
+    var a=t.getAttribute('data-vsu');
+    if(a==='close'){var o=document.getElementById('vsuOv');if(o)o.remove();return}
+    if(a==='hide'){try{sessionStorage.setItem('vsuBannerOff','1')}catch(x){}banner();return}
+    if(t.hasAttribute('data-plan')&&t.closest('#planGrid')){e.preventDefault();e.stopPropagation();var u=LINK[t.getAttribute('data-plan')];if(u)location.href=u;return}
+    if(a==='plans'||t.classList.contains('open-plans')){
+      var m=document.getElementById('plans'); if(m) m.hidden=false;
+      setTimeout(plans,0); if(a==='plans') e.preventDefault();
+    }
+  },true);
+
+  // Back from a top-up checkout.
+  if(/[?&]topup=done/.test(location.search)){
+    try{history.replaceState(null,'',location.pathname+location.hash)}catch(e){}
+    setTimeout(function(){
+      var el=document.createElement('div'); el.className='vsu-banner'; el.style.cssText='position:fixed;left:50%;transform:translateX(-50%);top:16px;z-index:10001;max-width:520px;box-shadow:0 8px 24px rgba(0,0,0,.15)';
+      el.innerHTML='<span><b>Thank you.</b> Your extra valuations are being added now and will show in a moment.</span>';
+      document.body.appendChild(el); setTimeout(function(){el.remove()},8000);
+    },800);
+    setTimeout(load,6000); setTimeout(load,20000);
+  }
+  if(document.readyState==='loading') document.addEventListener('DOMContentLoaded',load); else load();
+  new MutationObserver(function(){clearTimeout(window.__vsuT);window.__vsuT=setTimeout(function(){try{resultNote();lockText();rail()}catch(e){}},300)}).observe(document.documentElement,{childList:true,subtree:true});
+})();
+</script>
