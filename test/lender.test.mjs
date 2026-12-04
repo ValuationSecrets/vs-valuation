@@ -22,3 +22,12 @@ test("asking blend can touch value today only", () => {
   const r = avmAskingBlend(a, 240000, { all: false });
   assert.ok(r.asIsValue > 200000); assert.equal(r.refinanceValue, 220000); assert.equal(r.resaleValue, 240000);
 });
+
+test("AVM_COND1_SHARE changes the needs-work share of the average value", async () => {
+  const W = await import("../worker.js");
+  const sold = Array.from({ length: 40 }, (_, i) => ({ date: `2026-${String(1 + (i % 10)).padStart(2, "0")}-10`, address: `${i} B Road, AB1 2CD`, price: 150000 + (i % 9) * 6000, sqf: 800, type: "Terraced" }));
+  const base = { subject: { type: "terraced_house", sqft: 800 }, sold, asOf: "2026-11-30", growthRate: 0 };
+  const mid = W.avmValue({ ...base, condition: 3 }).asIsValue;
+  const a = W.avmValue({ ...base, condition: 1 }).asIsValue, b = W.avmValue({ ...base, condition: 1, condLadder: { 1: 0.8, 2: 0.88 } }).asIsValue;
+  assert.ok(b > a && Math.abs(b / mid - 0.8) < 0.03, `${a} ${b} ${mid}`);
+});

@@ -58,9 +58,11 @@ function facts(addr,pc){var k=addr+'|'+(pc||'');if(FACTS[k])return FACTS[k];
 var TYPE={flat:'Flat','terraced_house':'Terraced house','semi-detached_house':'Semi-detached house','detached_house':'Detached house',Flat:'Flat',Terraced:'Terraced house','Semi-detached':'Semi-detached house',Detached:'Detached house',terraced:'Terraced house','semi-detached':'Semi-detached house',detached:'Detached house'};
 var FINISH={very_high:'Very high finish',high:'High finish',average:'Average',below_average:'Below average',unmodernised:'Needs work (unmodernised)'};
 var AGE={pre_1914:'Before 1914','1914_2000':'1914 to 2000','2000_onwards':'2000 onwards'};
-var BAND={needs_work:'Priced like a home needing work',refreshed:'Priced like a refreshed home',high_end:'Priced like a high-end home'};
+var BAND={needs_work:'Cheaper per sq ft than most nearby sales',refreshed:'Typical price per sq ft for the area',high_end:'Dearer per sq ft than most nearby sales'};
+var FINWORD={unmodernised:'needs full modernisation',below_average:'is in below average condition',high:'is recently refurbished',very_high:'has a high-end finish'};
+function avgAdj(s){if(!s.avg||!s.value||!FINWORD[s.finish])return null;var p=Math.round((s.value/s.avg-1)*100);return Math.abs(p)>=2?p:null}
 function salesOf(d){return ((d.sales&&d.sales.length?d.sales:d.comparables)||[]).slice(0,8)}
-function subj(){var d=LAST||{},p=d.details||{};return {address:d.address||(REQ&&REQ.body.address)||'Your home',postcode:d.postcode||p.postcode,type:p.property_type,sqft:p.internal_area,beds:p.bedrooms,baths:p.bathrooms,age:p.construction_date,finish:p.finish_quality,value:d.saleValue,gdv:d.refinanceValue,tenure:d.tenure&&typeof d.tenure==='object'?d.tenure.tenure:d.tenure}}
+function subj(){var d=LAST||{},p=d.details||{};return {address:d.address||(REQ&&REQ.body.address)||'Your home',postcode:d.postcode||p.postcode,type:p.property_type,sqft:p.internal_area,beds:p.bedrooms,baths:p.bathrooms,age:p.construction_date,finish:p.finish_quality,value:d.saleValue,gdv:d.refinanceValue,tenure:d.tenure&&typeof d.tenure==='object'?d.tenure.tenure:d.tenure,avg:d.avm&&d.avm.evidence&&d.avm.evidence.v2&&Number(d.avm.evidence.v2.value)||null}}
 function decorate(){
   var d=LAST,box=el('ivSales');if(!d||!box)return;
   SALES=salesOf(d);var rows=box.querySelectorAll('.iv-row');
@@ -84,7 +86,7 @@ function sync(){var box=el('ivSales');if(!box)return;var rows=box.querySelectorA
   if(!ps.length||!s.sqft){if(own.style.display!=='none')own.style.display='none';return}
   var avg=ps.reduce(function(a,b){return a+b},0)/ps.length,fig=Math.round(avg*s.sqft/1000)*1000,v=s.value,diff=v?Math.round((fig/v-1)*100):null;
   var html='<h4>Your own estimate from the '+(ps.length===1?'sale':ps.length+' sales')+' you picked</h4><div class="fig">'+gbp(fig)+'</div>'+
-   '<div class="sm">Average '+gbp(avg)+' per sq ft across your picks, times your '+Number(s.sqft).toLocaleString('en-GB')+' sq ft. Prices are as sold, not brought up to date, and not adjusted for condition.'+
+   '<div class="sm">Average '+gbp(avg)+' per sq ft across your picks, times your '+Number(s.sqft).toLocaleString('en-GB')+' sq ft. Prices are as sold, not brought up to date, and not adjusted for condition.'+(avgAdj(s)!==null?' If the homes you picked were in better condition than yours, allow for that: we take about '+Math.abs(avgAdj(s))+'% off for your home\'s condition.':'')+
    (diff!==null?' That is '+(diff===0?'in line with':Math.abs(diff)+'% '+(diff>0?'above':'below'))+' our value today of '+gbp(v)+'.':'')+'</div>'+
    '<div class="sm" style="margin-top:6px">This is your figure from the sales you chose, not our Instant Valuation. <button type="button" id="ivOwnClr">Clear picks</button></div>';
   if(own.style.display)own.style.display='';
@@ -117,9 +119,10 @@ function render(idx,cf,sf){
   var cb=c.bedrooms,sb=s.beds;row('Bedrooms',sb!=null?(sb>=5?'5+':sb):'-',cb?cb:(cf===null?ld:'Not on record'),cb&&sb!=null&&cb!==sb?'<span class="tag '+(cb>sb?'up':'dn')+'">'+Math.abs(cb-sb)+' '+(cb>sb?'more':'fewer')+'</span>':'');
   if(se.rooms||ce.rooms)row('Main rooms',se.rooms||'-',ce.rooms||'-',se.rooms&&ce.rooms&&se.rooms!==ce.rooms?'<span class="tag '+(ce.rooms>se.rooms?'up':'dn')+'">'+Math.abs(ce.rooms-se.rooms)+' '+(ce.rooms>se.rooms?'more':'fewer')+'</span>':'<small>Bedrooms plus living rooms, from the energy certificate</small>');
   row('Type',esc(TYPE[s.type]||s.type||'-')+(se.form?'<br><small>'+esc(se.form)+'</small>':''),esc(TYPE[c.type]||(cf&&cf.history&&cf.history[0]&&TYPE[cf.history[0].type])||c.type||'-')+(ce.form?'<br><small>'+esc(ce.form)+'</small>':''),'');
-  row('Built',esc(se.ageBand||AGE[s.age]||'-'),ce.ageBand?esc(ce.ageBand):ld,'');
+  var eraDiff=se.ageBand&&ce.ageBand&&se.ageBand!==ce.ageBand;row('Built',esc(se.ageBand||AGE[s.age]||'-'),ce.ageBand?esc(ce.ageBand):ld,eraDiff?'<span class="tag dn">Different era</span>':'');
   row('Energy rating',se.rating||'-',ce.rating||ld,se.rating&&ce.rating&&se.rating!==ce.rating?(ce.rating<se.rating?'<span class="tag up">Better</span>':'<span class="tag dn">Worse</span>'):'');
-  row('Condition',esc(FINISH[s.finish]||'-')+'<br><small>what you told us</small>',c.band&&BAND[c.band]?esc(BAND[c.band])+'<br><small>compared with nearby sales</small>':'Not known','');
+  row('Condition',esc(FINISH[s.finish]||'-')+'<br><small>what you told us</small>','Not known'+(c.band&&BAND[c.band]?'<br><small>'+esc(BAND[c.band])+'</small>':''),'');
+  var adj=avgAdj(s);if(adj!==null)row('In average condition',gbp(s.avg)+'<br><small>our figure before the condition adjustment</small>','-','<span class="tag '+(adj<0?'dn':'up')+'">'+Math.abs(adj)+'% '+(adj<0?'off':'added')+' for condition</span>');
   var hist=(cf&&cf.history)||[],earlier=hist.filter(function(h){return h.date<String(c.date).slice(0,10)&&!(h.price===c.price)})[0];
   var tn=(cf&&cf.history||[]).filter(function(h){return h.tenure})[0];
   if(tn||s.tenure)row('Tenure',esc(s.tenure?String(s.tenure).replace(/^./,function(x){return x.toUpperCase()}):'-'),tn?esc(tn.tenure.replace(/^./,function(x){return x.toUpperCase()})):'-','');
@@ -131,12 +134,14 @@ function render(idx,cf,sf){
   row('Sale history','-',hrow,'');
   // What this sale says
   var says=[];
-  if(cpsf&&s.sqft)says.push('At its price per sq ft, your home would be worth about <b>'+gbp(Math.round(cpsf*s.sqft/1000)*1000)+'</b>'+(s.value?' ('+(Math.abs(pct(cpsf*s.sqft,s.value))<3?'close to':Math.abs(pct(cpsf*s.sqft,s.value))+'% '+(cpsf*s.sqft>s.value?'above':'below'))+' our value today).':'.'));
+  if(adj!==null)says.push('You told us your home '+FINWORD[s.finish]+', so our value today ('+gbp(s.value)+') is '+Math.abs(adj)+'% '+(adj<0?'below':'above')+' what we would put on it in average condition (about '+gbp(s.avg)+'). We don\'t know what condition this sale was in.');
+  if(cpsf&&s.sqft){var eq=Math.round(cpsf*s.sqft/1000)*1000,ref=adj!==null?s.avg:s.value;says.push('In the same condition as this sale, its price per sq ft would put your home at about <b>'+gbp(eq)+'</b>'+(ref?' ('+(Math.abs(pct(eq,ref))<3?'close to':Math.abs(pct(eq,ref))+'% '+(eq>ref?'above':'below'))+' our '+(adj!==null?'average-condition figure':'value today')+').':'.'))}
   if(csq&&s.sqft&&Math.abs(pct(csq,s.sqft))>=15)says.push('It is '+Math.abs(pct(csq,s.sqft))+'% '+(csq>s.sqft?'bigger':'smaller')+' than yours. Bigger homes usually sell for less per sq ft, and smaller ones for more, so lean on its total price less.');
   if(cb&&sb!=null&&cb!==sb)says.push('It has '+Math.abs(cb-sb)+' '+(cb>sb?'more':'fewer')+' bedroom'+(Math.abs(cb-sb)===1?'':'s')+' than yours.');
   if(ago!==null&&ago>=18)says.push('It sold '+ago+' months ago, so prices may have moved since.');
-  if(c.band==='high_end')says.push('Its price per sq ft is in the top quarter of nearby sales, so it was probably done up to a high standard. Compare it with your value after works rather than today.');
-  if(c.band==='needs_work')says.push('Its price per sq ft is in the bottom quarter of nearby sales, so it may have needed work when it sold.');
+  if(c.band==='high_end')says.push('It sold for more per sq ft than most nearby sales (top quarter). That often means it had been done up, so compare it with your value after works rather than today.');
+  if(c.band==='needs_work')says.push('It sold for less per sq ft than most nearby sales (bottom quarter). That can mean it needed work, or simply that its street sells for less than the wider area.');
+  if(eraDiff)says.push('It was built '+(/^(before|around)/i.test(ce.ageBand)?ce.ageBand.toLowerCase():'in '+ce.ageBand)+', yours '+(/^(before|around)/i.test(se.ageBand)?se.ageBand.toLowerCase():'in '+se.ageBand)+'. Homes from different eras often sell at different prices per sq ft, so weigh this sale with care.');
   if(earlier){var yrs=Math.max(0.1,(new Date(c.date)-new Date(earlier.date))/31557600000),gain=pct(c.price,earlier.price);says.push('Before this sale it sold for '+gbp(earlier.price)+' in '+esc(mon(earlier.date))+', so this sale was '+Math.abs(gain)+'% '+(gain>=0?'higher':'lower')+'.'+(gain>=20&&yrs<=3?' A jump like that in under '+Math.ceil(yrs)+' year'+(Math.ceil(yrs)===1?'':'s')+' often means it was done up in between.':''))}
   if(ce.rating&&se.rating&&ce.rating!==se.rating)says.push('Its energy rating is '+ce.rating+' against your '+se.rating+'.');
   var maps='https://www.google.com/maps/search/?api=1&query='+encodeURIComponent(c.address||'');

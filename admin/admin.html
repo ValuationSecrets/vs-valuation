@@ -537,17 +537,18 @@ document.querySelectorAll('#login input[type=password]').forEach(function(inp){
   function loadOverview(sec) {
     return api("/admin/overview").then(function (d) {
       sec.textContent = "";
-      var m = d.members, t = d.thisMonth;
+      var m = d.members, t = d.thisMonth, pr = d.photoReads;
       var monthName = new Date(d.month + "-01T00:00:00Z").toLocaleDateString("en-GB", { month: "long", year: "numeric", timeZone: "UTC" });
       function tile(n, l, key) { return el("div", { cls: "tile" + (key ? " key" : "") }, [el("div", { cls: "n", text: String(n) }), el("div", { cls: "l", text: l })]); }
       var T = {
         paying: [m.paying, "Paying members"], revenue: [gbp(d.revenue.monthly), "Estimated monthly revenue"], valuations: [t.valuations, "Instant Valuations in " + monthName],
         trial: [m.trialing, "On free trial"], newm: [m.newThisMonth, "New in " + monthName], off: [m.offThisMonth, "Cancelled or lapsed in " + monthName],
-        checks: [t.aiChecks, "HMO, commercial and renovation checks in " + monthName], cost: [gbp(t.aiCostGbp, 2), "AI check cost in " + monthName], xrays: [t.xrays, "Equity X-Ray requests in " + monthName]
+        checks: [t.aiChecks, "HMO, commercial and renovation checks in " + monthName], cost: [gbp(t.aiCostGbp, 2), "AI check cost in " + monthName], xrays: [t.xrays, "Equity X-Ray requests in " + monthName],
+        reads: [pr ? pr.day.total + " / " + pr.day.failed + " failed" : "-", "Photo reads in the last 24 hours" + (pr && pr.week.total ? " (7 days: " + pr.week.failed + " of " + pr.week.total + " failed, " + pr.week.failRate + "%)" : "")]
       };
       var KEY = ["paying", "revenue", "valuations"]; // the three headline figures
       sec.appendChild(el("div", { cls: "tiles keys" }, KEY.map(function (k) { return tile(T[k][0], T[k][1], true); })));
-      sec.appendChild(el("div", { cls: "tiles" }, ["trial", "newm", "off", "checks", "cost", "xrays"].filter(function (k) { return KEY.indexOf(k) < 0; }).map(function (k) { return tile(T[k][0], T[k][1]); })));
+      sec.appendChild(el("div", { cls: "tiles" }, ["trial", "newm", "off", "checks", "cost", "xrays", "reads"].filter(function (k) { return KEY.indexOf(k) < 0; }).map(function (k) { return tile(T[k][0], T[k][1]); })));
       sec.appendChild(trendsCard());
       var rows = Object.keys(m.byPlan).map(function (k) {
         var b = m.byPlan[k];
