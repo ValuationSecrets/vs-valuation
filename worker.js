@@ -3133,6 +3133,20 @@ async function handleAvmTest(env, url, cors) {
         for (const k of todo.slice(0, parseInt(g("trainall"), 10) || 3)) { const pc = pdPostcode(k); if (pc) done.push({ pc, ...(await avmNatTrainArea(env, pc)) }); }
         return json({ done, left: Math.max(0, todo.length - done.length) }, 200, cors);
       }
+      if (g("counts")) {
+        // Exact counts: sales records in our database, training rows, sold STC homes being tracked.
+        const sum = async (prefix, f) => {
+          let n = 0, keys = 0, cursor;
+          do {
+            const page = await env.USAGE.list({ prefix, cursor, limit: 1000 });
+            for (const k of page.keys) { keys++; n += f(JSON.parse(await env.USAGE.get(k.name) || "null")); }
+            cursor = page.list_complete ? null : page.cursor;
+          } while (cursor);
+          return { areas: keys, rows: n };
+        };
+        const len = (v) => (Array.isArray(v) ? v.length : v && Array.isArray(v.rows) ? v.rows.length : v && Array.isArray(v.list) ? v.list.length : 0);
+        return json({ sales: await sum("avmlr:", len), training: await sum("avmtrain:", len), soldStcTracked: await sum("avmfwd:", len), liveTest: await sum("avmlive:", () => 1) }, 200, cors);
+      }
       if (g("status")) {
         const q = JSON.parse(await env.USAGE.get(AVM_DBQ) || "null");
         const page = await env.USAGE.list({ prefix: "avmtrain:", limit: 1000 });
