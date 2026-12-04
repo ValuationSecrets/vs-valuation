@@ -22,7 +22,7 @@ test("the admin page is served without data and with a strict policy", async () 
   const res = await call(envNew(), "/admin", { key: "" });
   assert.equal(res.status, 200);
   assert.match(res.headers.get("Content-Type"), /text\/html/);
-  assert.match(res.headers.get("Content-Security-Policy"), /frame-ancestors 'none'/);
+  assert.match(res.headers.get("Content-Security-Policy"), /frame-ancestors https:\/\/valuationsecrets\.co\.uk https:\/\/www\.valuationsecrets\.co\.uk"?$/, "only the VS site may frame it");
   const html = await res.text();
   assert.match(html, /Valuation <span>Secrets<\/span> Admin/);
   assert.doesNotMatch(html, /claude|anthropic|hometrack|auction|\bEIG\b|fonts\.googleapis/i, "no banned words or Google Fonts on the page");
