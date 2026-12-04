@@ -112,6 +112,13 @@
 .vac-table th{text-align:left;font-size:12px;color:var(--ac-mu);font-weight:600;padding:8px 6px;border-bottom:1px solid var(--ac-li)}
 .vac-table td{padding:10px 6px;border-bottom:1px solid #EDF2F4}
 .vac-plans{display:grid;grid-template-columns:repeat(auto-fill,minmax(190px,1fr));gap:12px}
+.vac-ent{margin-top:12px;display:flex;flex-wrap:wrap;align-items:center;gap:10px 18px;border:1px dashed var(--ac-li);border-radius:14px;padding:14px 16px;background:var(--ac-ts)}
+.vac-ent div{flex:1 1 280px;font-size:14px}.vac-ent b{display:block;font-size:16px;margin-bottom:2px}
+.vac-team{list-style:none;margin:6px 0 0;padding:0;display:grid;gap:8px}
+.vac-team li{display:flex;flex-wrap:wrap;align-items:center;gap:6px 12px;border:1px solid var(--ac-li);border-radius:12px;padding:10px 12px;font-size:14px}
+.vac-team li .who{flex:1 1 200px;min-width:0}.vac-team li .who b{display:block}.vac-team li .who span{color:var(--ac-mu);font-size:13px;word-break:break-all}
+.vac-team .lnk{background:none;border:0;padding:4px 6px;font:inherit;font-size:13px;font-weight:600;color:var(--ac-t,#074F6E);cursor:pointer;border-radius:6px}
+.vac-team .lnk.bad{color:var(--ac-bad)}
 .vac-plan{border:1px solid var(--ac-li);border-radius:14px;padding:16px}
 .vac-plan.cur{border-color:var(--ac-o);box-shadow:0 0 0 2px var(--ac-o) inset}
 .vac-plan h3{margin:0;font-size:16px}
@@ -164,8 +171,8 @@ body.vah-on .me,body.vah-on .vsli-out{display:none!important}
   var PL=[
     {id:'starter',name:'Starter',price:19,f:['8 valuations a month','All calculators and training','7-day free trial']},
     {id:'pro',name:'Pro',price:39,f:['25 valuations a month','Saved deals and the Deal Stacker PDF','Everything in Starter']},
-    {id:'investor',name:'Investor',price:97,f:['50 valuations a month','3 Equity X-Rays a month','Everything in Pro']},
-    {id:'partner',name:'Partner',price:197,f:['100 valuations a month','8 white-label Equity X-Rays a month','Your own branding on reports']}
+    {id:'investor',name:'Investor',price:97,f:['50 valuations a month','3 Equity X-Rays a month','Everything in Pro'],seats:1},
+    {id:'partner',name:'Partner',price:197,f:['100 valuations a month','8 white-label Equity X-Rays a month','Your own branding on reports'],seats:1}
   ];
   var INTERESTS=['Buy to let','HMO','Flips','BRRR / refinance','Serviced accommodation','Commercial','Development','Land','Lease options','Deal sourcing'];
   var PRIV=[['bio','Biography'],['city','City and country'],['company','Company'],['role','Job title'],['website','Website'],['linkedin','LinkedIn'],['years','Years of experience'],['interests','Investment interests'],['expertise','Areas of expertise']];
@@ -293,8 +300,10 @@ body.vah-on .me,body.vah-on .vsli-out{display:none!important}
       '<dt>Member since</dt><dd>'+esc(fmtDate(a.memberSince,a.prefs.tz)||'Not recorded')+'</dd>'+
       '<dt>Access level</dt><dd>'+esc(pl?pl.name+' member area':'Free member area')+'</dd>'+
       '<dt>Renewal date</dt><dd id="vac-renew">'+renewText()+'</dd></dl>'+
-      '<div class="vac-actions">'+(nextPlan()?'<a class="vac-btn" href="'+LINK[nextPlan().id]+'">Upgrade to '+nextPlan().name+'</a>':'')+'<button type="button" class="vac-btn sec" data-go="billing">Billing</button></div></section>'+
-    brandCard(a)+
+      (seatHolder(a)?'<div class="vac-note" style="margin-top:12px">You’re on '+esc(a.seat.ownerName||a.seat.ownerEmail||'your team')+'’s '+esc(a.seat.planName||'team')+' plan. You share its monthly allowance with the rest of the team, and they look after billing.</div>':
+      '<div class="vac-actions">'+(nextPlan()?'<a class="vac-btn" href="'+LINK[nextPlan().id]+'">Upgrade to '+nextPlan().name+'</a>':'')+'<button type="button" class="vac-btn sec" data-go="billing">Billing</button></div>')+'</section>'+
+    teamCard(a)+
+    (seatHolder(a)?'':brandCard(a))+
     '<section class="vac-card"><h2><span class="ic">'+ic('chart')+'</span>This month</h2><p class="sub">Each Instant Valuation, HMO Valuation, Commercial Valuation and Renovation Cost Estimate uses one valuation.</p>'+
       (lim!=null?'<div style="display:flex;justify-content:space-between;font-size:14px"><b>'+used+' of '+lim+' valuations used</b><span style="color:var(--ac-mu)">'+(resets?'resets '+esc(resets):'')+'</span></div><div class="vac-bar"><i style="width:'+Math.min(100,lim?used/lim*100:0)+'%"></i></div>'+(top?'<div class="hint">Plus '+top+' top-up valuation'+(top===1?'':'s')+'.</div>':''):'<div class="vac-note">Choose a plan to start valuing properties.</div>')+
       '<h3 style="font-size:14px;margin:18px 0 6px">Your benefits</h3><ul class="vac-list">'+benefits.map(function(b){return '<li><span class="dot on">'+ic('check')+'</span>'+esc(b)+'</li>'}).join('')+'</ul>'+
@@ -347,6 +356,7 @@ body.vah-on .me,body.vah-on .vsli-out{display:none!important}
 
   function paneBilling(){
     var a=A,pl=plan(a),st=status(a);
+    if(seatHolder(a))return '<div class="vac-grid"><section class="vac-card wide"><h2><span class="ic">'+ic('card')+'</span>Billing</h2><p class="sub">Your access comes with a team membership.</p><div class="vac-note">'+esc(a.seat.ownerName||'The account owner')+(a.seat.ownerEmail?' ('+esc(a.seat.ownerEmail)+')':'')+' pays for your seat on their '+esc(a.seat.planName||'')+' plan, so there’s nothing for you to pay or cancel. If you’d like your own membership instead, choose a plan below and you’ll leave the team.</div><div class="vac-plans" style="margin-top:14px">'+PL.map(function(p){return '<div class="vac-plan"><h3>'+p.name+'</h3><div class="pr">&pound;'+p.price+' <small>a month</small></div><a class="vac-btn sec" href="'+LINK[p.id]+'">Choose '+p.name+'</a></div>'}).join('')+'</div></section></div>';
     var body;
     if(!BILL)body='<div class="vac-load">Loading billing\u2026</div>';
     else if(papOn(a))body='<div class="vac-note">As a PAP member you don\u2019t pay for Valuation Secrets, so there are no invoices or payments.</div>';
@@ -362,12 +372,13 @@ body.vah-on .me,body.vah-on .vsli-out{display:none!important}
     '<section class="vac-card"><h2><span class="ic">'+ic('lock')+'</span>Payment method</h2><p class="sub">Card payments are handled securely by Stripe. We never see or store your card number.</p><div class="vac-note">To change the card you pay with, reply to any of our emails and our team will help.</div></section>')+
     '<section class="vac-card wide"><h2><span class="ic">'+ic('chart')+'</span>Invoices and payment history</h2>'+body+'</section>'+
     cancelCard(a)+
-    '<section class="vac-card wide"'+(papOn(a)?' style="display:none"':'')+'><h2><span class="ic">'+ic('star')+'</span>Change plan</h2><p class="sub">'+(FLAGS.planChange?'Upgrades start straight away: we charge the difference for the rest of this month, and your new allowance is ready at once. Moving to a smaller plan starts at your next renewal, with no refund.':'Upgrades start straight away. Moving to a smaller plan starts at your next renewal.')+'</p><span class="vac-msg" id="vac-plan-msg"></span><div class="vac-plans">'+PL.map(function(p){var cur=p.id===a.plan;return '<div class="vac-plan'+(cur?' cur':'')+'"><h3>'+p.name+'</h3><div class="pr">&pound;'+p.price+' <small>a month</small></div><ul>'+p.f.map(function(x){return '<li>'+esc(x)+'</li>'}).join('')+'</ul>'+(cur?'<span class="vac-chip st-active">Your plan</span>'+(a.pendingPlan?'<div class="hint">Moving to '+esc(planName(a.pendingPlan.plan))+' on '+esc(fmtDate(a.pendingPlan.from,a.prefs.tz))+'. <a href="#" data-plan="'+p.id+'">Stay on '+p.name+'</a></div>':''):a.pendingPlan&&a.pendingPlan.plan===p.id?'<span class="vac-chip st-trial">From '+esc(fmtDate(a.pendingPlan.from,a.prefs.tz))+'</span>':FLAGS.planChange&&plan(a)&&!a.cancelRequest?'<button type="button" class="vac-btn'+(PL.indexOf(p)>PL.indexOf(plan(a))?'':' sec')+'" data-plan="'+p.id+'">'+(PL.indexOf(p)>PL.indexOf(plan(a))?'Upgrade to ':'Move to ')+p.name+'</button>':(!plan(a)||PL.indexOf(p)>PL.indexOf(plan(a))?'<a class="vac-btn" href="'+LINK[p.id]+'">Choose '+p.name+'</a>':'<div class="hint">To move down to '+p.name+', reply to any of our emails. It starts at your next renewal.</div>'))+'</div>'}).join('')+'</div></section></div>';
+    '<section class="vac-card wide"'+(papOn(a)?' style="display:none"':'')+'><h2><span class="ic">'+ic('star')+'</span>Change plan</h2><p class="sub">'+(FLAGS.planChange?'Upgrades start straight away: we charge the difference for the rest of this month, and your new allowance is ready at once. Moving to a smaller plan starts at your next renewal, with no refund.':'Upgrades start straight away. Moving to a smaller plan starts at your next renewal.')+'</p><span class="vac-msg" id="vac-plan-msg"></span><div class="vac-plans">'+PL.map(function(p){var cur=p.id===a.plan;return '<div class="vac-plan'+(cur?' cur':'')+'"><h3>'+p.name+'</h3><div class="pr">&pound;'+p.price+' <small>a month</small></div><ul>'+p.f.map(function(x){return '<li>'+esc(x)+'</li>'}).join('')+(p.seats&&FLAGS.seats?'<li>Add team seats, &pound;'+(FLAGS.seatPrice||15)+' a month each</li>':'')+'</ul>'+(cur?'<span class="vac-chip st-active">Your plan</span>'+(a.pendingPlan?'<div class="hint">Moving to '+esc(planName(a.pendingPlan.plan))+' on '+esc(fmtDate(a.pendingPlan.from,a.prefs.tz))+'. <a href="#" data-plan="'+p.id+'">Stay on '+p.name+'</a></div>':''):a.pendingPlan&&a.pendingPlan.plan===p.id?'<span class="vac-chip st-trial">From '+esc(fmtDate(a.pendingPlan.from,a.prefs.tz))+'</span>':FLAGS.planChange&&plan(a)&&!a.cancelRequest?'<button type="button" class="vac-btn'+(PL.indexOf(p)>PL.indexOf(plan(a))?'':' sec')+'" data-plan="'+p.id+'">'+(PL.indexOf(p)>PL.indexOf(plan(a))?'Upgrade to ':'Move to ')+p.name+'</button>':(!plan(a)||PL.indexOf(p)>PL.indexOf(plan(a))?'<a class="vac-btn" href="'+LINK[p.id]+'">Choose '+p.name+'</a>':'<div class="hint">To move down to '+p.name+', reply to any of our emails. It starts at your next renewal.</div>'))+'</div>'}).join('')+'</div>'+
+      '<div class="vac-ent"><div><b>Enterprise</b>For larger teams and organisations: custom pricing, seats for everyone who needs them and allowances to fit your volume.</div><button type="button" class="vac-btn sec" data-vs-enterprise>Talk to us</button></div></section></div>';
   }
 
   // Cancel membership: one click to start, one to confirm. The team cancels the subscription in GHL and emails a confirmation.
   function cancelCard(a){
-    if(papOn(a)||!plan(a)||/cancel/i.test(a.status||''))return '';
+    if(seatHolder(a)||papOn(a)||!plan(a)||/cancel/i.test(a.status||''))return '';
     var cr=a.cancelRequest;
     return '<section class="vac-card wide" id="vac-cancel"><h2><span class="ic">'+ic('card')+'</span>Cancel membership</h2>'+
       (cr?'<div class="vac-note warn">'+(cr.endsAt?'Your membership is cancelled. You won\u2019t be charged again, and you keep full access until '+esc(fmtDate(cr.endsAt,a.prefs.tz))+'.':'You asked to cancel on '+esc(fmtDate(cr.at,a.prefs.tz))+'. You won\u2019t be charged again, and our team will confirm by email. You keep access until the end of the period you\u2019ve paid for.')+'</div><div class="vac-actions"><button type="button" class="vac-btn sec" id="vac-can-undo">Keep my membership</button><span class="vac-msg" id="vac-can-msg"></span></div>':
@@ -389,6 +400,37 @@ body.vah-on .me,body.vah-on .vsli-out{display:none!important}
       if(up&&!confirm('Upgrade to '+planName(to)+' now? We\u2019ll charge the difference for the rest of this month to your card.'))return;
       busy(b,true);api('/auth/account/plan',{plan:to}).then(function(d){setA(d.account);render();try{api('/auth/me').then(function(){})}catch(e){}}).catch(function(e){busy(b,false);msg('vac-plan-msg',e.message)})})});
     if($('vac-can-undo'))$('vac-can-undo').addEventListener('click',function(){var b=this;busy(b,true);api('/auth/account/cancel',{undo:true}).then(function(d){setA(d.account);render()}).catch(function(e){busy(b,false);msg('vac-can-msg',e.message)})});
+  }
+
+  // Team seats (Investor and Partner): the owner adds people who share the plan's monthly allowance.
+  function teamCard(a){
+    var t=a.seats;
+    if(seatHolder(a)||!t)return '';
+    var lim=ME&&ME.allowances?(ME.allowances.valuations!=null?ME.allowances.valuations:ME.allowances.pd):null;
+    var xr=ME&&ME.allowances?ME.allowances.xray:null;
+    var left=t.max-t.list.length;
+    return '<section class="vac-card wide" id="vac-team"><h2><span class="ic">'+ic('user')+'</span>Your team</h2>'+
+      '<p class="sub">Add people to your account for '+seatCost(a)+' per seat. Each person gets their own sign-in and saved work, and shares your plan’s '+(lim!=null?lim+' valuations'+(xr?' and '+xr+' Equity X-Rays':'')+' a month':'monthly allowance')+'. Your plan includes up to '+t.max+' extra seats.</p>'+
+      (t.list.length?'<ul class="vac-team">'+t.list.map(function(x){return '<li><div class="who"><b>'+esc(x.name||x.email)+'</b><span>'+esc(x.email)+(x.added?' · added '+esc(fmtDate(x.added,a.prefs.tz)):'')+'</span></div><button type="button" class="lnk" data-seat-resend="'+esc(x.id)+'">Resend sign-in email</button><button type="button" class="lnk bad" data-seat-remove="'+esc(x.id)+'" data-seat-name="'+esc(x.name||x.email)+'">Remove</button></li>'}).join('')+'</ul>':'<div class="vac-note">No one else on your team yet.</div>')+
+      (left>0&&t.canAdd?'<form id="vac-seat-form" style="margin-top:14px"><div class="vac-f">'+field('seat-name','Their name','','text',{})+field('seat-email','Their email','','email',{})+'</div>'+
+        '<div class="vac-actions"><button type="submit" class="vac-btn">Add seat for '+seatCost(a)+'</button><span class="vac-msg" id="vac-seat-msg"></span></div>'+
+        '<div class="hint">We charge your card for the rest of this '+(a.billing==='annual'?'year':'month')+' straight away, then the seat renews with your plan. We email them a link to create their password. If you remove someone, their access stops at once and you won’t pay for that seat from your next payment.</div></form>':
+       '<div class="vac-actions"><span class="vac-msg" id="vac-seat-msg"></span></div>'+(left<=0?'<div class="vac-note" style="margin-top:10px">You’re using all '+t.max+' extra seats. For a bigger team, <a href="#" data-vs-enterprise>talk to us about Enterprise</a>.</div>':'<div class="vac-note" style="margin-top:10px">Seats can be added while your membership is active and renewing.</div>'))+
+      '</section>';
+  }
+  function wireTeam(){
+    var f=document.getElementById('vac-seat-form');
+    if(f)f.addEventListener('submit',function(ev){ev.preventDefault();var b=f.querySelector('button[type=submit]');
+      var name=val('seat-name'),email=val('seat-email');
+      if(!name||!email){msg('vac-seat-msg','Please enter their name and email.');return}
+      if(!confirm('Add '+name+' to your team? We’ll charge your card for the seat now.'))return;
+      busy(b,true);api('/auth/account/seats',{name:name,email:email}).then(function(d){setA(d.account);render();msg('vac-seat-msg',d.existing?name+' is on your team. They can sign in with their usual password.':'Added. We’ve emailed '+name+' a link to create their password.',true);try{api('/auth/me').then(function(x){ME=x})}catch(e){}})
+        .catch(function(e){busy(b,false);msg('vac-seat-msg',e.message)})});
+    [].forEach.call(document.querySelectorAll('#vac-team [data-seat-remove]'),function(b){b.addEventListener('click',function(){
+      var n=b.getAttribute('data-seat-name');if(!confirm('Remove '+n+' from your team? Their access stops straight away.'))return;
+      busy(b,true);api('/auth/account/seats/remove',{id:b.getAttribute('data-seat-remove')}).then(function(d){setA(d.account);render();msg('vac-seat-msg',n+' has been removed.',true)}).catch(function(e){busy(b,false);msg('vac-seat-msg',e.message)})})});
+    [].forEach.call(document.querySelectorAll('#vac-team [data-seat-resend]'),function(b){b.addEventListener('click',function(){
+      busy(b,true);api('/auth/account/seats/resend',{id:b.getAttribute('data-seat-resend')}).then(function(){busy(b,false);msg('vac-seat-msg','Sent. Ask them to check their inbox and spam folder.',true)}).catch(function(e){busy(b,false);msg('vac-seat-msg',e.message)})})});
   }
 
   // Partner own branding: shown on their valuation report PDFs and used for their Equity X-Rays.
@@ -459,13 +501,15 @@ body.vah-on .me,body.vah-on .vsli-out{display:none!important}
     root.innerHTML='<div class="vac">'+hero()+tabs()+'<div class="vac-pane on" role="tabpanel">'+h[tab]()+'</div></div>';
     wire();
     wireCancel();
-    if(tab==='membership')wireBrand();
+    if(tab==='membership'){wireBrand();wireTeam()}
   }
   function msg(id,t,ok){var e=document.getElementById(id);if(e){e.className='vac-msg '+(ok?'ok':'err');e.textContent=t}}
   function val(id){var e=document.getElementById('vac-'+id);return e?e.value.trim():''}
   function chk(id){var e=document.getElementById(id);return !!(e&&e.checked)}
   function busy(btn,on){if(btn){btn.disabled=on}}
-  var FLAGS={planChange:false,autoCancel:false};
+  var FLAGS={planChange:false,autoCancel:false,seats:false,seatPrice:15,seatMax:{investor:4,partner:9}};
+  function seatHolder(a){return !!(a&&a.seat)}
+  function seatCost(a){var p=FLAGS.seatPrice||15;return a&&a.billing==='annual'?'&pound;'+(p*10)+' a year':'&pound;'+p+' a month'}
   function planName(id){var p=PL.filter(function(x){return x.id===id})[0];return p?p.name:id}
   function setA(a){A=a;paintAvatar();papBanner()}
 
@@ -544,7 +588,7 @@ body.vah-on .me,body.vah-on .vsli-out{display:none!important}
   }
   function load(){
     if(!tok())return;
-    api('/auth/account').then(function(d){FLAGS={planChange:!!d.planChange,autoCancel:!!d.autoCancel};setA(d.account);PROG=d.progress||PROG;paintHead();place();if(isOn())render()}).catch(function(e){if(isOn()&&root)root.innerHTML='<div class="vac-load">'+esc(e.message)+'</div>'});
+    api('/auth/account').then(function(d){FLAGS={planChange:!!d.planChange,autoCancel:!!d.autoCancel,seats:!!d.seatsOn,seatPrice:d.seatPrice||15,seatMax:d.seatMax||FLAGS.seatMax};setA(d.account);PROG=d.progress||PROG;paintHead();place();if(isOn())render()}).catch(function(e){if(isOn()&&root)root.innerHTML='<div class="vac-load">'+esc(e.message)+'</div>'});
     api('/auth/account/photo').then(function(d){PHOTO=d.photo||null;paintAvatar();paintHead();place();if(isOn())render()}).catch(function(){});
     api('/auth/me').then(function(d){ME=d;if(isOn()&&tab==='membership')render()}).catch(function(){});
     api('/pd/status').then(function(d){STAT=d;if(isOn()&&tab==='membership')render()}).catch(function(){});

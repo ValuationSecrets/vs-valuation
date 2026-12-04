@@ -5549,7 +5549,7 @@ async function handleAuth(request, env, url, cors, ctx) {
 
     if (request.method === "GET" && url.pathname === "/auth/account") {
       const prog = await env.USAGE.get("progress:" + who.id).then((v) => JSON.parse(v || "null")).catch(() => null);
-      return json({ ok: true, account: accountView(m, env), planChange: env.STRIPE_PLAN_CHANGE === "1" && !!env.STRIPE_KEY, autoCancel: !!env.STRIPE_KEY, progress: { done: (prog && prog.done) || {}, recent: (prog && prog.recent) || [], at: (prog && prog.at) || null } }, 200, cors);
+      return json({ ok: true, account: accountView(m, env), planChange: env.STRIPE_PLAN_CHANGE === "1" && !!env.STRIPE_KEY, autoCancel: !!env.STRIPE_KEY, seatsOn: seatsOn(env), seatPrice: SEAT_GBP, seatMax: { investor: seatMax(env, "investor"), partner: seatMax(env, "partner") }, progress: { done: (prog && prog.done) || {}, recent: (prog && prog.recent) || [], at: (prog && prog.at) || null } }, 200, cors);
     }
     if (request.method === "GET" && url.pathname === "/auth/account/photo") {
       const p = await env.USAGE.get("photo:" + who.id);
