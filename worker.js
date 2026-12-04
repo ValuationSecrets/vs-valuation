@@ -7151,6 +7151,7 @@ HOW TO RUN AN INSTANT VALUATION
 2. Check property type (including mid or end terrace), floor area, bedrooms, bathrooms, condition and outdoor space. Reception rooms are optional. For a flat or leasehold home, add tenure, lease years left and ground rent.
 3. Optional: the seller's asking price (if the home is listed we try to find it automatically) and photos. You can drop, paste or choose up to 12 images, including listing screenshots and a floor plan. We read the photos to judge condition, so wait until the photos have been read before pressing Value. If reading fails, a box lets you try again.
 4. Press Value. Photos you add count only for that property's next valuation.
+5. After a valuation, "Improve this valuation" lets you go back, correct details or add photos and value the same address again for free, up to 3 times within 24 hours. The improved result replaces the earlier one.
 Floor area matters most. If the home has no energy certificate, enter the floor area from the floor plan.
 
 WHEN A FIGURE LOOKS WRONG
