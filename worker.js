@@ -3283,7 +3283,7 @@ async function avmForProperty(env, pc, p, crossCheck, address, askingPrice) {
     : a0;
   if (v2On) { try { await avmDbEnqueue(env, pc); } catch (e) {} }
   const last = a1 && a1.evidence && a1.evidence.v2 ? a1.evidence.v2.lastSale : null;
-  return avmLowReasons(avmDisagreement(a1, { lastSale: last, propertyData: crossCheck }));
+  return avmLowReasons(avmDisagreement(a1, { lastSale: last, propertyData: env.AVM_NO_PD_DOWN === "1" ? null : crossCheck }));
 }
 async function avmForPropertyLevel(env, pc, p, base, address, v2On, sold, area) {
   const a = avmValue({ ...base, condition: AVM_FINISH_COND[p.finish_quality] || 3 });
@@ -3325,7 +3325,7 @@ async function avmForPropertyLevel(env, pc, p, base, address, v2On, sold, area) 
     } catch (e) {}
   }
   const mid = avmValue({ ...base, condition: 3 });
-  return avmApplyV2(a, mid.ok ? mid.asIsValue : null, w, avmType(p.property_type), { streetConf: env.AVM_STREET_CONF === "1", gdvConf: env.AVM_GDV_CONF === "1", nearHigh: env.AVM_CONF_NEAR === "1" });
+  return avmApplyV2(a, mid.ok ? mid.asIsValue : null, w, avmType(p.property_type), { streetConf: env.AVM_STREET_CONF === "1", gdvConf: env.AVM_GDV_CONF === "1", nearHigh: env.AVM_CONF_NEAR === "1", noPdDown: env.AVM_NO_PD_DOWN === "1" });
 }
 
 // Scale every v1 figure so its average-condition value matches v2's (factor limited to 0.7 to 1.4).
@@ -3337,7 +3337,8 @@ export function avmApplyV2(a, v1Mid, w, type, opts = {}) {
   const lv = ["low", "medium", "high"];
   let conf = avmConfidenceV2(avmConfFeatures(w, { ok: true, evidence: a.evidence, asIsValue: v1Mid }), type, opts);
   const cd = a.evidence && a.evidence.crossCheckDiff;
-  if (cd !== null && cd !== undefined && Math.abs(cd) > 0.15) conf = lv[Math.max(0, lv.indexOf(conf) - 1)];
+  // AVM_NO_PD_DOWN=1 (Vincent, 4 Dec 2026: he doesn't trust PropertyData's figures): PropertyData no longer lowers our confidence.
+  if (!opts.noPdDown && cd !== null && cd !== undefined && Math.abs(cd) > 0.15) conf = lv[Math.max(0, lv.indexOf(conf) - 1)];
   const cap = (c) => lv[Math.min(lv.indexOf(c || "low"), lv.indexOf(conf))];
   const ev = a.evidence || {};
   const reasons = [...(a.reasons || [])];
