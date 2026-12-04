@@ -1029,7 +1029,7 @@ document.querySelectorAll('#login input[type=password]').forEach(function(inp){
         });
         var log = el("details", null, [el("summary", { text: "History" }), el("div", { style: "font-size:12px;margin-top:4px" }, (m.log || []).slice().reverse().map(function (x) { return el("div", { text: when(x.t) + ": " + x.what + (x.until ? " (until " + dmy(x.until) + ")" : "") + ", by " + x.by }); }))]);
         return el("tr", null, [
-          td(el("div", null, [el("b", { text: m.name || "(no name)" }), el("div", { cls: "muted", style: "font-size:12px", text: m.hasPassword ? "Account set up" : (m.setupSent ? "Account email sent " + when(m.setupSent) : "No account yet") })])),
+          td(el("div", null, [el("b", { text: m.name || "(no name)" }), el("div", { cls: "muted", style: "font-size:12px", text: m.hasPassword ? "Account set up" : (m.setupSent ? "Account email sent " + when(m.setupSent) : "No account yet") }), m.via ? el("span", { cls: "pill test", style: "margin-top:4px", text: "Joined via invite link" }) : null])),
           td(el("div", null, [el("div", { cls: "bar", style: "margin:0" }, [email, saveEmail])])),
           td(el("div", null, [el("div", { cls: "bar", style: "margin:0" }, [until, save]), el("div", { cls: "muted", style: "font-size:12px", text: m.until ? "Free Partner access to the end of " + dmy(m.until) : "" })])),
           td(state), td(el("div", null, [el("div", { cls: "bar", style: "margin:0" }, [link, m.on ? end : null]), msg, log]))]);
@@ -1046,12 +1046,72 @@ document.querySelectorAll('#login input[type=password]').forEach(function(inp){
           .then(function (r) { msg.className = "msg"; msg.textContent = r.member.email + " added." + (r.sent ? " We've emailed them a link to create their account." : " They already have an account, so they can sign in now."); setTimeout(reload, 2000); })
           .catch(function (e) { msg.className = "msg err"; msg.textContent = e.message; add.disabled = false; });
       });
+      sec.appendChild(papInviteCard(d, reload));
       sec.appendChild(el("div", { cls: "card" }, [el("h2", { text: "PAP members" }),
         el("p", { cls: "muted", text: "PAP members get the Partner plan free, with no payment and no trial, until the end of their franchise licence end date. After that they keep their account and saved work, and are asked to choose a paid plan. Only admins can add them here. They're not counted as paying members or revenue." }),
         el("div", { cls: "bar" }, [name, email, el("span", { cls: "muted", text: "Licence ends" }), until, add]),
         el("div", { cls: "bar" }, [paid, el("label", { "for": "papPaid", cls: "muted", text: "They're already paying for a plan and I've cancelled that subscription in GHL" })]), msg,
         table(["Member", "Email", "Licence end date", "Status", ""], rows, { empty: "No PAP members yet.", num: [] })]));
     });
+  }
+
+  // PAP invite link: one shareable link for the PAP group (see worker.js "PAP invite link").
+  function papInviteCard(d, reload) {
+    function dmy(s) { return s ? new Date(s + "T00:00:00Z").toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric", timeZone: "UTC" }) : ""; }
+    var REASON = { expired: "expired", off: "turned off", full: "sign-up limit reached", unknown: "unknown" };
+    var STATUS = { approved: ["on", "Partner access"], pending: ["trial", "waiting for approval"], rejected: ["off", "rejected"], paying: ["off", "already paying"] };
+    var msg = el("div", { cls: "msg" });
+    function say(t, ok) { msg.className = "msg" + (ok ? " ok" : " err"); msg.textContent = t; }
+    var live = (d.invites || []).filter(function (i) { return i.open; })[0];
+    var kids = [el("h2", { text: "PAP invite link" }),
+      el("p", { cls: "muted", text: "One link to share in the PAP group. People whose email is on the PAP list (a GHL contact with the PAP licence end date filled in) get the Partner plan free straight away, until that date. Anyone else waits here until an admin approves or rejects them. Everyone sets their password from an emailed link, so a forwarded link can't be used to take someone else's access. Making a new link turns the old one off." })];
+    var exp = el("input", { type: "date", min: d.today, title: "Last day the link works" });
+    var max = el("input", { type: "number", min: "1", max: "5000", placeholder: "No limit", style: "width:120px", title: "Most sign-ups allowed (optional)" });
+    var make = el("button", { cls: "btn olive", text: live ? "Create a new link" : "Create invite link" });
+    make.addEventListener("click", function () {
+      if (live && make.getAttribute("data-sure") !== "1") { make.setAttribute("data-sure", "1"); make.textContent = "Click again: the current link stops working"; return; }
+      make.disabled = true; api("/admin/pap/invite", { expires: exp.value, max: max.value }).then(reload).catch(function (e) { say(e.message); make.disabled = false; });
+    });
+    kids.push(el("div", { cls: "bar" }, [el("span", { cls: "muted", text: "Works until" }), exp, el("span", { cls: "muted", text: "Max sign-ups (optional)" }), max, make]));
+    kids.push(msg);
+    (d.invites || []).slice(0, 5).forEach(function (inv) {
+      var box = el("div", { cls: "card muted", style: "margin:14px 0 0;padding:16px 18px" + (inv.open ? ";border-left:4px solid var(--olive)" : "") });
+      var link = el("input", { readonly: "readonly", style: "flex:1 1 360px" }); link.value = inv.link;
+      var copy = el("button", { cls: "btn", text: "Copy link" });
+      copy.addEventListener("click", function () { link.select(); (navigator.clipboard ? navigator.clipboard.writeText(inv.link) : Promise.reject()).catch(function () { document.execCommand("copy"); }).then(function () { copy.textContent = "Copied"; setTimeout(function () { copy.textContent = "Copy link"; }, 1500); }); });
+      var toggle = el("button", { cls: "btn alt", text: inv.off ? "Turn back on" : "Turn off" });
+      toggle.addEventListener("click", function () { toggle.disabled = true; api("/admin/pap/invite/update", { code: inv.code, off: !inv.off }).then(reload).catch(function (e) { say(e.message); toggle.disabled = false; }); });
+      var e2 = el("input", { type: "date", value: inv.expires, style: "width:150px" });
+      var m2 = el("input", { type: "number", min: "1", max: "5000", value: inv.max || "", placeholder: "No limit", style: "width:110px" });
+      var upd = el("button", { cls: "btn alt", text: "Save" });
+      upd.addEventListener("click", function () { upd.disabled = true; api("/admin/pap/invite/update", { code: inv.code, expires: e2.value, max: m2.value }).then(reload).catch(function (e) { say(e.message); upd.disabled = false; }); });
+      var state = inv.open ? el("span", { cls: "pill on", text: "live" }) : el("span", { cls: "pill off", text: REASON[inv.reason] || "closed" });
+      var rows = (inv.signups || []).map(function (s) {
+        var st = STATUS[s.status] || ["", s.status];
+        var acts = [];
+        if (s.status === "pending" || s.status === "rejected") {
+          var u = el("input", { type: "date", min: d.today, style: "width:150px", title: "Licence end date" });
+          var ap = el("button", { cls: "btn", text: "Approve" });
+          var sm = el("div", { cls: "msg err", style: "font-size:12px" });
+          ap.addEventListener("click", function () { ap.disabled = true; api("/admin/pap/invite/approve", { code: inv.code, email: s.email, until: u.value }).then(reload).catch(function (e) { sm.textContent = e.message; ap.disabled = false; }); });
+          acts.push(el("div", { cls: "bar", style: "margin:0" }, [el("span", { cls: "muted", text: "Licence ends" }), u, ap]));
+          if (s.status === "pending") {
+            var rj = el("button", { cls: "btn alt", text: "Reject" });
+            rj.addEventListener("click", function () { rj.disabled = true; api("/admin/pap/invite/reject", { code: inv.code, email: s.email }).then(reload).catch(function (e) { sm.textContent = e.message; rj.disabled = false; }); });
+            acts[0].appendChild(rj);
+          }
+          acts.push(sm);
+        } else if (s.status === "approved") acts.push(el("span", { cls: "muted", text: "Manage them in the list below (End access now removes it)." }));
+        return el("tr", null, [td(el("div", null, [el("b", { text: s.name || "(no name)" }), el("div", { cls: "muted", style: "font-size:12px", text: s.email })])),
+          td(when(s.t), "when"), td(el("div", null, [el("span", { cls: "pill " + st[0], text: st[1] }), el("div", { cls: "muted", style: "font-size:12px;margin-top:3px", text: (s.note || "") + (s.until ? ", until " + dmy(s.until) : "") })])), td(el("div", null, acts))]);
+      });
+      box.appendChild(el("div", { cls: "bar", style: "margin-bottom:8px" }, [state, el("span", { cls: "muted", text: "Made " + when(inv.created) + " by " + inv.by + ". " + inv.count + " sign-up" + (inv.count === 1 ? "" : "s") + (inv.max ? " of " + inv.max : "") + (inv.pending ? ", " + inv.pending + " waiting for approval" : "") + "." })]));
+      box.appendChild(el("div", { cls: "bar" }, [link, copy, toggle]));
+      box.appendChild(el("div", { cls: "bar" }, [el("span", { cls: "muted", text: "Works until" }), e2, el("span", { cls: "muted", text: "Max sign-ups" }), m2, upd]));
+      box.appendChild(inv.signups.length ? table(["Person", "Signed up", "Status", ""], rows, { num: [] }) : el("p", { cls: "muted", text: "Nobody has signed up through this link yet." }));
+      kids.push(box);
+    });
+    return el("div", { cls: "card" }, kids);
   }
 
   function loadAdmins(sec) {

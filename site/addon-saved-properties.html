@@ -275,7 +275,7 @@ html body .rail .nav a[data-v="analyse"]::after{content:none!important;display:n
     }else box=document.getElementById('vsSaved');
     return true;
   }
-  function show(){if(!isOn())return;document.title='Saved Properties | Valuation Secrets';D=null;render();load()}
+  function show(){if(!isOn())return;document.title='Saved Properties | Valuation Secrets';try{localStorage.setItem('vsSavedSeen','1')}catch(e){}D=null;render();load()}
   function start(){var n=0;(function go(){if(!setup()&&n++<40)return setTimeout(go,250);render();show()})()}
   addEventListener('hashchange',function(){setTimeout(show,0)});
   if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',start);else start();
