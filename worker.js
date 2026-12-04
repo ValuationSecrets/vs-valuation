@@ -2940,6 +2940,20 @@ export function avmAreaAskingBlend(a, aa, weight) {
   };
 }
 
+// Condition from a listing's written summary (PropertyData's licensed text, never portal photos):
+// 1 needs work, 2 dated, 3 average, 4 well presented or modern, 5 high-end refurbishment.
+export function avmConditionFromText(text) {
+  const t = String(text || "").toLowerCase();
+  if (!t) return null;
+  if (/(require|requires|requiring|in need of|needs?) (full |complete |extensive |some )?(modernisation|modernization|renovation|refurbishment|updating|improvement)|scope for (improvement|modernisation)|renovation project|refurbishment project|project for|derelict|fire.damaged|structural|cash buyers only|unmodernised|full renovation|requires work|in need of work|potential for (renovation|improvement|modernisation)|opportunity to (renovate|modernise|refurbish)|ready to (update|renovate)|for (updating|modernisation)/.test(t)) {
+    return /some updating|light (modernisation|updating|cosmetic)|cosmetic/.test(t) ? 2 : 1;
+  }
+  if (/refurbished to a (high|very high|exceptional) standard|high.specification|luxury|immaculate|show home|stunning(ly)? (renovated|refurbished)|fully (renovated|refurbished)|newly (renovated|refurbished)|extensively (renovated|refurbished)/.test(t)) return 5;
+  if (/would benefit from|some updating|dated|original features throughout and|in need of some/.test(t)) return 2;
+  if (/well.presented|recently (refurbished|renovated|updated|modernised)|modern (kitchen|bathroom|fitted)|contemporary|newly fitted|updated throughout|modernised|refurbished/.test(t)) return 4;
+  return 3;
+}
+
 // Listing screenshots: read the floor plan, photos and listing text into the valuation form's fields.
 const LISTING_SYSTEM = `You read screenshots of one UK residential property listing (floor plan, photos, the listing page) and pull out facts for a valuation form.
 
@@ -3038,6 +3052,41 @@ async function handleAvmTest(env, url, cors) {
           cursor = page.list_complete ? null : page.cursor;
         } while (cursor);
         return json({ rows: out }, 200, cors);
+      }
+      if (url.searchParams.get("condition")) {
+        // Condition pilot (4 Dec 2026): PropertyData sourced listings (licensed text) for an area, condition
+        // rated from the written summary, kept 400 days by listing id (avmcond:) for scoring when sales complete.
+        // ?condition=PC&results=30 costs 1 credit per 10 listings. ?condition=list shows what is kept.
+        const c = url.searchParams.get("condition");
+        if (c === "list") {
+          const out = [];
+          let cursor;
+          do {
+            const page = await env.USAGE.list({ prefix: "avmcond:", cursor, limit: 1000 });
+            for (const k of page.keys) { const v = JSON.parse(await env.USAGE.get(k.name) || "null"); if (v) out.push(v); }
+            cursor = page.list_complete ? null : page.cursor;
+          } while (cursor);
+          const byRating = {};
+          for (const v of out) byRating[v.rating] = (byRating[v.rating] || 0) + 1;
+          return json({ kept: out.length, sstc: out.filter((v) => v.sstc).length, withAddress: out.filter((v) => v.preciseAddress).length, byRating, rows: url.searchParams.get("rows") === "1" ? out : undefined }, 200, cors);
+        }
+        const pc = pdPostcode(c);
+        if (!pc) return json({ error: "postcode" }, 400, cors);
+        const results = String(Math.min(100, Math.max(10, parseInt(url.searchParams.get("results") || "30", 10) || 30)));
+        const d = await pdGet(env, "sourced-properties", { list: "unmodernised-properties,reduced-properties,slow-to-sell-properties,back-on-market,quick-sale-properties", postcode: pc, radius: "1", results });
+        const props = d.properties || [];
+        const at = new Date().toISOString().slice(0, 10);
+        const ids = new Set();
+        for (const x of props) {
+          const id = String(x.url || "").split("/").slice(-2).join(":");
+          if (!id) continue;
+          ids.add(id);
+          const row = { id, at, area: pc, address: x.address, preciseAddress: x.precise_address || null, postcode: x.postcode || null, type: x.type_standardised || x.type, beds: Number(x.bedrooms) || null, sqf: Number(x.sqf) || null, price: Number(x.price) || null, sstc: Number(x.sstc) === 1, lists: (x.lists || []).map((l) => l.id), summary: String(x.summary || "").slice(0, 1200), rating: avmConditionFromText(x.summary), priceHistory: x.price_history || null };
+          await env.USAGE.put("avmcond:" + id, JSON.stringify(row), { expirationTtl: 60 * 60 * 24 * 400 });
+        }
+        const fwd = JSON.parse(await env.USAGE.get("avmfwd:" + pc.replace(" ", "")) || "null");
+        const tracked = (fwd && fwd.list) || [];
+        return json({ postcode: pc, returned: props.length, credits: d.api_calls_cost || null, trackedSstc: tracked.length, trackedFound: tracked.filter((t) => ids.has(t.id)).length }, 200, cors);
       }
       if (url.searchParams.get("match") === "1") {
         // Listing-match test. Found: kept homes (known address, sold STC today) looked up in their area's
