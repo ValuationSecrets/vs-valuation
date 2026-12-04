@@ -6536,7 +6536,8 @@ async function reportSig(env, rid) {
   return (await hmacHex(env.MEMBER_SECRET, "report." + rid)).slice(0, 32);
 }
 
-// The figures kept for one report (no member details beyond the id).
+// The figures kept for one report (no member details beyond the id). Sentences are kept whole
+// (up to 1,200 characters each): a 300 cap cut the refinance explanation mid-word (Vincent, 4 Dec 2026).
 export function reportRecord(out, rid, member, at) {
   const a = out.avm && out.avm.ok ? out.avm : null;
   const ev = (a && a.evidence) || {};
@@ -6553,8 +6554,8 @@ export function reportRecord(out, rid, member, at) {
     refinanceValue: out.refinanceConfidence ? out.refinanceValue : null, refinanceConfidence: out.refinanceConfidence || null,
     resaleValue: out.resaleValue || null, resaleConfidence: out.resaleConfidence || null,
     comps, asking,
-    reasons: (out.confidenceReasons || (a && a.reasons) || []).filter((x) => typeof x === "string").slice(0, 6).map((x) => x.slice(0, 300)),
-    explain: out.explain && Array.isArray(out.explain.lines) ? { title: String(out.explain.title || "").slice(0, 80), lines: out.explain.lines.filter((x) => typeof x === "string").slice(0, 10).map((x) => x.slice(0, 300)) } : null,
+    reasons: (out.confidenceReasons || (a && a.reasons) || []).filter((x) => typeof x === "string").slice(0, 6).map((x) => x.slice(0, 1200)),
+    explain: out.explain && Array.isArray(out.explain.lines) ? { title: String(out.explain.title || "").slice(0, 80), lines: out.explain.lines.filter((x) => typeof x === "string").slice(0, 10).map((x) => x.slice(0, 1200)) } : null,
     psfQuartiles: ev.psfQuartiles || null, sales: ev.comparables || comps.length,
     growth12m: ev.resaleMarket && ev.resaleMarket.growth12m !== undefined ? ev.resaleMarket.growth12m : null,
   };

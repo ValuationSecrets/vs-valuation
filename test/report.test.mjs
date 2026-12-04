@@ -50,3 +50,13 @@ test("report email has the values, the link and the disclaimer, and no banned wo
   assert.ok(h.includes("not a RICS valuation"));
   for (const bad of [/claude/i, /anthropic/i, /hometrack/i, /auction/i, /\bEIG\b/, /—/, /surveyor/i]) assert.ok(!bad.test(h), String(bad));
 });
+
+test("long explanation sentences are kept whole in the report", () => {
+  const long = "Refinance value £150,000: what similar homes nearby sold for once refreshed (about £180 per sq ft). We take the lower half of those sales, as a lender's valuer would, so it's a cautious figure, backed by 4 refreshed sales in the last 12 months. The £46,000 above today's value is what buyers have paid for refreshed homes over ones in this condition, not the cost of the work.";
+  const r = reportRecord({ ...out, explain: { title: "How we got these figures", lines: [long] }, confidenceReasons: [long] }, "c".repeat(20), "m1");
+  assert.ok(long.length > 300);
+  assert.equal(r.explain.lines[0], long);
+  assert.equal(r.reasons[0], long);
+  const s = Array.from(reportPdf(r), (c) => String.fromCharCode(c)).join("");
+  assert.ok(s.includes("work.) Tj"), "last words of the sentence are drawn");
+});
