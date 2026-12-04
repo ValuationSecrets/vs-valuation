@@ -28,3 +28,12 @@ test("reasons on every confidence level", () => {
   assert.equal(h.reasons.length, 1);
   assert.match(h.reasons[0], /agree closely/);
 });
+
+import { avmCheckFloorArea as _fa } from "../worker.js";
+test("small-for-area check uses every home of the type, not only same-bedroom ones (263 Albert Road)", () => {
+  const big = Array.from({ length: 6 }, (_, i) => ({ type: "terraced_house", sqf: 1250 + i * 20, bedrooms: 3 }));
+  const small = Array.from({ length: 8 }, (_, i) => ({ type: "terraced_house", sqf: 700 + i * 20, bedrooms: 2 }));
+  const r = _fa({ type: "terraced_house", sqft: 721, bedrooms: 3 }, [...big, ...small]);
+  assert.equal(r.adjusted, false);
+  assert.equal(_fa({ type: "terraced_house", sqft: 300, bedrooms: 3 }, [...big, ...small]).adjusted, true);
+});

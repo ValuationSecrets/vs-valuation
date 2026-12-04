@@ -2140,7 +2140,11 @@ export function avmCheckFloorArea(subject, sold) {
   const typical = avmMedian(pool);
   if (!typical) return { sqft, adjusted: false };
   const tooSmallForBeds = beds >= 3 && sqft < 150 * beds;
-  const tooSmallForArea = sqft < 0.6 * typical;
+  // "Small for the area" is judged against every home of this type nearby, not only those with the same
+  // bedroom count (4 Dec 2026, 263 Albert Road NE32 5JB): a 1970s 3-bed terrace of 721 sq ft sat among
+  // Victorian 3-bed terraces of about 1,250 sq ft, was wrongly raised to 915 sq ft and valued 30% high.
+  const typicalAll = avmMedian(same.map((r) => Number(r.sqf)));
+  const tooSmallForArea = sqft < 0.6 * Math.min(typical, typicalAll || typical);
   // Raise only to the smaller end of similar homes (lower quartile), so a genuinely small house isn't overvalued.
   const lowerQuartile = pool[Math.floor((pool.length - 1) * 0.25)];
   if (tooSmallForBeds || tooSmallForArea) return { sqft: Math.round(Math.max(sqft, lowerQuartile)), adjusted: true, recorded: sqft, reason: tooSmallForBeds ? "small_for_bedrooms" : "small_for_area" };
