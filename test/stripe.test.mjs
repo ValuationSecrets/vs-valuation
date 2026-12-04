@@ -123,3 +123,25 @@ test("subPeriodEnd reads old and new Stripe API shapes", () => {
   assert.equal(subPeriodEnd({ items: { data: [{ current_period_end: 200 }] } }), 200);
   assert.equal(subPeriodEnd({ status: "trialing", trial_end: 300, items: { data: [{ current_period_end: 300 }] } }), 300);
 });
+
+test("Rejoining after cancelling clears the old cancellation (on the GHL update, or at the end date)", async () => {
+  const state = { subs: [sub("sub_vs", "Valuation Secrets Pro")] };
+  fakeStripe(state);
+  let { env, post, me } = await setup();
+  env.GHL_WEBHOOK_SECRET = "h".repeat(40);
+  await post("/auth/account/cancel", { reason: "x" });
+  state.subs = [{ ...sub("sub_vs", "Valuation Secrets Pro"), cancel_at_period_end: true }, sub("sub_new", "Valuation Secrets Pro")];
+  const r = await worker.fetch(new Request("https://w/hooks/ghl", { method: "POST", headers: { "X-VS-Secret": env.GHL_WEBHOOK_SECRET, "content-type": "application/json" }, body: JSON.stringify({ contact_id: "cust01", email: "a@b.co", plan: "Valuation Secrets Pro", status: "active" }) }), env, {});
+  assert.equal(r.status, 200);
+  let m = JSON.parse(await env.USAGE.get("member:cust01"));
+  assert.ok(!m.cancelRequest); assert.ok(m.rejoinedAt);
+  assert.equal(await env.USAGE.get("blocked:cust01"), null);
+  // Missed the update: at the end date the site sees the new subscription and keeps them on.
+  state.subs = [sub("sub_vs", "Valuation Secrets Pro")];
+  await post("/auth/account/cancel", {});
+  state.subs = [{ ...sub("sub_vs", "Valuation Secrets Pro"), cancel_at_period_end: true }, sub("sub_new2", "Valuation Secrets Pro")];
+  await env.USAGE.put("blocked:cust01", "at:" + (Date.now() - 1000));
+  assert.equal((await me()).status, 200);
+  m = JSON.parse(await env.USAGE.get("member:cust01"));
+  assert.equal(m.active, true); assert.ok(!m.cancelRequest);
+});
