@@ -2441,6 +2441,12 @@ async function handlePd(request, env, url, cors, ctx, testId) {
   try {
     if (url.pathname === "/pd/saved") return savedRoute(request, env, url, cors, id);
     if (url.pathname === "/pd/valreport") return valrepRoute(request, env, url, cors, id);
+    if (request.method === "POST" && url.pathname === "/pd/issues-read") return issuesReadRoute(request, env, cors, id);
+    if (request.method === "GET" && url.pathname === "/pd/issues") {
+      // The issue list with cost ranges for this home's size and type, for the form (5 Dec 2026).
+      const sqft = Math.round(Number(url.searchParams.get("sqft"))) || ISSUE_BASE_SQFT, type = String(url.searchParams.get("type") || "");
+      return json({ on: env.AVM_ISSUES === "1", read: env.ISSUES_READ === "1", issues: issueList(sqft, type) }, 200, cors);
+    }
     if (request.method === "GET" && url.pathname === "/pd/status") {
       const month = pdMonth();
       const limit = await pdLimit(env, pool);
@@ -2743,6 +2749,8 @@ async function handlePd(request, env, url, cors, ctx, testId) {
         if (!tenure) { tenure = p.property_type === "flat" ? "leasehold" : "freehold"; tenureSource = "typical"; }
         applyTenure(out, { tenure, tenureSource, leaseYears: int(b.leaseYears, 1, 999), groundRent: int(b.groundRent, 0, 100000), endTerrace: b.endTerrace === true || b.endTerrace === "1" || b.builtForm === "end", type: p.property_type });
       } catch (e) { console.error("tenure failed", e && e.message); }
+      // Property issues (5 Dec 2026), after the lease so its extension cost joins the total. Off until AVM_ISSUES=1.
+      if (env.AVM_ISSUES === "1") { try { applyIssues(out, parseIssues(b.issues, p.property_type)); } catch (e) { console.error("issues failed", e && e.message); } }
       avmGdvFloor(out);
       if (b.receptions !== undefined && b.receptions !== null && b.receptions !== "") { const rc = int(b.receptions, 0, 20); if (rc !== null) out.receptions = rc; }
       if (env.AVM_LENDER === "1") { try { out.lenderValue = avmLenderValue(out); } catch (e) {} }
@@ -4040,6 +4048,276 @@ export function applyTenure(out, t) {
   out.tenure.notes = notes;
   return out;
 }
+// ---------------------------------------------------------------------------
+// Property issues (Vincent, 5 Dec 2026): members tell us what is wrong with the home (or we read it from a
+// survey or the seller's documents and they tick it). Value today comes down by the cost to put each issue
+// right plus, for a few issues, a buyer or lender discount while unfixed. Refinance and resale values assume
+// the issues are fixed, less a small lasting discount for the few that lenders still mark down after repair.
+// Short lease stays in applyTenure; its extension cost joins the total cost to put right.
+// Costs: published UK guides (mostly Checkatrade), including VAT, for a typical 3-bed house of about 950 sq ft,
+// scaled by floor area. Figures marked "assumption" are our own starting points, tuned as real outcomes arrive.
+// "refurb" issues are part of a normal refurb: when the member chose Needs full modernisation or Below average,
+// value today already reflects them, so they are deal costs only (Vincent approved, 5 Dec 2026).
+// ---------------------------------------------------------------------------
+const VAT = 1.2;
+const CT = "Checkatrade cost guide";
+export const ISSUE_BASE_SQFT = 950;
+export const ISSUES = {
+  rewire: { label: "Full rewire", group: "works", refurb: true, scale: 0.8,
+    sev: { full: { label: "Full rewire", cost: [4800, 6225, 7730] } }, source: CT + " (2023 prices, incl VAT)" },
+  boiler: { label: "New boiler", group: "works", refurb: true, scale: 0,
+    sev: { replace: { label: "Replace the boiler", cost: [2500, 3000, 4000] } }, source: CT + " (March 2026)" },
+  heating: { label: "No central heating, or full new system", group: "works", refurb: true, scale: 0.5,
+    sev: { full: { label: "New boiler, radiators and pipework", cost: [4500, 5250, 6150] } }, source: CT + " (May 2026)" },
+  roof: { label: "Roof needs replacing", group: "works", scale: 0.7, flatShared: true,
+    sev: { full: { label: "Whole pitched roof", cost: [7000 * VAT, 11500 * VAT, 18000 * VAT] },
+      flat: { label: "Flat roof section only", cost: [2800 * VAT, 5000 * VAT, 7500 * VAT], scale: 0 } }, source: CT + " (October 2024, plus VAT)" },
+  windows: { label: "Windows need replacing", group: "works", refurb: true, scale: 0.8,
+    sev: { all: { label: "All windows", cost: [8000, 11500, 15000] } }, source: CT + " (May 2026)" },
+  damp: { label: "Damp", group: "works", scale: 0,
+    // Damp course by house type (Checkatrade, plus VAT) + replastering per room (small to large room, plus VAT).
+    sev: { room: { label: "One room or wall", rooms: 1, dpc: 0.4 }, several: { label: "Several rooms", rooms: 3, dpc: 1 }, ground: { label: "Whole ground floor", rooms: 5, dpc: 1 } },
+    source: CT + "s for damp proof course and replastering (plus VAT)" },
+  subsidence: { label: "Subsidence or structural movement", group: "defects", scale: 0.5,
+    sev: { active: { label: "Active or unexplained cracking", cost: [6000, 13500, 21000], today: 0.05, lasting: 0.02 },
+      repaired: { label: "Past movement, repaired with a certificate", cost: [0, 0, 0], today: 0.02, lasting: 0.02 } },
+    source: CT + " for underpinning (May 2024); discounts are our assumption", specialist: "a structural engineer's report" },
+  wallties: { label: "Wall tie failure", group: "defects", scale: 0.8,
+    sev: { replace: { label: "Replace wall ties", cost: [3250, 4350, 5450] } }, source: CT + " (May 2024): £30 to £50 per m² over about 100 m² plus a survey; wall area is our assumption" },
+  knotweed: { label: "Japanese knotweed", group: "defects", scale: 0,
+    sev: { plan: { label: "Herbicide treatment plan", cost: [950 * VAT, 1950 * VAT, 2950 * VAT], today: 0.05, lasting: 0.02 },
+      dig: { label: "Full dig-out", cost: [4000 * VAT, 12000 * VAT, 20000 * VAT], today: 0.05, lasting: 0 } },
+    source: CT + " (May 2024, plus VAT); about 5% lower prices per Environet research (2026); lasting discount is our assumption", specialist: "a knotweed survey with an insurance-backed guarantee" },
+  asbestos: { label: "Asbestos that needs removing", group: "defects", scale: 0,
+    sev: { ceiling: { label: "Artex ceiling, per room", cost: [2750, 4375, 6000], perRoom: true }, garage: { label: "Garage roof", cost: [950, 2350, 3750] } },
+    survey: [200, 600, 1000], source: CT + " (April 2026), plus an asbestos survey" },
+  rot: { label: "Dry rot, wet rot or woodworm", group: "defects", scale: 0.5,
+    sev: { local: { label: "Localised", cost: [1500, 4600, 9100] }, structural: { label: "Structural timbers", cost: [4000, 8000, 12000] } }, source: CT + " (May 2024)" },
+  drains: { label: "Drainage defects", group: "defects", scale: 0,
+    sev: { patch: { label: "Patch repair", cost: [350 * VAT, 600 * VAT, 850 * VAT] }, reline: { label: "Reline about 10 m", cost: [1000 * VAT, 1500 * VAT, 2100 * VAT] }, collapsed: { label: "Collapsed drain, dig and replace about 5 m", cost: [2000 * VAT, 3600 * VAT, 5000 * VAT] } },
+    source: CT + " (May 2024, plus VAT), including a CCTV survey" },
+  flood: { label: "Flood risk", group: "defects", scale: 0, permanent: true,
+    sev: { medium: { label: "Medium risk", cost: [0, 0, 0], today: 0.03, lasting: 0.03 }, high: { label: "High risk or flooded before", cost: [0, 0, 0], today: 0.07, lasting: 0.07 } },
+    source: "Discounts are our assumption, to be checked against sales in flood areas" },
+  nonstandard: { label: "Non-standard construction", group: "legal", scale: 0,
+    sev: { prc: { label: "Concrete (PRC) house, not repaired", cost: [40000 + 895, 44000 + 945, 48000 + 995], today: 0.1, lasting: 0.05, lenderWarn: true },
+      prcRepaired: { label: "Concrete (PRC) house, repaired with a certificate", cost: [0, 0, 0], today: 0.05, lasting: 0.05 },
+      other: { label: "Steel frame or other non-standard", cost: [0, 0, 0], today: 0.05, lasting: 0.05 } },
+    source: CT + " for Airey repair and certificate (May 2024); discounts are our assumption", specialist: "a report from an approved PRC repair specialist" },
+  sprayfoam: { label: "Spray foam insulation", group: "legal", scale: 0.5,
+    sev: { remove: { label: "Remove from the roof", cost: [2500, 3200 * VAT, 6000], today: 0.05, lasting: 0, lenderWarn: true } },
+    source: CT + " (about £40 per m², 2024); discount is our assumption", specialist: "a spray foam survey for your lender" },
+  cladding: { label: "Cladding or no EWS1 form", group: "legal", scale: 0, flatOnly: true,
+    sev: { unresolved: { label: "Not yet signed off or fixed", cost: [0, 0, 0], today: 0.1, lasting: 0, lenderWarn: true } },
+    source: "Qualifying leaseholders are protected from cladding costs (Building Safety Act 2022); discount is our assumption" },
+  buildingregs: { label: "Missing building regulations or planning sign-off", group: "legal", scale: 0,
+    sev: { indemnity: { label: "Cover with an indemnity policy", cost: [150, 300, 500] }, regularise: { label: "Sign off with the council", cost: [500, 1500, 3000] } },
+    source: "Our assumption; council fees vary by area" },
+  other: { label: "Something else", group: "other", scale: 0, sev: { own: { label: "Your own figure", cost: [0, 0, 0] } }, source: "Your figure" },
+};
+const ISSUE_TODAY_CAP = 0.5, ISSUE_LASTING_CAP = 0.15;
+const DAMP_DPC = { terraced_house: [280, 320, 370], "semi-detached_house": [500, 700, 800], detached_house: [1500, 1750, 2000], flat: [280, 320, 370] };
+const ROOM_PLASTER = [600, 893, 1375];
+const r100 = (x) => Math.round(x / 100) * 100;
+
+// One issue's cost range for this home: [low, mid, high], including VAT.
+export function issueCost(key, sevKey, home = {}) {
+  const def = ISSUES[key];
+  if (!def) return null;
+  const sev = def.sev[sevKey] || Object.values(def.sev)[0];
+  let c;
+  if (key === "damp") {
+    const d = DAMP_DPC[home.type] || DAMP_DPC["semi-detached_house"];
+    c = [0, 1, 2].map((i) => (d[i] * sev.dpc + ROOM_PLASTER[i] * sev.rooms) * VAT);
+  } else c = sev.cost.slice();
+  if (sev.perRoom) { const n = Math.max(1, Math.min(10, Number(home.qty) || 1)); c = c.map((x) => x * n); }
+  if (def.survey) c = c.map((x, i) => x + def.survey[i]);
+  const exp = sev.scale !== undefined ? sev.scale : def.scale;
+  const sq = Number(home.sqft) > 0 ? Number(home.sqft) : ISSUE_BASE_SQFT;
+  const k = exp > 0 ? Math.pow(Math.max(0.45, Math.min(2.5, sq / ISSUE_BASE_SQFT)), exp) : 1;
+  return c.map((x) => r100(x * k));
+}
+
+export function issueList(sqft, type) {
+  return Object.entries(ISSUES).filter(([, d]) => !d.flatOnly || type === "flat").map(([key, d]) => ({
+    key, label: d.label, group: d.group, source: d.source, ...(d.specialist ? { specialist: d.specialist } : {}),
+    options: Object.entries(d.sev).map(([sev, o]) => {
+      const c = key === "roof" && type === "flat" ? [0, 0, 0] : issueCost(key, sev, { sqft, type });
+      return { sev, label: o.label, low: c[0], mid: c[1], high: c[2], ...(o.perRoom ? { perRoom: true } : {}), ...(o.today ? { todayPct: o.today } : {}), ...(o.lasting ? { lastingPct: o.lasting } : {}) };
+    }),
+  }));
+}
+// Members' issues, cleaned: [{ key, sev, qty, cost, from, note }]. Unknown keys are dropped.
+export function parseIssues(list, type) {
+  if (!Array.isArray(list)) return [];
+  const seen = new Set(), out = [];
+  for (const x of list.slice(0, 25)) {
+    if (!x || !ISSUES[x.key]) continue;
+    const def = ISSUES[x.key];
+    if (def.flatOnly && type !== "flat") continue;
+    const sev = def.sev[x.sev] ? x.sev : Object.keys(def.sev)[0];
+    const id = x.key + ":" + sev;
+    if (seen.has(id) && x.key !== "other") continue;
+    seen.add(id);
+    const own = Math.round(Number(String(x.cost == null ? "" : x.cost).replace(/[£,\s]/g, "")));
+    out.push({ key: x.key, sev, qty: Math.max(1, Math.min(10, Math.round(Number(x.qty) || 1))),
+      cost: isFinite(own) && own >= 0 && own <= 2000000 && String(x.cost ?? "").trim() !== "" ? own : null,
+      from: ["member", "document", "photos"].includes(x.from) ? x.from : "member",
+      note: String(x.note || "").replace(/[<>]/g, "").trim().slice(0, 120) });
+  }
+  return out;
+}
+
+// Applied to the /pd/value answer after applyTenure. issues: parseIssues output.
+export function applyIssues(out, issues, opts = {}) {
+  if (!out || !(out.saleValue > 0) || !issues || !issues.length) return out;
+  const p = out.details || {};
+  const type = p.property_type;
+  const refurbCovered = p.finish_quality === "unmodernised" || p.finish_quality === "below_average";
+  const base = out.saleValue;
+  const k = (n) => "£" + Math.round(n).toLocaleString("en-GB");
+  const items = [];
+  let cut = 0, lasting = 0;
+  for (const it of issues) {
+    const def = ISSUES[it.key], sev = def.sev[it.sev];
+    let range = issueCost(it.key, it.sev, { sqft: p.internal_area, type, qty: it.qty });
+    if (it.key === "roof" && type === "flat") range = [0, 0, 0];
+    const cost = it.cost !== null ? it.cost : range[1];
+    const covered = !!def.refurb && refurbCovered;
+    const todayPct = sev.today || 0, lastPct = sev.lasting || 0;
+    const todayCut = (covered ? 0 : cost) + base * todayPct;
+    cut += todayCut; lasting += lastPct;
+    let why;
+    if (covered) why = `${def.label}: already allowed for in value today, as you chose ${p.finish_quality === "unmodernised" ? "needs full modernisation" : "below average"} condition. Shown as a deal cost of about ${k(cost)}.`;
+    else if (cost > 0 && todayPct) why = `${def.label} (${sev.label.toLowerCase()}): value today allows about ${k(cost)} to put it right, plus ${Math.round(todayPct * 100)}% as buyers and lenders are wary while it is unfixed.`;
+    else if (todayPct) why = `${def.label} (${sev.label.toLowerCase()}): value today is ${Math.round(todayPct * 100)}% lower, as buyers and lenders are wary of it.`;
+    else if (cost > 0) why = `${def.label}: value today allows about ${k(cost)} to put it right.`;
+    else why = `${def.label}: noted, with no cost added. Add your own figure if you have a quote.`;
+    if (lastPct) why += def.permanent ? ` This can't be fixed, so the refinance and resale values are ${Math.round(lastPct * 100)}% lower too.` : ` Even once fixed, lenders often mark it down a little, so the refinance and resale values are ${Math.round(lastPct * 100)}% lower.`;
+    if (it.key === "roof" && type === "flat") why = "Roof: for a flat this is usually shared and paid through the service charge. Add your share if you know it.";
+    items.push({ key: it.key, label: def.label, sev: it.sev, sevLabel: Object.keys(def.sev).length > 1 ? sev.label : null, qty: it.qty, from: it.from, note: it.note || undefined,
+      cost, low: range[0], high: range[2], costSource: it.cost !== null ? "yours" : "estimate", inValueToday: !covered,
+      todayCut: Math.round(todayCut), todayPct, lastingPct: lastPct, source: def.source,
+      ...(def.specialist ? { specialist: def.specialist } : {}), ...(sev.lenderWarn ? { lenderWarn: true } : {}), why });
+  }
+  const maxCut = base * ISSUE_TODAY_CAP;
+  const capped = cut > maxCut;
+  cut = Math.min(cut, maxCut);
+  lasting = Math.min(lasting, ISSUE_LASTING_CAP);
+  const kToday = (base - cut) / base;
+  out.valueBeforeIssues = base;
+  out.saleValue = avmRound(base - cut);
+  if (out.low) out.low = avmRound(out.low * kToday);
+  if (out.high) out.high = avmRound(out.high * kToday);
+  if (lasting > 0) {
+    if (out.refinanceValue) { out.refinanceValueBeforeIssues = out.refinanceValue; out.refinanceValue = avmRound(out.refinanceValue * (1 - lasting)); }
+    if (out.resaleValue) { out.resaleValueBeforeIssues = out.resaleValue; out.resaleValue = avmRound(out.resaleValue * (1 - lasting)); }
+  }
+  const worksCost = items.reduce((t, x) => t + x.cost, 0);
+  const leaseCost = (out.tenure && out.tenure.lease && out.tenure.lease.premium) || 0;
+  const notes = items.map((x) => x.why);
+  if (capped) notes.push("These issues add up to more than half the value, so we've capped the reduction at 50%. Check the sales below and your own quotes carefully.");
+  if (items.some((x) => x.lenderWarn)) notes.push("Many lenders won't lend on this home until the issue marked is resolved, so plan for a cash or specialist purchase.");
+  out.issues = { items, worksCost: r100(worksCost), leaseCost, costToPutRight: r100(worksCost + leaseCost), todayCut: Math.round(cut), lastingPct: Math.round(lasting * 1000) / 1000, capped, notes,
+    disclaimer: "Estimated costs from published UK price guides, adjusted for this home's size. Get quotes before you commit." };
+  return out;
+}
+// Reading a survey or the seller's documents for property issues (5 Dec 2026). The member uploads a building
+// survey, damp/timber/structural/knotweed report, seller's property or leasehold information forms, the legal
+// pack and searches, a PRC or EWS1 certificate, or photos. We return the issues found, each mapped to our list,
+// with where it came from; the member ticks which to apply. Files are read and discarded, nothing is stored
+// except a daily count. Off until ISSUES_READ=1.
+const ISSUES_READ_MAX_FILES = 10;
+const ISSUES_READ_MAX_BYTES = 14 * 1024 * 1024;
+export const ISSUES_READ_SYSTEM = `You read documents about one UK home that a property investor has uploaded: a building survey or homebuyer report, a damp, timber, structural, drainage, asbestos or knotweed report, the seller's property information or leasehold information form, a legal pack or searches, a PRC or EWS1 certificate, an energy certificate, or photos.
+Find every problem that would cost money to put right or would put buyers or lenders off. Map each one to one of these keys and options:
+rewire (full), boiler (replace), heating (full), roof (full | flat), windows (all), damp (room | several | ground),
+subsidence (active | repaired), wallties (replace), knotweed (plan | dig), asbestos (ceiling | garage), rot (local | structural),
+drains (patch | reline | collapsed), flood (medium | high), nonstandard (prc | prcRepaired | other), sprayfoam (remove),
+cladding (unresolved), buildingregs (indemnity | regularise), other (own).
+Only include a problem the documents actually state or clearly show. A recommendation to "investigate further" counts only if it names a likely defect. Asbestos that the document says can be left in place is not a problem. Ignore routine maintenance under about £500.
+Reply with one JSON object only, no other text:
+{"documents": [short names of what you were given],
+ "issues": [{"key": key, "sev": option, "qty": rooms affected for asbestos ceilings else 1, "quotedCost": whole pounds if the document gives a cost or quote for this item else null,
+   "evidence": "the document's own words, under 140 characters", "where": "document name and page or section, under 60 characters", "certainty": "stated"|"likely"}],
+ "lease": {"yearsLeft": number|null, "groundRent": yearly pounds|null, "groundRentDoubles": true|false|null} ,
+ "notes": "anything else important for value in under 200 characters, or null"}`;
+export function issuesReadClean(x) {
+  const out = { documents: [], issues: [], lease: null, notes: null };
+  if (!x || typeof x !== "object") return out;
+  out.documents = (Array.isArray(x.documents) ? x.documents : []).slice(0, 12).map((d) => String(d || "").replace(/[<>]/g, "").slice(0, 80)).filter(Boolean);
+  const seen = new Set();
+  for (const it of Array.isArray(x.issues) ? x.issues.slice(0, 30) : []) {
+    const def = it && ISSUES[it.key];
+    if (!def) continue;
+    const sev = def.sev[it.sev] ? it.sev : Object.keys(def.sev)[0];
+    const id = it.key + ":" + sev;
+    if (seen.has(id) && it.key !== "other") continue;
+    seen.add(id);
+    const q = Math.round(Number(it.quotedCost));
+    out.issues.push({ key: it.key, sev, label: def.label, sevLabel: def.sev[sev].label, qty: Math.max(1, Math.min(10, Math.round(Number(it.qty) || 1))),
+      quotedCost: isFinite(q) && q > 0 && q <= 2000000 ? q : null,
+      evidence: String(it.evidence || "").replace(/[<>]/g, "").slice(0, 140), where: String(it.where || "").replace(/[<>]/g, "").slice(0, 60),
+      certainty: it.certainty === "likely" ? "likely" : "stated" });
+  }
+  const L = x.lease && typeof x.lease === "object" ? x.lease : null;
+  if (L) {
+    const y = Math.round(Number(L.yearsLeft)), g = Math.round(Number(L.groundRent));
+    const lease = { yearsLeft: isFinite(y) && y > 0 && y < 1000 ? y : null, groundRent: isFinite(g) && g >= 0 && g < 100000 ? g : null, groundRentDoubles: L.groundRentDoubles === true };
+    if (lease.yearsLeft || lease.groundRent !== null || lease.groundRentDoubles) out.lease = lease;
+  }
+  if (x.notes) out.notes = String(x.notes).replace(/[<>]/g, "").slice(0, 200);
+  return out;
+}
+async function issuesReadRoute(request, env, cors, id) {
+  if (env.ISSUES_READ !== "1") return json({ error: "Not found" }, 404, cors);
+  if (!env.ANTHROPIC_API_KEY) return json({ error: "Reading documents is not set up yet." }, 503, cors);
+  if (Number(request.headers.get("Content-Length") || 0) > ISSUES_READ_MAX_BYTES) return json({ error: "Those files are too large. Please upload fewer, or the key pages only." }, 413, cors);
+  let b;
+  try { b = JSON.parse(await request.text()); } catch (e) { return json({ error: "Invalid request." }, 400, cors); }
+  if (!b || b.consent !== true) return json({ error: "Please tick the box to say you're allowed to share these documents." }, 400, cors);
+  let files;
+  try {
+    if (Array.isArray(b.files) && b.files.length > ISSUES_READ_MAX_FILES) throw new Error(`Please add up to ${ISSUES_READ_MAX_FILES} files.`);
+    files = valrepFiles(b.files);
+  } catch (e) { return json({ error: String(e.message).replace("your valuation report (PDF) or photos of its pages", "your survey or documents (PDF) or photos") }, 400, cors); }
+  const day = new Date().toISOString().slice(0, 10);
+  const dayKey = `iread:${day}:${id}`, allKey = `iread:${day}:all`;
+  const mine = parseInt((await env.USAGE.get(dayKey)) || "0", 10), all = parseInt((await env.USAGE.get(allKey)) || "0", 10);
+  if (mine >= parseInt(env.ISSUES_READ_DAILY || "10", 10)) return json({ error: "You've read the most documents allowed today. Please try again tomorrow." }, 429, cors);
+  if (all >= parseInt(env.ISSUES_READ_GLOBAL_DAILY || "200", 10)) return json({ error: "This is very busy today. Please try again tomorrow." }, 503, cors);
+  await env.USAGE.put(dayKey, String(mine + 1), { expirationTtl: 172800 });
+  await env.USAGE.put(allKey, String(all + 1), { expirationTtl: 172800 });
+  const content = files.map((f) => f.type === "application/pdf"
+    ? { type: "document", source: { type: "base64", media_type: "application/pdf", data: f.data } }
+    : { type: "image", source: { type: "base64", media_type: f.type, data: f.data } });
+  content.push({ type: "text", text: `${files.length} file(s) about one home are attached above. Reply with the JSON only.` });
+  let lastErr;
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    try {
+      const res = await fetch(API_URL, {
+        method: "POST",
+        headers: { "x-api-key": env.ANTHROPIC_API_KEY, "anthropic-version": API_VERSION, "content-type": "application/json" },
+        body: JSON.stringify({ model: env.MODEL || "claude-sonnet-5-5", max_tokens: 4000, system: ISSUES_READ_SYSTEM, messages: [{ role: "user", content }] }),
+      });
+      if (!res.ok) { const e = new Error("api " + res.status); e.retry = [408, 429, 500, 502, 503, 504, 529].includes(res.status); throw e; }
+      const d = await res.json();
+      const text = (d.content || []).filter((c) => c.type === "text").map((c) => c.text).join("\n");
+      const m = text.match(/\{[\s\S]*\}/);
+      if (!m) { const e = new Error("no json"); e.retry = true; throw e; }
+      const out = issuesReadClean(JSON.parse(m[0]));
+      return json({ ...out, files: files.length }, 200, cors);
+    } catch (e) {
+      lastErr = e;
+      if (!e.retry || attempt === 2) break;
+      await new Promise((r) => setTimeout(r, 1500));
+    }
+  }
+  console.error("issues read failed", lastErr && lastErr.message);
+  await env.USAGE.put(dayKey, String(mine), { expirationTtl: 172800 });
+  return json({ error: "We couldn't read those documents. Please try again, or tick the issues yourself." }, 502, cors);
+}
+
 // "How we got this figure" (Vincent, 4 Dec 2026: "you need this explanation for our users"). Plain steps from the
 // evidence to the figures, for the card and the PDF. Lines that don't apply are left out.
 export function avmExplain(out) {
@@ -4067,11 +4345,13 @@ export function avmExplain(out) {
     else if (out.photoRead.finish !== fin) lines.splice(1, 0, `Your photos suggested ${String(out.photoRead.finish).replace("_", " ")} condition, but the condition was set differently when you pressed Value.`);
   }
   const base = Number(v2.value) || 0;
-  if (base > 0 && fin && fin !== "average" && Math.abs(out.saleValue / base - 1) > 0.02) {
-    lines.push(`Putting the evidence together gives about ${k(base)} for a home in average condition. As this one ${{ unmodernised: "needs full modernisation", below_average: "is in below average condition", high: "is recently refurbished", very_high: "has a high-end finish" }[fin]}, we value it towards the ${out.saleValue < base ? "cheaper" : "dearer"} end of those sales, at ${k(out.saleValue)}.`);
+  const sv = out.valueBeforeIssues || out.saleValue;
+  if (base > 0 && fin && fin !== "average" && Math.abs(sv / base - 1) > 0.02) {
+    lines.push(`Putting the evidence together gives about ${k(base)} for a home in average condition. As this one ${{ unmodernised: "needs full modernisation", below_average: "is in below average condition", high: "is recently refurbished", very_high: "has a high-end finish" }[fin]}, we value it towards the ${sv < base ? "cheaper" : "dearer"} end of those sales, at ${k(sv)}${out.valueBeforeIssues ? " before the issues below" : ""}.`);
   }
   if (ev.condCapped) lines.push("Valued below the typical sale price because few nearby sales were of homes needing this much work.");
   for (const n of (out.tenure && out.tenure.notes) || []) lines.push(n);
+  for (const n of (out.issues && out.issues.notes) || []) lines.push(n);
   if (x.excluded > 0) lines.push(`Not used: ${x.excluded} sale${x.excluded === 1 ? "" : "s"} on this street that Land Registry marks as non-standard, such as repossessions or sales to companies.`);
   if (out.refinanceValue > 0 && Math.abs(out.refinanceValue - out.saleValue) < 500 && (fin === "average" || fin === "high" || fin === "very_high")) lines.push("Refinance value is the same as today's value because this home was valued as already in average condition, so a cosmetic refresh adds little. If it needs work, choose Needs work or add photos and today's value will come down.");
   // One line each for the refinance value and the resale value (Vincent, 4 Dec 2026: explain all three figures).
@@ -4094,7 +4374,7 @@ export function avmExplain(out) {
     else if (m.demand < -0.003) bits.push("similar homes taking longer to sell");
     head.push(`Resale value ${k(out.resaleValue)}: the typical price of refreshed similar homes nearby${psf(out.resaleValue)}, allowing for ${bits.length ? bits.join(" and ") : "local prices and demand"} over the time to refresh and sell.`);
   }
-  return { title: "How we got these figures", lines: [...lines.slice(0, 1), head[0], ...lines.slice(1, 8), ...head.slice(1)] };
+  return { title: "How we got these figures", lines: [...lines.slice(0, 1), head[0], ...lines.slice(1, 8 + ((out.issues && out.issues.notes.length) || 0)), ...head.slice(1)] };
 }
 
 // Plain reasons behind every confidence level, for the member (Vincent, 4 Dec 2026): a short line on the evidence,
@@ -4538,9 +4818,12 @@ export function avmLenderValue(out) {
 }
 
 export function avmGdvFloor(out) {
-  if (out && out.refinanceConfidence && out.saleValue > 0 && out.refinanceValue < out.saleValue) {
+  // With property issues (5 Dec 2026) the floor is the value before the issues (less any lasting discount):
+  // once they are fixed the home is worth at least what it would be without them.
+  const floor = out && out.valueBeforeIssues > 0 ? Math.max(out.saleValue, avmRound(out.valueBeforeIssues * (1 - ((out.issues && out.issues.lastingPct) || 0)))) : out && out.saleValue;
+  if (out && out.refinanceConfidence && out.saleValue > 0 && out.refinanceValue < floor) {
     out.refinanceValueBeforeFloor = out.refinanceValue;
-    out.refinanceValue = out.saleValue;
+    out.refinanceValue = floor;
   }
   return out;
 }
@@ -7946,13 +8229,18 @@ export function reportRecord(out, rid, member, at) {
     resaleValue: out.resaleValue || null, resaleConfidence: out.resaleConfidence || null,
     comps, asking,
     reasons: (out.confidenceReasons || (a && a.reasons) || []).filter((x) => typeof x === "string").slice(0, 6).map((x) => x.slice(0, 1200)),
-    explain: out.explain && Array.isArray(out.explain.lines) ? { title: String(out.explain.title || "").slice(0, 80), lines: out.explain.lines.filter((x) => typeof x === "string" && !((out.rent && out.rent.explain) || []).includes(x)).slice(0, 10).map((x) => x.slice(0, 1200)) } : null,
+    explain: out.explain && Array.isArray(out.explain.lines) ? { title: String(out.explain.title || "").slice(0, 80), lines: out.explain.lines.filter((x) => typeof x === "string" && !((out.rent && out.rent.explain) || []).includes(x) && !((out.issues && out.issues.notes) || []).includes(x)).slice(0, 10).map((x) => x.slice(0, 1200)) } : null,
     psfQuartiles: ev.psfQuartiles || null, sales: ev.comparables || comps.length,
     growth12m: ev.resaleMarket && ev.resaleMarket.growth12m !== undefined ? ev.resaleMarket.growth12m : null,
     // Local market (5 Dec 2026): trend, similar sales by year, demand from similar homes for sale now, last sale.
     market: mk ? { ...mk, typeYears: (mk.typeYears || []).slice(-6), areaPoints: (mk.areaPoints || []).slice(-6) } : null,
     demand: rm ? { listings: rm.listings || 0, underOffer: rm.underOffer ?? null, daysOnMarket: rm.daysOnMarket ?? null, reducedShare: rm.reducedShare ?? null, typicalCutPct: rm.typicalCutPct ?? null } : null,
     tenure: out.tenure && out.tenure.tenure ? out.tenure.tenure : null,
+    issues: out.issues && out.issues.items && out.issues.items.length ? {
+      items: out.issues.items.slice(0, 20).map((x) => ({ label: x.label, sevLabel: x.sevLabel, cost: x.cost, costSource: x.costSource, inValueToday: x.inValueToday, why: String(x.why || "").slice(0, 400) })),
+      worksCost: out.issues.worksCost, leaseCost: out.issues.leaseCost || 0, costToPutRight: out.issues.costToPutRight, valueBeforeIssues: out.valueBeforeIssues || null,
+      notes: out.issues.notes.filter((n) => !out.issues.items.some((x) => x.why === n)).slice(0, 3), disclaimer: out.issues.disclaimer,
+    } : null,
     receptions: Number.isFinite(out.receptions) ? out.receptions : null,
     rent: out.rent && out.rent.monthly ? {
       monthly: out.rent.monthly, refreshedMonthly: out.rent.refreshedMonthly || null, confidence: out.rent.confidence || null,
@@ -8557,6 +8845,15 @@ export function reportPdf(r) {
     }
     d.y += 10;
   };
+  if (r.issues && r.issues.items && r.issues.items.length) {
+    const ri = r.issues;
+    bullets("Cost to put right: " + rpMoney(ri.costToPutRight), [
+      ...ri.items.map((x) => x.why),
+      ...(ri.leaseCost > 0 ? [`Lease extension: about ${rpMoney(ri.leaseCost)} plus fees.`] : []),
+      ...(ri.notes || []),
+      ri.disclaimer,
+    ].filter(Boolean), C.olive);
+  }
   if (r.explain && r.explain.lines && r.explain.lines.length) bullets(r.explain.title || "How we got these figures", r.explain.lines, C.teal);
   if (r.reasons && r.reasons.length) bullets("Why this confidence", r.reasons, C.olive);
   heading("Our method");

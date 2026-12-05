@@ -1,0 +1,149 @@
+<style id="vs-iv5r">
+.iv-iss{margin:12px 0;border:1px solid #d5dde1;border-left:3px solid #9FA725;border-radius:8px;background:#fbfcf6;color:#1f3a45;font-size:14px}
+.iv-iss>summary{cursor:pointer;padding:12px 14px;font-weight:600;color:#063F58;list-style:none}
+.iv-iss>summary::-webkit-details-marker{display:none}
+.iv-iss>summary:after{content:"+";float:right;font-weight:700}
+.iv-iss[open]>summary:after{content:"\2212"}
+.iv-iss .in{padding:0 14px 12px}
+.iv-iss .g{margin:10px 0 4px;font-size:12px;font-weight:700;letter-spacing:.04em;text-transform:uppercase;color:#074F6E}
+.iv-iss .row{padding:8px 0;border-top:1px solid #eef1f2}
+.iv-iss .row label.ck{display:flex;gap:8px;align-items:flex-start;cursor:pointer;margin:0}
+.iv-iss .row input[type=checkbox]{margin-top:3px;width:16px;height:16px;flex:none}
+.iv-iss .opts{display:none;flex-wrap:wrap;gap:8px;margin:6px 0 0 24px}
+.iv-iss .row.on .opts{display:flex}
+.iv-iss .opts select,.iv-iss .opts input{font:inherit;font-size:13px;padding:6px 8px;border:1px solid #cfd8dc;border-radius:6px;max-width:220px}
+.iv-iss .hint{display:block;margin:4px 0 0 24px;font-size:12.5px;color:#3c5561}
+.iv-iss .ev{display:block;margin:4px 0 0 24px;font-size:12.5px;color:#5b6b1a}
+.iv-iss .up{margin:8px 0 10px;padding:10px 12px;border:1px dashed #9FA725;border-radius:8px;background:#fff}
+.iv-iss .up button,.iv-isr button{font:inherit;font-size:13px;font-weight:600;padding:7px 12px;border-radius:6px;border:0;background:#074F6E;color:#fff;cursor:pointer}
+.iv-iss .up button[disabled]{opacity:.5;cursor:default}
+.iv-iss .msg{display:block;margin-top:6px;font-size:13px}
+.iv-iss .msg.err{color:#a3261c}
+.iv-iss .small{font-size:12px;color:#3c5561;margin-top:8px}
+.iv-isr{margin:12px 0;padding:12px 14px;border:1px solid #d5dde1;border-left:3px solid #9FA725;border-radius:8px;background:#fbfcf6;color:#1f3a45;font-size:14px}
+.iv-isr h4{margin:0 0 4px;font-size:15px;color:#063F58}
+.iv-isr .big{font-size:20px;font-weight:700;color:#063F58}
+.iv-isr ul{margin:8px 0 0;padding-left:18px}
+.iv-isr li{margin:3px 0}
+.iv-isr small{display:block;color:#3c5561;margin-top:6px}
+</style>
+<script>
+/* VS add-on 5r (5 Dec 2026, Vincent): "Anything wrong with the home?" Members tick issues (full rewire, damp, roof,
+   knotweed, short lease and more) or upload a survey or the seller's documents for us to read. Value today reflects
+   them, refinance and resale assume they are fixed, and the cost to put right goes to Deal Stacker.
+   Needs Worker AVM_ISSUES=1 (and ISSUES_READ=1 for uploads); does nothing until then. */
+(function(){if(window.__vsIv5r)return;window.__vsIv5r=true;
+var W='https://vs-valuation.still-bonus-0cfa.workers.dev';
+function el(i){return document.getElementById(i)}
+function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,function(c){return{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]})}
+function gbp(n){return '£'+Math.round(n||0).toLocaleString('en-GB')}
+function k(n){return n>=1000?'£'+(Math.round(n/100)/10).toLocaleString('en-GB')+'k':gbp(n)}
+function tok(){try{if(typeof window.vsTok==='function')return window.vsTok()||'';return localStorage.getItem('vsTok')||''}catch(e){return ''}}
+function num(v){var x=Number(String(v==null?'':v).replace(/[£,\s]/g,''));return isFinite(x)&&String(v).trim()!==''&&x>=0?Math.round(x):null}
+var LIST=null,ON=false,READ=false,LKEY='',SEL={},LAST=null,DSPENDING=false;
+var GROUPS=[['works','Works'],['defects','Defects'],['legal','Construction, legal and lender'],['other','Other']];
+function homeType(){var t=el('pdType');var v=t?t.value:'';return v==='end_terrace_house'?'terraced_house':v}
+function sqft(){var a=el('pdArea');return num(a&&a.value)||950}
+function load(){
+  var key=homeType()+'|'+sqft();if(key===LKEY||!tok())return;LKEY=key;
+  fetch(W+'/pd/issues?sqft='+sqft()+'&type='+encodeURIComponent(homeType()),{headers:{'X-Member-Token':tok()}}).then(function(r){return r.json()}).then(function(d){
+    if(!d||!d.issues)return;ON=!!d.on;READ=!!d.read;LIST=d.issues;paint()}).catch(function(){LKEY=''});
+}
+function find(key){for(var i=0;i<(LIST||[]).length;i++)if(LIST[i].key===key)return LIST[i];return null}
+function opt(it,sev){for(var i=0;i<it.options.length;i++)if(it.options[i].sev===sev)return it.options[i];return it.options[0]}
+function hint(it,s){var o=opt(it,s.sev),q=o.perRoom?(s.qty||1):1;var t=o.mid>0?'Our estimate about '+k(o.mid*q)+' ('+k(o.low*q)+' to '+k(o.high*q)+')':(it.key==='other'?'Add your own figure':'No cost added');
+  if(o.todayPct)t+=', and value today '+Math.round(o.todayPct*100)+'% lower while unfixed';
+  if(it.specialist)t+='. Worth getting '+it.specialist;
+  return t+'.'}
+function paint(){
+  var box=el('ivIss');if(!ON||!LIST){if(box)box.style.display='none';return}
+  var go0=el('pdGo');if(!go0)return;
+  if(!box){box=document.createElement('details');box.id='ivIss';box.className='iv-iss';
+    var ref=go0.parentNode===el('pdForm')?go0:go0.parentNode;ref.parentNode.insertBefore(box,ref);
+    box.innerHTML='<summary id="ivIssSum"></summary><div class="in">'+
+    '<div class="small" style="margin-top:0">Tick anything that needs putting right, such as a full rewire, damp or a short lease (lease details are above). Value today will reflect it, and the refinance and resale values assume it is fixed.</div>'+
+    (READ?'<div class="up"><b>Have a survey or the seller\'s documents?</b> Upload a survey, damp or structural report, the seller\'s property or leasehold information forms, the legal pack or photos and we\'ll find the issues for you to check.<br>'+
+    '<input type="file" id="ivIssFiles" multiple accept="application/pdf,image/jpeg,image/png" style="margin-top:8px;max-width:100%"><label style="display:flex;gap:6px;align-items:flex-start;margin-top:6px;font-size:13px"><input type="checkbox" id="ivIssOk" style="margin-top:2px"> I\'m allowed to share these documents. We read them and then delete them.</label>'+
+    '<button type="button" id="ivIssGo" style="margin-top:8px">Read my documents</button><span class="msg" id="ivIssMsg"></span></div>':'')+
+    '<div id="ivIssList"></div><div class="small">Costs are estimates from published UK price guides, adjusted for the size of the home. Get quotes before you commit.</div></div>';
+    var g0=el('ivIssGo');if(g0)g0.onclick=readDocs}
+  box.style.display='';
+  el('ivIssSum').textContent='Anything wrong with the home? (optional)'+(count()?' \u00b7 '+count()+' ticked':'');
+  var h='';
+  GROUPS.forEach(function(g){var its=LIST.filter(function(x){return x.group===g[0]});if(!its.length)return;h+='<div class="g">'+g[1]+'</div>';
+    its.forEach(function(it){var s=SEL[it.key],on=!!s;s=s||{sev:it.options[0].sev,qty:1};
+      h+='<div class="row'+(on?' on':'')+'" data-k="'+it.key+'"><label class="ck"><input type="checkbox"'+(on?' checked':'')+'><span>'+esc(it.label)+'</span></label><div class="opts">';
+      if(it.options.length>1)h+='<select data-f="sev">'+it.options.map(function(o){return '<option value="'+o.sev+'"'+(o.sev===s.sev?' selected':'')+'>'+esc(o.label)+'</option>'}).join('')+'</select>';
+      if(opt(it,s.sev).perRoom)h+='<input data-f="qty" inputmode="numeric" placeholder="Rooms" value="'+(s.qty||1)+'" style="width:80px">';
+      h+='<input data-f="cost" inputmode="numeric" placeholder="'+(it.key==='other'?'Cost, \u00a3':'Your quote, \u00a3 (optional)')+'" value="'+(s.cost!=null?s.cost:'')+'">';
+      if(it.key==='other')h+='<input data-f="note" placeholder="What is it?" value="'+esc(s.note||'')+'">';
+      h+='</div>'+(on?'<span class="hint">'+esc(hint(it,s))+'</span>':'')+(on&&s.ev?'<span class="ev">From your documents: "'+esc(s.ev)+'"'+(s.where?' ('+esc(s.where)+')':'')+'</span>':'')+'</div>'});
+  });
+  var list=el('ivIssList');list.innerHTML=h;
+  list.querySelectorAll('.row').forEach(function(r){var key=r.getAttribute('data-k'),it=find(key);
+    r.querySelector('input[type=checkbox]').onchange=function(){if(this.checked)SEL[key]=SEL[key]||{sev:it.options[0].sev,qty:1,from:'member'};else delete SEL[key];paint()};
+    r.querySelectorAll('[data-f]').forEach(function(f){f.onchange=function(){var s=SEL[key];if(!s)return;var n=f.getAttribute('data-f');
+      s[n]=n==='cost'?num(f.value):n==='qty'?(num(f.value)||1):f.value;paint()}})});
+  if(count()&&!box.__opened){box.open=true;box.__opened=true}
+}
+function count(){return Object.keys(SEL).length}
+function readFile(f){return new Promise(function(ok,no){var r=new FileReader();r.onload=function(){ok(String(r.result).split(',')[1]||'')};r.onerror=function(){no(new Error('We couldn’t open '+f.name+'.'))};r.readAsDataURL(f)})}
+function readDocs(){
+  var inp=el('ivIssFiles'),msg=el('ivIssMsg'),go=el('ivIssGo'),files=[].slice.call((inp&&inp.files)||[]);
+  function say(t,err){msg.className='msg'+(err?' err':'');msg.textContent=t}
+  if(!files.length)return say('Please choose at least one file.',1);
+  if(!el('ivIssOk').checked)return say('Please tick the box to say you\'re allowed to share these documents.',1);
+  if(files.length>10)return say('Please choose up to 10 files.',1);
+  go.disabled=true;say('Reading your documents… this can take up to a minute.');
+  Promise.all(files.map(readFile)).then(function(data){
+    return fetch(W+'/pd/issues-read',{method:'POST',headers:{'Content-Type':'application/json','X-Member-Token':tok()},body:JSON.stringify({consent:true,files:files.map(function(f,i){return {name:f.name,data:data[i]}})})});
+  }).then(function(r){return r.json().then(function(d){if(!r.ok||d.error)throw new Error(d.error||'We couldn’t read those documents.');return d})}).then(function(d){
+    var n=0;(d.issues||[]).forEach(function(x){if(!find(x.key))return;n++;SEL[x.key]={sev:x.sev,qty:x.qty||1,cost:x.quotedCost,from:'document',ev:x.evidence,where:x.where}});
+    var L=d.lease;if(L&&L.yearsLeft){var t=el('ivTen');if(t&&!t.value){t.value='leasehold';t.dispatchEvent(new Event('change',{bubbles:true}))}
+      var y=el('ivLeaseY');if(y&&!y.value)y.value=L.yearsLeft;var g=el('ivGr');if(g&&!g.value&&L.groundRent!=null)g.value=L.groundRent}
+    paint();var m=el('ivIssMsg');if(m){m.className='msg';m.textContent=n?'We found '+n+' issue'+(n===1?'':'s')+', ticked below. Please check each one and untick anything that is wrong.'+(L&&L.yearsLeft?' Lease details added above.':''):'We didn’t find any issues that affect the value'+(L&&L.yearsLeft?', but we added the lease details above.':'.')}
+  }).catch(function(e){go.disabled=false;say(e.message,1)});
+}
+var of=window.fetch;
+window.fetch=function(u,o){
+  var s=typeof u==='string'?u:(u&&u.url)||'';
+  try{
+    if(ON&&o&&String(o.method||'').toUpperCase()==='POST'&&/\/pd\/value$/.test(s)&&typeof o.body==='string'){
+      var x=JSON.parse(o.body);
+      x.issues=Object.keys(SEL).map(function(key){var v=SEL[key];return {key:key,sev:v.sev,qty:v.qty||1,cost:v.cost,from:v.from||'member',note:v.note||''}});
+      o=Object.assign({},o,{body:JSON.stringify(x)});
+      var p=of.call(this,u,o);p.then(function(r){r.clone().json().then(function(d){if(d&&!d.error){LAST=d;setTimeout(draw,80)}}).catch(function(){})});return p;
+    }
+  }catch(e){}
+  return of.apply(this,arguments);
+};
+function draw(){
+  var d=LAST,old=el('ivIssBox');
+  if(!d||!d.issues||!d.issues.items||!d.issues.items.length){if(old)old.remove();window.__vsIssuesCost=null;return}
+  var a=el('ivTenBox'),ps;if(!a){ps=document.querySelectorAll('p.pd-note');for(var j=0;j<ps.length;j++)if(/^Use these figures in your deal/.test(ps[j].textContent))a=ps[j]}
+  if(!a)return;
+  if(old&&old.__d===d)return;
+  var box=old||document.createElement('div');box.id='ivIssBox';box.className='iv-isr';box.__d=d;
+  var I=d.issues,h='<h4>Cost to put right</h4><div class="big">'+gbp(I.costToPutRight)+'</div>';
+  h+='<small>Value today is '+gbp(I.todayCut)+' lower for these issues ('+gbp(d.valueBeforeIssues)+' before them). The refinance and resale values assume they are fixed'+(I.lastingPct>0?', less '+Math.round(I.lastingPct*1000)/10+'% for issues lenders still mark down':'')+'.</small><ul>';
+  I.items.forEach(function(x){h+='<li><b>'+esc(x.label)+'</b>'+(x.sevLabel&&x.key!=='other'?' ('+esc(x.sevLabel.toLowerCase())+')':'')+': '+gbp(x.cost)+(x.costSource==='yours'?' (your figure)':'')+(x.inValueToday?(x.todayPct?', and value today '+Math.round(x.todayPct*100)+'% lower while unfixed':''):', already allowed for in the condition')+'</li>'});
+  if(I.leaseCost>0)h+='<li><b>Lease extension</b>: '+gbp(I.leaseCost)+' plus fees</li>';
+  h+='</ul>'+(I.notes||[]).filter(function(n){return !I.items.some(function(x){return x.why===n})}).map(function(n){return '<small>'+esc(n)+'</small>'}).join('')+
+    '<small>'+esc(I.disclaimer)+' This total goes into Deal Stacker as works costs, where you can change it.</small>';
+  box.innerHTML=h;if(!old)a.parentNode.insertBefore(box,a.nextSibling);
+  window.__vsIssuesCost=I.costToPutRight;
+}
+/* Deal Stacker: put the cost to put right into its works or refurb cost box (only if empty, or still our earlier figure). */
+function dsField(){var c=el('vsds-gdv');c=c&&(c.closest('form')||c.closest('section')||c.closest('.vs-card')||document);
+  var ins=c?c.querySelectorAll('input'):[];for(var i=0;i<ins.length;i++){var id=ins[i].id||'',lb=ins[i].closest('label');var t=(lb?lb.textContent:'')+' '+id;
+    if(/refurb|works|renovat/i.test(t))return ins[i]}return null}
+function fillDs(tries){var f=dsField(),v=window.__vsIssuesCost;if(!(v>0))return;
+  if(!f){if(tries<15)setTimeout(function(){fillDs(tries+1)},200);return}
+  if(f.value===''||f.getAttribute('data-iv5r')===f.value){f.value=String(v);f.setAttribute('data-iv5r',f.value);f.dispatchEvent(new Event('input',{bubbles:true}));f.dispatchEvent(new Event('change',{bubbles:true}))}}
+document.addEventListener('click',function(e){var b=e.target&&e.target.closest&&e.target.closest('#pdToDs');if(b)setTimeout(function(){fillDs(0)},300)},true);
+function tick(){load();if(LIST)paint&&(!el('ivIss')||el('ivIss').style.display==='none')&&paint();if(LAST)draw()}
+var busy=false;function obs(){if(busy)return;busy=true;setTimeout(function(){busy=false;try{tick()}catch(e){}},150)}
+function start(){tick();new MutationObserver(obs).observe(document.body,{childList:true,subtree:true});document.addEventListener('change',function(e){if(e.target&&(e.target.id==='pdType'||e.target.id==='pdArea'))load()},true)}
+if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',start);else start();
+})();
+</script>
