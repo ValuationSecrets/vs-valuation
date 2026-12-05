@@ -1662,7 +1662,7 @@ async function sha(s) {
 
 // PropertyData credits used, counted per successful call (most endpoints cost 1 credit; a few cost more).
 // Approximate under heavy parallel use (read then write), fine for the daily report.
-const PD_CREDITS = { "valuation-sale": 1, "prices-per-sqf": 1, "sold-prices": 1, "sold-prices-per-sqf": 1, "growth": 1, "demand": 1, "sourced-properties": 1, "property": 20, "title": 6 };
+const PD_CREDITS = { "valuation-sale": 1, "prices-per-sqf": 1, "sold-prices": 1, "sold-prices-per-sqf": 1, "growth": 1, "demand": 1, "valuation-rent": 1, "rents": 1, "sourced-properties": 1, "property": 20, "title": 6 };
 async function pdCount(env, path) {
   try {
     const now = new Date().toISOString(), n = PD_CREDITS[path] || 1;
@@ -1735,6 +1735,147 @@ async function pdGet(env, path, params) {
   throw new PdError("Valuations are very busy right now. Please try again in a minute.", 503);
 }
 class PdError extends Error { constructor(m, s) { super(m); this.status = s || 500; } }
+
+// ---------------------------------------------------------------------------
+// Monthly rent (Vincent, 5 Dec 2026: "a rental assessment for each property per month with the AVM").
+// Switched on with AVM_RENT=1. Never scraped: rents come from PropertyData only.
+//   1) PropertyData's rent valuation model on this home's details (type, floor area, bedrooms, bathrooms,
+//      age, condition, outdoor space, parking): 1 credit, cached 30 days for the same details.
+//   2) If the home needs work (unmodernised or below average), the same model at average condition gives the
+//      rent after a cosmetic refresh, which goes with the refinance value (GDV): 1 more credit, cached.
+//   3) Nearby long-let asking rents for the same kind of home and bedrooms (/rents, 20 listings): 1 credit,
+//      cached 30 days per postcode sector + type + bedrooms. These set the confidence and are shown as evidence.
+// Confidence compares the model's rent with the asking rents: High when 15+ similar listings agree within 10%
+// and the local spread is tight, Medium within 20% on 8+ listings, otherwise Low.
+// Credit guard: if this month's PropertyData credits have reached RENT_CREDIT_STOP (default 1800 of 2,000),
+// only cached rents are used and new homes get no rent rather than spending the last credits.
+export function rentMonthly(weekly) {
+  const w = Number(weekly);
+  if (!(w > 0)) return null;
+  return Math.round((w * 52) / 12 / 5) * 5;
+}
+export function rentYield(monthly, value) {
+  return monthly > 0 && value > 0 ? ((monthly * 12) / value * 100).toFixed(1) : null;
+}
+function pdSector(pc) { const m = /^([A-Z0-9]{2,4}) ([0-9])/.exec(String(pc || "")); return m ? m[1] + " " + m[2] : String(pc || ""); }
+const RENT_TYPE_NAME = { flat: "flats", terraced_house: "houses", "semi-detached_house": "houses", detached_house: "houses" };
+// Nearby asking rents, kept small: monthly figures, bedrooms, type, distance, days listed, let agreed.
+export function rentListings(d, type) {
+  const ll = (d && d.data && d.data.long_let) || {};
+  const tidy = (a) => { const t = String(a || "").replace(/[<>]/g, "").trim(); const pc = /([A-Z]{1,2}[0-9][0-9A-Z]?\s*[0-9][A-Z]{2})\s*$/i.exec(t); const first = t.split(",")[0].trim(); return (pc && first.toUpperCase() !== pc[1].toUpperCase() ? first + ", " + pc[1].toUpperCase() : t).slice(0, 80); };
+  const seen = new Set();
+  const rows = (Array.isArray(ll.raw_data) ? ll.raw_data : []).map((x) => ({
+    address: tidy(x.address),
+    beds: Number(x.bedrooms) >= 0 ? Number(x.bedrooms) : null,
+    type: avmType(x.type) || null,
+    monthly: rentMonthly(x.price),
+    miles: isFinite(Number(x.distance)) ? Math.round(Number(x.distance) * 100) / 100 : null,
+    days: Number(x.days_on_market) >= 0 ? Number(x.days_on_market) : null,
+    let: Number(x.sstc) === 1,
+  })).filter((x) => { const k = x.address.toUpperCase() + "|" + x.monthly + "|" + x.beds; if (seen.has(k)) return false; seen.add(k); return x.monthly > 100 && x.monthly < 50000; });
+  // Prefer the same type when there are enough of them (houses come back as any house).
+  const same = rows.filter((x) => x.type === type);
+  const use = same.length >= 8 ? same : rows;
+  return { rows: use, sameType: use === same, radius: Number(ll.radius) || null };
+}
+function rentQuantile(xs, p) {
+  const a = xs.slice().sort((x, y) => x - y);
+  if (!a.length) return null;
+  const i = (a.length - 1) * p, lo = Math.floor(i), hi = Math.ceil(i);
+  return a[lo] + (a[hi] - a[lo]) * (i - lo);
+}
+export function rentAssess(modelMonthly, listings) {
+  const rows = (listings && listings.rows) || [];
+  const xs = rows.map((r) => r.monthly);
+  const n = xs.length;
+  const med = rentQuantile(xs, 0.5), q1 = rentQuantile(xs, 0.25), q3 = rentQuantile(xs, 0.75);
+  const reasons = [];
+  if (!(modelMonthly > 0)) return { confidence: null, reasons };
+  if (n < 5) {
+    reasons.push(`Only ${n} similar home${n === 1 ? "" : "s"} to rent nearby to check this against.`);
+    return { confidence: "low", reasons, n, median: med ? Math.round(med / 5) * 5 : null };
+  }
+  const gap = modelMonthly / med - 1, spread = (q3 - q1) / med;
+  const gapTxt = Math.abs(gap) <= 0.03 ? "in line with" : `${Math.round(Math.abs(gap) * 100)}% ${gap > 0 ? "above" : "below"}`;
+  reasons.push(`${n} similar homes to rent nearby ask a middle rent of £${(Math.round(med / 5) * 5).toLocaleString("en-GB")} a month; this estimate is ${gapTxt} that.`);
+  if (spread > 0.35) reasons.push("Asking rents nearby vary a lot, so the right rent depends more on this home's size, condition and position.");
+  let confidence = "low";
+  if (n >= 15 && Math.abs(gap) <= 0.1 && spread <= 0.35) confidence = "high";
+  else if (n >= 8 && Math.abs(gap) <= 0.2) confidence = "medium";
+  if (confidence === "low" && Math.abs(gap) > 0.2) reasons.push("Nearby asking rents are well apart from the estimate, so check the closest listings before you rely on it.");
+  return { confidence, reasons, n, median: Math.round(med / 25) * 25, low: Math.round(q1 / 25) * 25, high: Math.round(q3 / 25) * 25 };
+}
+// "How we got these figures" for the rent (Vincent, 5 Dec 2026: "explain to the users how you arrived at each figure").
+// Never names the data supplier: "local rental data".
+export function rentExplain(out) {
+  const r = out && out.rent;
+  if (!r || !(r.monthly > 0)) return [];
+  const m = (n) => "£" + Math.round(n).toLocaleString("en-GB");
+  const lines = [];
+  lines.push(`Monthly rent today ${m(r.monthly)}: from a rent model built on local rental data, run on this home's type, floor area, bedrooms, bathrooms, age, condition, outdoor space and parking. It gives ${m(r.weekly)} a week, which is ${m(r.monthly)} a month (a week's rent x 52 weeks, divided by 12 months).`);
+  if (r.refreshedMonthly) lines.push(`Monthly rent after a refresh ${m(r.refreshedMonthly)}: the same model with the home in average condition, as it would be after a cosmetic refresh. Use this rent with the refinance value, as tenants pay more for a refreshed home and a lender will judge the rent on that basis.`);
+  const a = r.asking;
+  if (a && a.n) {
+    const used = r.refreshedMonthly || r.monthly, gap = a.median ? used / a.median - 1 : 0;
+    const cmp = Math.abs(gap) <= 0.03 ? "in line with that" : `${Math.round(Math.abs(gap) * 100)}% ${gap > 0 ? "above" : "below"} that`;
+    lines.push(`Check against the market: ${a.n} ${a.sameType ? "similar " : ""}${a.homes || "homes"}${a.beds ? ` with ${a.beds} bedroom${a.beds === 1 ? "" : "s"}` : ""} to rent${a.radius ? ` within ${a.radius} miles` : " nearby"} ask a middle rent of ${m(a.median)} a month${a.low && a.high ? `, with most between ${m(a.low)} and ${m(a.high)}` : ""}. Our ${r.refreshedMonthly ? "refreshed " : ""}rent is ${cmp}.`.replace(/\s+/g, " "));
+  }
+  if (r.confidence) lines.push({
+    high: "High confidence: plenty of similar homes to rent nearby, their rents agree, and our figure sits within 10% of the middle of them.",
+    medium: "Medium confidence: enough similar homes to rent nearby, and our figure is within 20% of the middle of them, but the evidence is thinner or more mixed.",
+    low: "Low confidence: few similar homes to rent nearby, or their rents are well apart from ours. Look at the closest listings before you rely on it.",
+  }[r.confidence]);
+  if (r.yieldToday && out.saleValue > 0) lines.push(`Gross yield ${r.yieldToday}% on value today: a year's rent (${m(r.monthly * 12)}) divided by value today (${m(out.saleValue)}), before any costs such as letting fees, repairs, insurance or voids.`);
+  if (r.yieldRefinance && out.refinanceValue > 0) { const yr = (r.refreshedMonthly || r.monthly) * 12; lines.push(`Gross yield ${r.yieldRefinance}% on the refinance value: ${r.refreshedMonthly ? "a year's rent after a refresh" : "a year's rent"} (${m(yr)}) divided by the refinance value (${m(out.refinanceValue)}).`); }
+  return lines;
+}
+async function rentCached(env, key, fetcher, allowNew) {
+  const hit = await env.USAGE.get(key);
+  if (hit) { try { return JSON.parse(hit); } catch (e) {} }
+  if (!allowNew) return null;
+  const v = await fetcher();
+  if (v) await env.USAGE.put(key, JSON.stringify(v), { expirationTtl: PD_CACHE_TTL });
+  return v;
+}
+async function rentForProperty(env, pc, p, out) {
+  const stop = parseInt(env.RENT_CREDIT_STOP || "1800", 10);
+  const usedMonth = parseInt((await env.USAGE.get("pdcred:month:" + new Date().toISOString().slice(0, 7))) || "0", 10);
+  const allowNew = !(usedMonth >= stop);
+  const model = async (finish) => {
+    const q = { ...p, finish_quality: finish };
+    return rentCached(env, "pdrentv:" + (await sha(JSON.stringify(q))), async () => {
+      const d = await pdGet(env, "valuation-rent", q);
+      const w = Math.round(Number((d.result || {}).estimate) || 0);
+      return w > 0 ? { weekly: w } : null;
+    }, allowNew);
+  };
+  const now = await model(p.finish_quality);
+  if (!now) return allowNew ? null : { unavailable: true };
+  const needsWork = p.finish_quality === "unmodernised" || p.finish_quality === "below_average";
+  const after = needsWork ? await model("average").catch(() => null) : now;
+  const beds = Math.max(0, Math.min(5, Number(p.bedrooms) || 0));
+  const lt = p.property_type === "flat" ? "flat" : "house";
+  let raw = null;
+  try {
+    raw = await rentCached(env, `pdrents:${pdSector(pc)}:${lt}:${beds}`, async () => {
+      const d = await pdGet(env, "rents", { postcode: pc, type: lt, bedrooms: beds, points: 20 });
+      return { data: { long_let: (d.data || {}).long_let || {} } };
+    }, allowNew);
+  } catch (e) { console.error("rents failed", e && e.message); }
+  const listings = rentListings(raw, p.property_type);
+  const monthly = rentMonthly(now.weekly);
+  const refreshed = after && after.weekly ? rentMonthly(after.weekly) : null;
+  const a = rentAssess(refreshed && needsWork ? refreshed : monthly, listings);
+  return {
+    monthly, weekly: now.weekly,
+    refreshedMonthly: needsWork && refreshed ? refreshed : null,
+    confidence: a.confidence, reasons: a.reasons,
+    yieldToday: rentYield(monthly, out.saleValue),
+    yieldRefinance: rentYield(refreshed || monthly, out.refinanceValue),
+    asking: listings.rows.length ? { n: a.n, median: a.median || null, low: a.low || null, high: a.high || null, radius: listings.radius, homes: RENT_TYPE_NAME[p.property_type] || "homes", sameType: listings.sameType, beds } : null,
+    listings: listings.rows.slice().sort((x, y) => (x.miles ?? 9) - (y.miles ?? 9)).slice(0, 8),
+  };
+}
 
 // Area trend for a postcode district, cached for 30 days (1 credit when not cached).
 async function pdGrowth(env, district, fetchIfMissing) {
@@ -2305,9 +2446,11 @@ async function handlePd(request, env, url, cors, ctx, testId) {
       avmGdvFloor(out);
       if (b.receptions !== undefined && b.receptions !== null && b.receptions !== "") { const rc = int(b.receptions, 0, 20); if (rc !== null) out.receptions = rc; }
       if (env.AVM_LENDER === "1") { try { out.lenderValue = avmLenderValue(out); } catch (e) {} }
+      if (env.AVM_RENT === "1") { try { const rent = await rentForProperty(env, pc, p, out); if (rent) out.rent = rent; } catch (e) { console.error("rent failed", e && e.message); } }
       let photoSurvey = null;
       if (lr) { out.photoRead = { finish: lr.finish, minutesAgo: Math.round((Date.now() - lr.at) / 60000) }; photoSurvey = { modelCond: lr.modelCond ?? null, surveyCond: lr.surveyCond ?? null, source: lr.surveySource || null, rooms: lr.rooms || null, check: photoCrossCheck(out.saleValue, out.refinanceValue, lr.cosmetic, lr.contingency ?? 0.1) }; }
       if (env.AVM_EXPLAIN === "1") { try { out.explain = avmExplain(out); } catch (e) {} }
+      if (out.rent && out.rent.monthly) { try { out.rent.explain = rentExplain(out); if (out.explain && Array.isArray(out.explain.lines)) out.explain.lines.push(...out.rent.explain); } catch (e) {} }
       // Downloadable PDF report with the comparable sales, also emailed to the member (REPORT_EMAIL).
       if (id !== "avmtest-runner") try { out.report = await reportForValuation(env, ctx, url.origin, id, cacheKey, out); } catch (e) { console.error("report failed", e && e.message); }
       // Saved Properties (4 Dec 2026): every valuation is kept on the member's list with its report.
@@ -7376,7 +7519,7 @@ export function reportRecord(out, rid, member, at) {
     resaleValue: out.resaleValue || null, resaleConfidence: out.resaleConfidence || null,
     comps, asking,
     reasons: (out.confidenceReasons || (a && a.reasons) || []).filter((x) => typeof x === "string").slice(0, 6).map((x) => x.slice(0, 1200)),
-    explain: out.explain && Array.isArray(out.explain.lines) ? { title: String(out.explain.title || "").slice(0, 80), lines: out.explain.lines.filter((x) => typeof x === "string").slice(0, 10).map((x) => x.slice(0, 1200)) } : null,
+    explain: out.explain && Array.isArray(out.explain.lines) ? { title: String(out.explain.title || "").slice(0, 80), lines: out.explain.lines.filter((x) => typeof x === "string" && !((out.rent && out.rent.explain) || []).includes(x)).slice(0, 10).map((x) => x.slice(0, 1200)) } : null,
     psfQuartiles: ev.psfQuartiles || null, sales: ev.comparables || comps.length,
     growth12m: ev.resaleMarket && ev.resaleMarket.growth12m !== undefined ? ev.resaleMarket.growth12m : null,
     // Local market (5 Dec 2026): trend, similar sales by year, demand from similar homes for sale now, last sale.
@@ -7384,6 +7527,13 @@ export function reportRecord(out, rid, member, at) {
     demand: rm ? { listings: rm.listings || 0, underOffer: rm.underOffer ?? null, daysOnMarket: rm.daysOnMarket ?? null, reducedShare: rm.reducedShare ?? null, typicalCutPct: rm.typicalCutPct ?? null } : null,
     tenure: out.tenure && out.tenure.tenure ? out.tenure.tenure : null,
     receptions: Number.isFinite(out.receptions) ? out.receptions : null,
+    rent: out.rent && out.rent.monthly ? {
+      monthly: out.rent.monthly, refreshedMonthly: out.rent.refreshedMonthly || null, confidence: out.rent.confidence || null,
+      yieldToday: out.rent.yieldToday ?? null, yieldRefinance: out.rent.yieldRefinance ?? null, asking: out.rent.asking || null,
+      reasons: (out.rent.reasons || []).filter((x) => typeof x === "string").slice(0, 3).map((x) => x.slice(0, 400)),
+      listings: (out.rent.listings || []).slice(0, 8),
+      explain: (out.rent.explain || []).filter((x) => typeof x === "string").slice(0, 7).map((x) => x.slice(0, 600)),
+    } : null,
   };
 }
 
@@ -7721,7 +7871,8 @@ export function reportPdf(r) {
   const facts0 = [RP_TYPE[det.property_type], det.internal_area ? Math.round(det.internal_area).toLocaleString("en-GB") + " sq ft" : null, det.bedrooms ? det.bedrooms + " bedrooms" : null, RP_AGE[det.construction_date] ? "Built " + RP_AGE[det.construction_date].toLowerCase() : null].filter(Boolean);
   d.line(L, 608, R, 608, C.line, 0.8);
   d.text(rpFit(facts0.join("   ·   "), "F1", 10, W), L, 628, { size: 10, col: C.grey });
-  d.para("Inside: how to use this report, the home, the local market, the three values with our recommendation, and every sale behind the figures.", L, 664, W, { size: 9.5, col: C.ink, lh: 13 });
+  if (r.rent && r.rent.monthly) d.text(rpFit(`Monthly rent ${rpMoney(r.rent.monthly)}` + (r.rent.refreshedMonthly ? `, ${rpMoney(r.rent.refreshedMonthly)} after a refresh` : "") + (r.rent.yieldToday ? `   ·   Gross yield ${r.rent.yieldToday}%` : ""), "F2", 10, W), L, 646, { font: "F2", size: 10, col: C.teal });
+  d.para("Inside: how to use this report, the home, the local market, the three values with our recommendation, " + (r.rent && r.rent.monthly ? "rent and yield, " : "") + "and every sale behind the figures.", L, 672, W, { size: 9.5, col: C.ink, lh: 13 });
   if (B) { const c = [B.phone, B.email, B.web].filter(Boolean).join(" · "); if (c) d.text(rpFit(c, "F1", 9, W), L, 790, { size: 9, col: C.grey }); }
   else { d.text("valuationsecrets.co.uk", L, 790, { font: "F2", size: 9.5, col: C.teal }); d.text("Valuation Secrets is a trading name of Wealth Dragons UK Ltd.", L, 804, { size: 8, col: C.light }); }
 
@@ -7880,6 +8031,54 @@ export function reportPdf(r) {
     tip(txt, "Our recommendation", true);
   }
 
+  // ---- Rent and yield (5 Dec 2026, AVM_RENT): monthly rent now and after a refresh, gross yields, nearby asking rents.
+  const rt = r.rent && r.rent.monthly ? r.rent : null;
+  if (rt) {
+    need(260);
+    heading("Rent and yield");
+    tip("The monthly rent is what this home should let for on a standard tenancy. Use the rent after a refresh with the refinance value (GDV) when you plan a buy, refresh and refinance; a lender will look at this rent. Gross yield is a year's rent divided by the value, before any costs. Check the asking rents below: the closest similar homes are the best guide.");
+    const tiles = [
+      ["Monthly rent today", rpMoney(rt.monthly), rt.yieldToday ? `Gross yield ${rt.yieldToday}% on value today` : ""],
+      rt.refreshedMonthly ? ["Monthly rent after a refresh", rpMoney(rt.refreshedMonthly), rt.yieldRefinance ? `Gross yield ${rt.yieldRefinance}% on the refinance value` : ""]
+        : ["Gross yield on refinance value", rt.yieldRefinance ? rt.yieldRefinance + "%" : "-", "A year's rent divided by the refinance value (GDV)."],
+    ];
+    const gap = 10, bw = (W - gap) / 2, bh = 96;
+    tiles.forEach((v, i) => {
+      const x = L + i * (bw + gap), y = d.y;
+      d.fill(x, y, bw, 24, C.deep);
+      d.text(v[0], x + 12, y + 16, { font: "F2", size: 9.5, col: C.white });
+      d.fill(x, y + 24, bw, bh - 24, C.tint);
+      d.fill(x, y + bh - 3, bw, 3, C.olive);
+      d.text(v[1], x + 12, y + 54, { font: "F2", size: 22, col: C.deep });
+      if (i === 0 && rt.confidence) { d.fill(x + 150, y + 47, 7, 7, confCol(rt.confidence)); d.text(RP_CONF[rt.confidence] || "", x + 161, y + 54, { font: "F2", size: 8.5, col: C.ink }); }
+      d.para(v[2], x + 12, y + 74, bw - 24, { size: 8.2, col: C.grey, lh: 10 });
+    });
+    d.y += bh + 12;
+    const how = rt.explain && rt.explain.length ? rt.explain : rt.reasons || [];
+    if (how.length) {
+      sub("How we got these figures");
+      for (const t of how) { const lines = rpWrap(t, "F1", 8.9, W - 14); need(lines.length * 12 + 6); d.fill(L, d.y + 4, 3, 3, C.olive); lines.forEach((l, k) => d.text(l, L + 12, d.y + 9 + k * 12, { size: 8.9, col: C.ink })); d.y += lines.length * 12 + 5; }
+      d.y += 8;
+    }
+    const ls2 = rt.listings || [];
+    if (ls2.length) {
+      sub("Similar homes to rent nearby");
+      d.y = d.para("Asking rents on the market now, closest first. Asking rents can sit a little above the rent finally agreed.", L, d.y + 6, W, { size: 8.6, col: C.grey, lh: 11.5 }) + 6;
+      ls2.forEach((c, i) => {
+        need(24);
+        const y = d.y;
+        if (i % 2 === 0) d.fill(L, y, W, 22, C.tint);
+        d.text(rpFit(c.address || "Nearby home", "F2", 8.8, 225), L + 10, y + 14, { font: "F2", size: 8.8, col: C.teal });
+        const bits = [c.beds !== null && c.beds !== undefined ? (c.beds ? c.beds + " bed" : "Studio") : null, c.type ? (RP_TYPE[c.type] || "").replace("Flat or maisonette", "Flat") : null, c.miles !== null && c.miles !== undefined ? c.miles + " mi" : null, c.let ? "Let agreed" : null].filter(Boolean).join(" · ");
+        d.text(rpFit(bits, "F1", 8.3, 200), L + 245, y + 14, { size: 8.3, col: C.grey });
+        d.text(rpMoney(c.monthly) + " pcm", R - 10, y + 14, { font: "F2", size: 9.2, col: C.deep, align: "right" });
+        d.y += 22;
+      });
+      d.y += 6;
+      d.y = d.para("Rent estimate and asking rents from local rental data. Rents are an automated estimate, not a letting agent's valuation.", L, d.y, W, { size: 8, col: C.light, lh: 10.5 }) + 12;
+    }
+  }
+
   // ---- The sales behind the figures: one row per sale
   need(230);
   heading("The sales behind the figures");
@@ -7939,6 +8138,7 @@ export function reportPdf(r) {
     ["Condition", "We group local sales into needs work, refreshed and high-end. The condition chosen for this home, or read from its photos, sets where it sits today."],
     ["Asking price", "If the home is on the market, its asking price is taken into account, or the seller's asking price when one was entered. It guides the figure but never replaces the sales evidence."],
     ["The market", "Local price trends, time on the market, the share of homes under offer and recent price cuts shape the resale value."],
+    ...(r.rent && r.rent.monthly ? [["Rent", "A rent model built on local rental data, run on this home's details, gives the rent today, and the rent after a refresh when the home needs work. We check it against similar homes to rent nearby to set its confidence. Gross yield is a year's rent divided by the value, before costs."]] : []),
     ["Confidence", "High: plenty of recent sales of similar homes nearby that agree closely. Medium: fewer similar sales, or their prices vary more. Low: limited or mixed evidence, so look closely at the sales in this report."],
   ];
   for (const [t, s] of method) {
