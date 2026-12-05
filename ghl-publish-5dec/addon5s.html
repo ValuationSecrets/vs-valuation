@@ -1,0 +1,61 @@
+<style id="vs-iv5s">
+.vs5s-locked{background:#eef3f5!important;color:#063F58!important;cursor:not-allowed}
+.vs5s-src{display:block;font-size:12px;color:#4a6472;margin-top:4px;font-weight:400;line-height:1.4}
+.vs5s-src button{color:#074F6E;text-decoration:underline;cursor:pointer;margin-left:4px;background:none;border:0;padding:0;font:inherit}
+.vs5s-src .r{display:block;margin:6px 0 0;text-align:left;text-decoration:none;border:1px solid #c9d4da;border-radius:6px;padding:6px 8px;width:100%;background:#fff}
+.vs5s-src .r:hover{border-color:#9FA725}
+.vs5s-src b{color:#063F58}
+.vs5s-alt{margin-top:6px;padding:8px 10px;border-left:3px solid #9FA725;background:#f6f8ec;color:#063F58;font-size:13px}
+.vs5s-alt button{margin-left:6px;font-size:13px;color:#074F6E;background:none;border:0;text-decoration:underline;cursor:pointer;padding:0}
+</style>
+<script>
+/* VS add-on 5s (5 Dec 2026): details we hold data for are filled in and locked. The home's own energy certificate sets
+   the floor area and the photos set the condition. A member can only change one by saying why ("This is wrong"); the
+   valuation then uses their figure with confidence one step lower (Worker var AVM_LOCK_DATA=1). */
+(function(){if(window.__vsIv5s)return;window.__vsIv5s=true;
+var of=window.fetch,CORR={},LOCK={area:null,cond:null};
+var REASONS={
+  area:[['extended','Extended or loft converted since the certificate'],['epc_wrong','The certificate figure looks wrong'],['floor_plan','My floor plan gives a different figure']],
+  condition:[['refurbished','Refurbished since the photos'],['worse','In worse condition than the photos show'],['partial',"The photos don't show the whole home"]]};
+var SRC={area:'From the energy certificate',condition:'From your photos'};
+function el(i){return document.getElementById(i)}
+function field(k){return el(k==='area'?'pdArea':'pdFinish')}
+function srcBox(k){var f=field(k);if(!f)return null;var id='vs5sSrc_'+k,b=el(id);
+  if(!b){b=document.createElement('span');b.id=id;b.className='vs5s-src';f.parentNode.appendChild(b)}return b}
+function setLocked(f,on){if(!f)return;if(f.tagName==='SELECT'){f.disabled=on}else{f.readOnly=on}f.classList.toggle('vs5s-locked',on)}
+function lock(k,v){var f=field(k);if(!f)return;LOCK[k==='area'?'area':'cond']=v;delete CORR[k];
+  if(v!=null&&v!=='')f.value=v;setLocked(f,true);var b=srcBox(k);
+  b.innerHTML=SRC[k]+' · <button type="button" class="w">This is wrong</button>';
+  b.querySelector('.w').onclick=function(e){e.preventDefault();ask(k)}}
+function ask(k){var b=srcBox(k);if(!b)return;
+  b.innerHTML=SRC[k]+'. Why is it wrong?'+REASONS[k].map(function(r){return '<button type="button" class="r" data-r="'+r[0]+'">'+r[1]+'</button>'}).join('')+'<button type="button" class="k">Keep our figure</button>';
+  b.querySelector('.k').onclick=function(e){e.preventDefault();lock(k,k==='area'?LOCK.area:LOCK.cond)};
+  [].forEach.call(b.querySelectorAll('.r'),function(x){x.onclick=function(e){e.preventDefault();correct(k,x.getAttribute('data-r'))}})}
+function correct(k,r){var f=field(k);CORR[k]={reason:r};setLocked(f,false);var b=srcBox(k),t='';
+  REASONS[k].forEach(function(x){if(x[0]===r)t=x[1]});
+  b.innerHTML='<b>Your figure will be used</b> ('+t.toLowerCase()+'), with confidence one step lower. <button type="button" class="u">Undo</button>';
+  b.querySelector('.u').onclick=function(e){e.preventDefault();lock(k,k==='area'?LOCK.area:LOCK.cond)};
+  try{f.focus()}catch(e){}}
+function unlock(k){var f=field(k);if(!f)return;setLocked(f,false);delete CORR[k];LOCK[k==='area'?'area':'cond']=null;var b=el('vs5sSrc_'+k);if(b)b.remove()}
+// The floor area is locked when the form was filled from the home's own energy certificate.
+function scan(){var a=el('pdArea');if(!a||a.dataset.vs5s)return;a.dataset.vs5s='1';LOCK.area=null;LOCK.cond=null;CORR={};
+  var form=el('pdForm'),note=form&&form.querySelector('.pd-note');
+  if(a.value&&note&&/energy certificate/i.test(note.textContent||''))lock('area',a.value);
+  if(note&&LOCK.area)note.textContent='Details marked "From the energy certificate" or "From your photos" come from records about this home. If one is wrong, press "This is wrong" and tell us why.'}
+new MutationObserver(scan).observe(document.documentElement,{childList:true,subtree:true});scan();
+window.fetch=function(u,o){var url=String(u&&u.url||u);
+  try{if(/\/pd\/value(\?|$)/.test(url)&&o&&typeof o.body==='string'&&Object.keys(CORR).length){var b=JSON.parse(o.body);b.corrections=CORR;o=Object.assign({},o,{body:JSON.stringify(b)});return of.call(this,u,o)}}catch(e){}
+  var p=of.apply(this,arguments);
+  try{if(/\/pd\/listing-read(\?|$)/.test(url)){p.then(function(r){if(!r.ok)return;r.clone().json().then(function(d){if(!d||d.error)return;
+    setTimeout(function(){
+      if(d.finishQuality&&el('pdFinish'))lock('condition',d.finishQuality);
+      var a=el('pdArea'),n=Number(d.internalAreaSqft);
+      if(LOCK.area&&!CORR.area&&a&&n>0&&Math.abs(n/Number(LOCK.area)-1)>0.02){a.value=LOCK.area;var b=srcBox('area');
+        var alt=document.createElement('div');alt.className='vs5s-alt';alt.innerHTML='Your floor plan says '+Math.round(n).toLocaleString('en-GB')+' sq ft. We use the energy certificate figure unless it is out of date.<button type="button">Use '+Math.round(n).toLocaleString('en-GB')+' sq ft</button>';
+        alt.querySelector('button').onclick=function(e){e.preventDefault();correct('area','floor_plan');a.value=Math.round(n);alt.remove()};b.appendChild(alt)}
+    },400)}).catch(function(){})})}}catch(e){}
+  return p};
+// Clearing the photos hands the condition back to the member.
+document.addEventListener('click',function(e){if(e.target&&e.target.closest&&e.target.closest('#ivReadStrip .clr'))unlock('condition')},true);
+})();
+</script>
