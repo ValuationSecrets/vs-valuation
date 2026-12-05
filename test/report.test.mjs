@@ -89,3 +89,19 @@ test("report PDF: own design with cover, the home, local market, trend chart, th
   for (const t of ["Your property summary", "Market insights", "Recent sales near you"]) assert.ok(!s.includes(t), "no " + t);
   assert.ok(!/hometrack|auction|claude|anthropic|\bEIG\b/i.test(s));
 });
+
+test("recommended sales: best match plus others within 15 points, up to 3 (same rule as the result card)", async () => {
+  const { rpRecommend } = await import("../worker.js");
+  const base = { confidence: "medium", at: "2026-12-05T10:00:00Z", details: { internal_area: 1000, bedrooms: 3, property_type: "terraced_house" } };
+  const sale = (sqft, miles, date, extra = {}) => ({ price: sqft * 300, sqft, psf: 300, miles, date, bedrooms: 3, type: "terraced_house", ...extra });
+  const comps = [sale(1300, 1, "2024-12-05"), sale(1000, 0.1, "2026-11-05"), sale(1050, 0.1, "2026-09-05"), sale(1100, 0.2, "2026-06-05"), sale(1000, 0.1, "2026-10-05", { psf: 330, price: 330000 })];
+  const r = rpRecommend({ ...base, comps });
+  assert.equal(r.picks.length, 3);
+  assert.equal(r.sale, comps[1]);
+  assert.deepEqual(r.picks.map((p) => comps.indexOf(p.sale)), [1, 4, 2]);
+  assert.equal(r.estimate, 310000);
+  assert.equal(rpRecommend({ ...base, confidence: "high", comps }), null);
+  const one = rpRecommend({ ...base, comps: [sale(1000, 0, "2026-11-05", { sameStreet: true }), sale(1600, 2, "2020-01-01")] });
+  assert.equal(one.picks.length, 1);
+  assert.match(one.why, /^on your street, about the same size, same bedrooms, sold 1 month ago$/);
+});

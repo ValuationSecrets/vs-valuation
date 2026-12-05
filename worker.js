@@ -8489,31 +8489,38 @@ export function rpPalette(B) {
   const acc = ok(B.accent) ? B.accent : main;
   return { ...RP_C, deep: main, teal: main, olive: acc };
 }
-// The recommended comparable (Vincent, 5 Dec 2026): when value today has Medium or Low confidence, the sale most like
-// the home. Same rule as the result card's compare add-on (addon5m-compare.html, recPick): of the first 8 sales,
-// the lowest score of size gap % + miles x 40 + months ago x 0.6 + 8 per bedroom apart + 20 for another type - 5 same street.
+// The recommended comparables (Vincent, 5 Dec 2026): when value today has Medium or Low confidence, the sales most like
+// the home. Same rule as the result card's compare add-on (addon5m-compare.html, recScore/recPick): over the first 8
+// sales, score = size gap % (25 if unknown) + miles x 40 (0.5 if unknown, 0 same street) + months ago x 0.6 (12 if
+// unknown) + 8 per bedroom apart + 20 for another type - 5 same street; sort by score; take the best and the next ones
+// only if within 15 points of the best, up to 3. The first is the "Best match". estimate = average price per sq ft of
+// the picks as sold x the home's floor area, rounded to £1,000.
 export function rpRecommend(r) {
   const conf = String(r.confidence || "").toLowerCase();
   if (conf !== "medium" && conf !== "low") return null;
   const det = r.details || {}, sqft = det.internal_area, beds = det.bedrooms ?? null, type = det.property_type;
   const now = new Date(r.at || Date.now()).getTime();
   const monthsAgo = (d) => { const t = new Date(d).getTime(); return isNaN(t) ? null : Math.max(0, Math.round((now - t) / 2629800000)); };
-  const sales = (r.comps || []).slice(0, 8);
-  let best = 1e9, pick = null;
-  for (const x of sales) {
-    if (!x || !(x.price > 0)) continue;
+  const score = (x) => {
     const ago = monthsAgo(x.date), mi = x.miles !== null && x.miles !== undefined && x.miles !== "" ? Number(x.miles) : x.sameStreet ? 0 : 0.5;
-    const sc = (x.sqft && sqft ? Math.abs(x.sqft / sqft - 1) * 100 : 25) + mi * 40 + (ago !== null ? ago * 0.6 : 12) + (x.bedrooms && beds !== null && x.bedrooms !== beds ? 8 * Math.abs(x.bedrooms - beds) : 0) + (type && x.type && x.type !== type ? 20 : 0) - (x.sameStreet ? 5 : 0);
-    if (sc < best) { best = sc; pick = x; }
-  }
-  if (!pick) return null;
-  const bits = [], ago = monthsAgo(pick.date);
-  if (pick.sameStreet) bits.push("on your street");
-  else if (pick.miles !== null && pick.miles !== undefined && pick.miles !== "") bits.push(Number(pick.miles) < 0.1 ? "under 0.1 miles away" : Number(pick.miles).toFixed(1) + " miles away");
-  if (pick.sqft && sqft) { const dp = Math.round((pick.sqft / sqft - 1) * 100); bits.push(Math.abs(dp) < 5 ? "about the same size" : Math.abs(dp) + "% " + (dp > 0 ? "bigger" : "smaller")); }
-  if (pick.bedrooms && beds !== null && pick.bedrooms === beds) bits.push("same bedrooms");
-  if (ago !== null) bits.push("sold " + (ago < 1 ? "this month" : ago + " month" + (ago === 1 ? "" : "s") + " ago"));
-  return { sale: pick, why: bits.join(", ") };
+    return (x.sqft && sqft ? Math.abs(x.sqft / sqft - 1) * 100 : 25) + mi * 40 + (ago !== null ? ago * 0.6 : 12) + (x.bedrooms && beds !== null && x.bedrooms !== beds ? 8 * Math.abs(x.bedrooms - beds) : 0) + (type && x.type && x.type !== type ? 20 : 0) - (x.sameStreet ? 5 : 0);
+  };
+  const why = (x) => {
+    const bits = [], ago = monthsAgo(x.date);
+    if (x.sameStreet) bits.push("on your street");
+    else if (x.miles !== null && x.miles !== undefined && x.miles !== "") bits.push(Number(x.miles) < 0.1 ? "under 0.1 miles away" : Number(x.miles).toFixed(1) + " miles away");
+    if (x.sqft && sqft) { const dp = Math.round((x.sqft / sqft - 1) * 100); bits.push(Math.abs(dp) < 5 ? "about the same size" : Math.abs(dp) + "% " + (dp > 0 ? "bigger" : "smaller")); }
+    if (x.bedrooms && beds !== null && x.bedrooms === beds) bits.push("same bedrooms");
+    if (ago !== null) bits.push("sold " + (ago < 1 ? "this month" : ago + " month" + (ago === 1 ? "" : "s") + " ago"));
+    return bits.join(", ");
+  };
+  const all = (r.comps || []).slice(0, 8).filter((x) => x && x.price > 0).map((x) => ({ x, sc: score(x) })).sort((a, b) => a.sc - b.sc);
+  const picks = [];
+  for (const o of all) { if (picks.length >= 3) break; if (!picks.length || o.sc <= all[0].sc + 15) picks.push({ sale: o.x, why: why(o.x) }); }
+  if (!picks.length) return null;
+  const ps = picks.map((p) => p.sale.psf || (p.sale.sqft ? Math.round(p.sale.price / p.sale.sqft) : 0)).filter((v) => v > 0);
+  const avg = ps.length ? ps.reduce((t, v) => t + v, 0) / ps.length : null;
+  return { picks, sale: picks[0].sale, why: picks[0].why, psf: avg ? Math.round(avg) : null, estimate: avg && sqft > 0 ? Math.round((avg * sqft) / 1000) * 1000 : null };
 }
 
 // Layout (5 Dec 2026, Vincent): Valuation Secrets' own report design. A teal cover with the three figures at a glance,
@@ -8760,12 +8767,13 @@ export function reportPdf(r) {
   // Medium or Low confidence: point the member to the closest match (Vincent, 5 Dec 2026), same pick as the result card.
   const recSale = rpRecommend(r);
   if (recSale) {
-    const c = recSale.sale, conf = r.confidence === "low" ? "Low" : "Medium";
-    const est = c.sqft > 0 && det.internal_area > 0 ? Math.round((c.price / c.sqft) * det.internal_area / 1000) * 1000 : null;
+    const conf = r.confidence === "low" ? "Low" : "Medium", n = recSale.picks.length;
+    const est = recSale.estimate;
     const gapPct = est && r.saleValue > 0 ? Math.round((est / r.saleValue - 1) * 100) : null;
-    const txt = `Our confidence in value today is ${conf}, because ${r.confidence === "low" ? "the evidence nearby is thin or mixed" : "there are fewer similar sales, or their prices vary more"}. So before you rely on it, check it against the sale most like your home: ${c.address || "the recommended sale"} (${recSale.why}), which sold for ${rpMoney(c.price)}` + (c.psf ? ` at ${rpMoney(c.psf)} per sq ft` : "") + "." +
-      (est ? ` At that price per sq ft, your home's ${Math.round(det.internal_area).toLocaleString("en-GB")} sq ft points to about ${rpMoney(est)}` + (gapPct !== null ? (Math.abs(gapPct) <= 5 ? `, close to our figure, which supports it.` : `, ${Math.abs(gapPct)}% ${gapPct > 0 ? "above" : "below"} our figure.`) : ".") : "") +
-      " What we recommend: look at this sale first (it is marked Recommended in the list of sales). If it is close to our figure, use our figures with confidence. If it is well apart, ask why: condition, size, position or when it sold. Then add photos of the home or correct the floor area and value it again, as this firms up the figure.";
+    const list = recSale.picks.map((p, i) => `${i === 0 ? "Best match" : "Recommended"}: ${p.sale.address || "a nearby sale"} (${p.why}), sold for ${rpMoney(p.sale.price)}` + (p.sale.psf ? ` at ${rpMoney(p.sale.psf)} per sq ft` : "") + ".");
+    const txt = `Our confidence in value today is ${conf}, because ${r.confidence === "low" ? "the evidence nearby is thin or mixed" : "there are fewer similar sales, or their prices vary more"}. So before you rely on it, check it against ${n === 1 ? "the sale most like your home" : `the ${n} sales most like your home`}. ` + list.join(" ") +
+      (est ? ` The ${n === 1 ? "recommended sale points" : n + " recommended sales point"} to about ${rpMoney(est)} for your home (${rpMoney(recSale.psf)} per sq ft as sold, times your ${Math.round(det.internal_area).toLocaleString("en-GB")} sq ft)` + (gapPct !== null ? (Math.abs(gapPct) <= 5 ? `, close to our figure, which supports it.` : `, ${Math.abs(gapPct)}% ${gapPct > 0 ? "above" : "below"} our figure.`) : ".") : "") +
+      ` What we recommend: look at ${n === 1 ? "this sale" : "these sales"} first (marked in the list of sales). If ${n === 1 ? "it is" : "they are"} close to our figure, use our figures with confidence. If well apart, ask why: condition, size, position or when ${n === 1 ? "it" : "they"} sold. Then add photos of the home or correct the floor area and value it again, as this firms up the figure.`;
     tip(txt, "Our recommendation", true);
   }
 
@@ -8821,23 +8829,24 @@ export function reportPdf(r) {
   need(230);
   heading("The sales behind the figures");
   tip("Pick the two or three sales most like this home: on the same street or closest, a similar size, and sold in the last 12 to 18 months. Compare price per sq ft rather than price, as it allows for size. The condition band shows whether a sale was a home needing work, a refreshed home or a high-end one: refreshed sales are the best check on your refinance value (GDV), and sales needing work on what to pay today.");
-  d.y = d.para("Completed sales from HM Land Registry, matched to floor areas from energy certificates, listed with the sales that count most first." + (recSale ? " The sale we recommend you check comes first." : "") + " Click an address to see it on Google Maps.", L, d.y, W, { size: 8.8, col: C.grey, lh: 12 }) + 8;
-  const comps = recSale ? [recSale.sale, ...(r.comps || []).filter((c) => c !== recSale.sale)] : r.comps || [];
+  d.y = d.para("Completed sales from HM Land Registry, matched to floor areas from energy certificates, listed with the sales that count most first." + (recSale ? (recSale.picks.length === 1 ? " The sale we recommend you check comes first." : ` The ${recSale.picks.length} sales we recommend you check come first, best match at the top.`) : "") + " Click an address to see it on Google Maps.", L, d.y, W, { size: 8.8, col: C.grey, lh: 12 }) + 8;
+  const recList = recSale ? recSale.picks.map((p) => p.sale) : [];
+  const comps = [...recList, ...(r.comps || []).filter((c) => !recList.includes(c))];
   if (!comps.length) d.y = d.para("No comparable sales were kept with this valuation.", L, d.y + 6, W, { size: 9.5 }) + 6;
   const rh = 38;
   comps.forEach((c, i) => {
     need(rh + 2);
-    const y = d.y, isRec = recSale && c === recSale.sale;
+    const y = d.y, recRank = recList.indexOf(c), isRec = recRank >= 0;
     if (isRec) d.fill(L, y, W, rh, "#F6F7E8"); else if (i % 2 === 0) d.fill(L, y, W, rh, C.tint);
     if (isRec) d.stroke(L, y, W, rh, C.olive, 1.2);
     d.fill(L, y, 3, rh, isRec || c.sameStreet ? C.olive : C.teal);
-    const tags = [isRec ? "RECOMMENDED" : null, c.sameStreet ? "SAME STREET" : null].filter(Boolean);
+    const tags = [isRec ? (recRank === 0 ? "BEST MATCH" : "RECOMMENDED") : null, c.sameStreet ? "SAME STREET" : null].filter(Boolean);
     const tagW = tags.reduce((t, s) => t + rpWidth(s, "F2", 6.8) + 14, 0);
     const name = rpFit(c.address || "Nearby sale", "F2", 9.3, 330 - tagW);
     d.text(name, L + 12, y + 15, { font: "F2", size: 9.3, col: C.teal });
     if (c.address) d.link(L + 8, y + 3, 330, 16, rpMapUrl(c.address, r.postcode));
     let tx = L + 12 + rpWidth(rpAnsi(name), "F2", 9.3) + 8;
-    for (const t of tags) { const w = rpWidth(t, "F2", 6.8) + 8; d.fill(tx, y + 6.5, w, 11, t === "RECOMMENDED" ? C.olive : C.teal); d.text(t, tx + 4, y + 14.5, { font: "F2", size: 6.8, col: C.white }); tx += w + 6; }
+    for (const t of tags) { const w = rpWidth(t, "F2", 6.8) + 8; d.fill(tx, y + 6.5, w, 11, t === "RECOMMENDED" || t === "BEST MATCH" ? C.olive : C.teal); d.text(t, tx + 4, y + 14.5, { font: "F2", size: 6.8, col: C.white }); tx += w + 6; }
     const facts = [
       c.miles === null || !isFinite(c.miles) ? null : (c.miles < 0.1 ? "under 0.1" : c.miles.toFixed(2).replace(/0$/, "")) + " miles",
       c.type ? typeName(c.type, c.bedrooms) : null,
