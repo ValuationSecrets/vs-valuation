@@ -342,8 +342,9 @@ test("sponsor promo code lifts a Starter member to Partner allowances and featur
   assert.match(d.message, /Partner plan, including 100 valuations and 8 Equity X-Rays/);
   me = await (await call(env, "/auth/me", { method: "GET", headers: { "X-Member-Token": tok } })).json();
   assert.equal(me.allowances.valuations, 100); assert.equal(me.allowances.xray, 8);
-  assert.equal(me.member.plan, "starter"); assert.equal(me.member.planName, "Partner"); assert.equal(me.upgrade, null);
+  assert.equal(me.member.planName, "Partner"); assert.equal(me.upgrade, null);
   assert.equal(me.promo.levelName, "Partner");
+  assert.equal(me.member.plan, "partner", "page sees the lifted plan"); assert.equal(me.member.billingPlan, "starter");
   const raw = JSON.parse(env.USAGE._m.get("member:spon001xyz"));
   assert.equal(raw.plan, "starter"); assert.ok(!raw.promoLevel, "level is never stored on the member");
   // Pausing the code puts them back to Starter.
@@ -368,7 +369,7 @@ test("staff accounts: no monthly limit, Partner features, daily safety cap, need
   const tok = (await (await call(env, "/admin/sign", { headers: admin, body: { id: "staf001xyz" } })).json()).token;
   let me = await (await call(env, "/auth/me", { method: "GET", headers: { "X-Member-Token": tok } })).json();
   assert.equal(me.allowances.valuations, 100000); assert.equal(me.allowances.xray, 100000); assert.equal(me.allowances.staff, true);
-  assert.equal(me.member.plan, "starter"); assert.equal(me.member.planName, "Partner (staff)"); assert.equal(me.upgrade, null);
+  assert.equal(me.member.plan, "partner"); assert.equal(me.member.billingPlan, "starter"); assert.equal(me.member.planName, "Partner (staff)"); assert.equal(me.upgrade, null);
   const raw = JSON.parse(env.USAGE._m.get("member:staf001xyz"));
   assert.ok(raw.staff && raw.plan === "starter");
   // Admin list shows the staff row.

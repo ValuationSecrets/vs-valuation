@@ -6209,6 +6209,7 @@ export function seatOverlay(m, owner, now = Date.now()) {
 }
 // What is stored for a seat: never the owner's plan (the Admin Dashboard counts stored plans as paying members).
 export function storable(m) {
+  if (m && m.promoLevel !== undefined) { const { promoLevel, ...r } = m; m = r; }
   if (!m || !m.seatOf) return m;
   const { seat, ...r } = m;
   return { ...r, plan: "", status: "seat", active: true };
@@ -6818,6 +6819,15 @@ async function brandSnapshot(env, m, withLogo) {
   return out;
 }
 
+// What the member's own pages see: a promo level code or staff access shows as the plan it unlocks (so the page's
+// badge, X-Ray gate and plan features follow it); billingPlan keeps the plan they pay for. Account, admin and GHL
+// answers keep using memberView (the real plan).
+function memberPageView(m) {
+  const v = memberView(m);
+  const e = effectivePlan(m);
+  if (PLAN_ORDER.includes(e) && e !== m.plan && (staffOn(m) || m.promoLevel)) return { ...v, plan: e, billingPlan: m.plan || "" };
+  return v;
+}
 function memberView(m) {
   const p = effectivePlan(m);
   return { id: m.id, name: m.name || "", email: m.email || "", plan: m.plan || "", planName: p ? PLAN_LIMITS[p].name + (staffOn(m) ? " (staff)" : "") : "", status: m.status || "", active: !!m.active, hasPassword: !!m.pw, pap: papView(m), ...(m.staff ? { staff: staffOn(m) } : {}),
@@ -7149,7 +7159,7 @@ async function handleAuth(request, env, url, cors, ctx) {
     const saved = { ...m, pw };
     await env.USAGE.put("member:" + m.id, JSON.stringify(storable(saved)));
     await env.USAGE.delete("authfail:" + (m.email || ""));
-    return json({ ok: true, token: await makeMemberToken(env, m.id, MEMBER_TOKEN_DAYS), member: memberView(saved) }, 200, cors);
+    return json({ ok: true, token: await makeMemberToken(env, m.id, MEMBER_TOKEN_DAYS), member: memberPageView(saved) }, 200, cors);
   }
 
   // Email and password sign-in.
@@ -7171,7 +7181,7 @@ async function handleAuth(request, env, url, cors, ctx) {
     }
     if (!m.active) return json({ error: "This membership is not active." }, 403, cors);
     await env.USAGE.delete(failKey);
-    return json({ ok: true, token: await makeMemberToken(env, m.id, MEMBER_TOKEN_DAYS), member: memberView(m) }, 200, cors);
+    return json({ ok: true, token: await makeMemberToken(env, m.id, MEMBER_TOKEN_DAYS), member: memberPageView(m) }, 200, cors);
   }
 
   if (request.method === "GET" && url.pathname === "/auth/me") {
@@ -7188,7 +7198,7 @@ async function handleAuth(request, env, url, cors, ctx) {
     ]);
     const out = {
       ok: true,
-      member: m ? memberView(m) : { id: who.id, name: "", plan: "", planName: "", status: "active", active: true },
+      member: m ? memberPageView(m) : { id: who.id, name: "", plan: "", planName: "", status: "active", active: true },
       allowances: p ? allowancesFor(p, addPromo(await bonusFor(env, pool), await promoFor(env, pm)), pm) : null,
       promo: promoView(await promoFor(env, pm)),
       topups: await topupBalance(env, pool),
@@ -7836,7 +7846,7 @@ export function monthlyValue(m) {
 
 async function adminMembers(env) {
   const month = new Date().toISOString().slice(0, 7);
-  const all = (await listAll(env, "member:", 5000)).map((m) => papNow(m));
+  const all = (await listAll(env, "member:", 5000)).map((m) => { const { promoLevel, ...r } = m || {}; return papNow(r); });
   const emails = Object.fromEntries(all.map((m) => [m.id, m.email || ""]));
   return Promise.all(all.map(async (m) => {
     const [pd, ai, bonus] = await Promise.all([
