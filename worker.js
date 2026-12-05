@@ -9421,7 +9421,7 @@ export function reportPdf(r) {
     ["Asking price", "If the home is on the market, its asking price is taken into account, or the seller's asking price when one was entered. It guides the figure but never replaces the sales evidence."],
     ["The market", "Local price trends, time on the market, the share of homes under offer and recent price cuts shape the resale value."],
     ...(r.rent && r.rent.monthly ? [["Rent", "A rent model built on local rental data, run on this home's details, gives the rent today, and the rent after a refresh when the home needs work. We check it against similar homes to rent nearby to set its confidence. Gross yield is a year's rent divided by the value, before costs."]] : []),
-    ["Confidence", "High: plenty of recent sales of similar homes nearby that agree closely. Medium: fewer similar sales, or their prices vary more. Low: limited or mixed evidence, so look closely at the sales in this report."],
+    ["Confidence", "High: typically within 10% of the price the home would sell for, backed by plenty of similar sales nearby that agree closely. Medium: typically within 10 to 15%, from fewer similar sales or prices that vary more. Low: wider than that, from limited or mixed evidence, so check the sales in this report."],
   ];
   for (const [t, s] of method) {
     const lines = rpWrap(s, "F1", 9, W - 100);
