@@ -2,13 +2,13 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { applyIssues, parseIssues, issueCost, applyTenure, ISSUES, reportRecord, reportPdf } from "../worker.js";
 
-const base = (fin = "average", type = "semi_detached_house", sqft = 950) => ({
+const base = (fin = "average", type = "semi-detached_house", sqft = 950) => ({
   saleValue: 200000, low: 190000, high: 210000, refinanceValue: 230000, resaleValue: 240000, refinanceConfidence: "medium",
   details: { property_type: type, finish_quality: fin, internal_area: sqft },
 });
 
 test("rewire lowers value today by its cost, GDV and resale unchanged", () => {
-  const out = applyIssues(base(), parseIssues([{ key: "rewire" }], "semi_detached_house"));
+  const out = applyIssues(base(), parseIssues([{ key: "rewire" }], "semi-detached_house"));
   assert.equal(out.issues.items[0].cost, 6200);
   assert.equal(out.saleValue, 194000);
   assert.equal(out.refinanceValue, 230000);
@@ -17,7 +17,7 @@ test("rewire lowers value today by its cost, GDV and resale unchanged", () => {
 });
 
 test("refurb items are not taken off again when condition already needs work", () => {
-  const out = applyIssues(base("unmodernised"), parseIssues([{ key: "rewire" }, { key: "damp", sev: "several" }], "semi_detached_house"));
+  const out = applyIssues(base("unmodernised"), parseIssues([{ key: "rewire" }, { key: "damp", sev: "several" }], "semi-detached_house"));
   const rw = out.issues.items.find((x) => x.key === "rewire"), dp = out.issues.items.find((x) => x.key === "damp");
   assert.equal(rw.inValueToday, false);
   assert.equal(rw.todayCut, 0);
@@ -27,7 +27,7 @@ test("refurb items are not taken off again when condition already needs work", (
 });
 
 test("knotweed: cost plus 5% today, 2% lasting on GDV and resale", () => {
-  const out = applyIssues(base(), parseIssues([{ key: "knotweed", sev: "plan" }], "semi_detached_house"));
+  const out = applyIssues(base(), parseIssues([{ key: "knotweed", sev: "plan" }], "semi-detached_house"));
   const it = out.issues.items[0];
   assert.equal(it.cost, 2300);
   assert.equal(out.saleValue, Math.round((200000 - 2300 - 10000) / 1000) * 1000);
@@ -36,7 +36,7 @@ test("knotweed: cost plus 5% today, 2% lasting on GDV and resale", () => {
 });
 
 test("member's own quote replaces our estimate", () => {
-  const out = applyIssues(base(), parseIssues([{ key: "roof", cost: "£9,500" }], "semi_detached_house"));
+  const out = applyIssues(base(), parseIssues([{ key: "roof", cost: "£9,500" }], "semi-detached_house"));
   assert.equal(out.issues.items[0].cost, 9500);
   assert.equal(out.issues.items[0].costSource, "yours");
   assert.equal(out.saleValue, Math.round((200000 - 9500) / 1000) * 1000);
@@ -49,7 +49,7 @@ test("costs scale with floor area", () => {
 });
 
 test("reduction is capped at half the value", () => {
-  const out = applyIssues(base(), parseIssues([{ key: "nonstandard", sev: "prc" }, { key: "other", cost: 90000 }], "semi_detached_house"));
+  const out = applyIssues(base(), parseIssues([{ key: "nonstandard", sev: "prc" }, { key: "other", cost: 90000 }], "semi-detached_house"));
   assert.equal(out.saleValue, 100000);
   assert.equal(out.issues.capped, true);
   assert.ok(out.issues.notes.some((n) => /lenders won't lend/.test(n)));
@@ -82,17 +82,17 @@ test("lease extension cost joins the total cost to put right", () => {
 test("every issue has a label, a source and at least one option with a cost range", () => {
   for (const [k, d] of Object.entries(ISSUES)) {
     assert.ok(d.label && d.source, k);
-    for (const s of Object.keys(d.sev)) { const c = issueCost(k, s, { sqft: 950, type: "semi_detached_house" }); assert.ok(c[0] <= c[1] && c[1] <= c[2], k + s); }
+    for (const s of Object.keys(d.sev)) { const c = issueCost(k, s, { sqft: 950, type: "semi-detached_house" }); assert.ok(c[0] <= c[1] && c[1] <= c[2], k + s); }
   }
 });
 
 test("no banned words in member text", () => {
-  const txt = JSON.stringify(ISSUES) + JSON.stringify(applyIssues(base(), parseIssues(Object.keys(ISSUES).map((key) => ({ key })), "semi_detached_house")));
+  const txt = JSON.stringify(ISSUES) + JSON.stringify(applyIssues(base(), parseIssues(Object.keys(ISSUES).map((key) => ({ key })), "semi-detached_house")));
   assert.ok(!/auction|hometrack|claude|EIG|—|RICS/i.test(txt), txt.match(/auction|hometrack|claude|EIG|—|RICS/i));
 });
 
 test("PDF report carries the issues", () => {
-  const out = applyIssues(base(), parseIssues([{ key: "rewire" }], "semi_detached_house"));
+  const out = applyIssues(base(), parseIssues([{ key: "rewire" }], "semi-detached_house"));
   out.postcode = "LS6 3HN";
   const r = reportRecord(out, "a".repeat(20), "m");
   assert.equal(r.issues.costToPutRight, 6200);

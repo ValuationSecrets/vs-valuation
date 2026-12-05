@@ -4116,7 +4116,7 @@ export const ISSUES = {
   other: { label: "Something else", group: "other", scale: 0, sev: { own: { label: "Your own figure", cost: [0, 0, 0] } }, source: "Your figure" },
 };
 const ISSUE_TODAY_CAP = 0.5, ISSUE_LASTING_CAP = 0.15;
-const DAMP_DPC = { terraced_house: [280, 320, 370], semi_detached_house: [500, 700, 800], detached_house: [1500, 1750, 2000], flat: [280, 320, 370] };
+const DAMP_DPC = { terraced_house: [280, 320, 370], "semi-detached_house": [500, 700, 800], detached_house: [1500, 1750, 2000], flat: [280, 320, 370] };
 const ROOM_PLASTER = [600, 893, 1375];
 const r100 = (x) => Math.round(x / 100) * 100;
 
@@ -4127,7 +4127,7 @@ export function issueCost(key, sevKey, home = {}) {
   const sev = def.sev[sevKey] || Object.values(def.sev)[0];
   let c;
   if (key === "damp") {
-    const d = DAMP_DPC[home.type] || DAMP_DPC.semi_detached_house;
+    const d = DAMP_DPC[home.type] || DAMP_DPC["semi-detached_house"];
     c = [0, 1, 2].map((i) => (d[i] * sev.dpc + ROOM_PLASTER[i] * sev.rooms) * VAT);
   } else c = sev.cost.slice();
   if (sev.perRoom) { const n = Math.max(1, Math.min(10, Number(home.qty) || 1)); c = c.map((x) => x * n); }
@@ -4195,7 +4195,7 @@ export function applyIssues(out, issues, opts = {}) {
     else why = `${def.label}: noted, with no cost added. Add your own figure if you have a quote.`;
     if (lastPct) why += def.permanent ? ` This can't be fixed, so the refinance and resale values are ${Math.round(lastPct * 100)}% lower too.` : ` Even once fixed, lenders often mark it down a little, so the refinance and resale values are ${Math.round(lastPct * 100)}% lower.`;
     if (it.key === "roof" && type === "flat") why = "Roof: for a flat this is usually shared and paid through the service charge. Add your share if you know it.";
-    items.push({ key: it.key, label: def.label, sev: it.sev, sevLabel: sev.label, qty: it.qty, from: it.from, note: it.note || undefined,
+    items.push({ key: it.key, label: def.label, sev: it.sev, sevLabel: Object.keys(def.sev).length > 1 ? sev.label : null, qty: it.qty, from: it.from, note: it.note || undefined,
       cost, low: range[0], high: range[2], costSource: it.cost !== null ? "yours" : "estimate", inValueToday: !covered,
       todayCut: Math.round(todayCut), todayPct, lastingPct: lastPct, source: def.source,
       ...(def.specialist ? { specialist: def.specialist } : {}), ...(sev.lenderWarn ? { lenderWarn: true } : {}), why });
