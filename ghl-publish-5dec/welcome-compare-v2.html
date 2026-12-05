@@ -1,0 +1,56 @@
+<style id="vs-front-cmp">
+.vsfp-cmpb{background:#fff}
+.vsfp-cmpt{width:100%;border-collapse:separate;border-spacing:0;margin-top:36px;font-size:15px;border:1px solid var(--line);border-radius:16px;overflow:hidden}
+.vsfp-cmpt th,.vsfp-cmpt td{padding:15px 18px;text-align:left;vertical-align:top;border-top:1px solid var(--line)}
+.vsfp-cmpt thead th{border-top:0;font-size:14px;letter-spacing:.02em;background:var(--mist);color:var(--mut);font-weight:650}
+.vsfp-cmpt thead th.vs{background:var(--t);color:#fff}
+.vsfp-cmpt tbody th{width:22%;color:var(--td);font-weight:650}
+.vsfp-cmpt td.them{width:32%;color:var(--mut)}
+.vsfp-cmpt td.vs{background:#F7F9F2;color:var(--ink);font-weight:550;position:relative;padding-left:42px}
+.vsfp-cmpt td.vs::before{content:"";position:absolute;left:18px;top:21px;width:12px;height:7px;border-left:2.5px solid var(--o);border-bottom:2.5px solid var(--o);transform:rotate(-45deg)}
+.vsfp-cmpprice{display:flex;flex-wrap:wrap;align-items:center;gap:14px 28px;margin-top:28px;padding:22px 26px;border-radius:16px;background:var(--td);color:#fff}
+.vsfp-cmpprice .us{font-size:clamp(30px,4.4vw,44px);font-weight:750;letter-spacing:-.02em;color:#E3EAA0;line-height:1.05}
+.vsfp-cmpprice .us small{display:block;font-size:15px;font-weight:600;letter-spacing:0;color:#fff;margin-top:6px}
+.vsfp-cmpprice .vs-v{font-size:15px;font-weight:700;color:#A9C3CD;text-transform:uppercase;letter-spacing:.08em}
+.vsfp-cmpprice .them{font-size:clamp(22px,3vw,30px);font-weight:700;color:#fff;line-height:1.1}
+.vsfp-cmpprice .them small{display:block;font-size:15px;font-weight:500;color:#C8DAE1;margin-top:6px}
+.vsfp .vsfp-cmpprice p.sub{flex-basis:100%;font-size:14px;color:#C8DAE1;margin:0}
+.vsfp .vsfp-cmpfair{margin-top:24px;max-width:860px;color:var(--mut);font-size:16px;line-height:1.55}
+.vsfp .vsfp-cmpnote{font-size:13px;line-height:1.5;color:var(--mut);margin-top:18px;padding-top:14px;border-top:1px solid var(--line);max-width:860px}
+@media (max-width:760px){
+  .vsfp-cmpprice{gap:12px}
+  .vsfp-cmpprice .us,.vsfp-cmpprice .them,.vsfp-cmpprice .vs-v{flex-basis:100%}
+  .vsfp-cmpprice .vs-v{font-size:13px;border-top:1px solid rgba(255,255,255,.18);padding-top:10px}
+  .vsfp-cmpt,.vsfp-cmpt tbody,.vsfp-cmpt tr,.vsfp-cmpt th,.vsfp-cmpt td{display:block;width:auto!important}
+  .vsfp-cmpt{border:0;border-radius:0}
+  .vsfp-cmpt thead{display:none}
+  .vsfp-cmpt tr{border:1px solid var(--line);border-radius:14px;overflow:hidden;margin-bottom:12px}
+  .vsfp-cmpt tbody th{border-top:0;background:var(--mist)}
+  .vsfp-cmpt td.them::before{content:"One-off report: ";font-weight:650;color:var(--ink)}
+  .vsfp-cmpt td.vs::before{top:20px}
+}
+</style>
+<section class="vsfp-band vsfp-cmpb" id="vsfp-compare"><div class="vsfp-w">
+  <h2 class="vsfp-h2">More than a one-off valuation report</h2>
+  <p class="vsfp-lead">A one-off online valuation report gives you a figure for a home. Instant Valuation is built for investors planning a deal, and shows you the evidence behind every figure so you can judge it for yourself.</p>
+  <div class="vsfp-cmpprice"><div class="us">From &pound;1.56<small>a valuation with Valuation Secrets</small></div><div class="vs-v">vs</div><div class="them">Around &pound;20<small>for a one-off report from a market leader</small></div><p class="sub">Pro: 25 valuations a month for &pound;39. Starter: 8 for &pound;19, about &pound;2.38 each. Every valuation gives you three values and the sales behind them.</p></div>
+  <table class="vsfp-cmpt">
+    <thead><tr><th scope="col"><span style="position:absolute;left:-9999px">Feature</span></th><th scope="col">Typical one-off online report</th><th scope="col" class="vs">Valuation Secrets membership</th></tr></thead>
+    <tbody>
+      <tr><th scope="row">Cost</th><td class="them">Around &pound;20 for each report</td><td class="vs">From &pound;1.56 a valuation (Pro: 25 a month for &pound;39). 7-day free trial with 8 valuations</td></tr>
+      <tr><th scope="row">The figures</th><td class="them">One estimated value, with a range</td><td class="vs">Three values from one search: value today, refinance value (GDV) and resale value, plus a likely lender valuation</td></tr>
+      <tr><th scope="row">Condition</th><td class="them">Not something you can tell it, and no condition shown for the home or the nearby sales</td><td class="vs">We sort local sales into needs work, refreshed and high-end, and value from the right group. Choose the condition, or add up to 12 listing photos and the floor plan and we read it room by room</td></tr>
+      <tr><th scope="row">Known problems</th><td class="them">Not something you can tell it</td><td class="vs">Tell us about known problems, such as a rewire, damp or a short lease, and value today allows for the cost to put them right, while the refinance and resale values assume they are fixed</td></tr>
+      <tr><th scope="row">Seller's asking price</th><td class="them">Not something you can add</td><td class="vs">Add it and it is weighed against the sales evidence</td></tr>
+      <tr><th scope="row">Comparable sales</th><td class="them">A short list of nearby sales, with no condition or price per sq ft</td><td class="vs">Every sale behind the figure, with price per sq ft and condition band, and up to three sales we recommend you check first, with the closest marked Best match</td></tr>
+      <tr><th scope="row">Compare a sale</th><td class="them">Not offered</td><td class="vs">Put any sale side by side with your home: size, age, rooms, energy rating and its own sale history</td></tr>
+      <tr><th scope="row">When the evidence is thinner</th><td class="them">Medium confidence reads the same as High. The only advice is to seek professional advice</td><td class="vs">Clear next steps: the sale to check first and what it means for this home, then add photos, the floor plan or the asking price, or correct the floor area, and value again free</td></tr>
+      <tr><th scope="row">How the figure was reached</th><td class="them">A general note about the model</td><td class="vs">A plain-English, step-by-step explanation of this figure, and the reason for its confidence level</td></tr>
+      <tr><th scope="row">Got a detail wrong?</th><td class="them">Order another report</td><td class="vs">Correct it and value again free, up to 3 times in 24 hours</td></tr>
+      <tr><th scope="row">Planning the deal</th><td class="them">Report only</td><td class="vs">Deal Stacker with your GDV filled in, HMO and Commercial Valuation, Renovation Cost Estimate and Equity X-Ray</td></tr>
+      <tr><th scope="row">Sharing the report</th><td class="them">For private, non-commercial use</td><td class="vs">Made to share with your lender, broker, agent or seller to support your figures</td></tr>
+    </tbody>
+  </table>
+  <p class="vsfp-cmpfair">One-off reports from the big lender valuation providers are a quick, well-tested check of a single figure, and many show an estimated rent too. If you are buying to refresh, refinance or resell, you need more than one number.</p>
+  <p class="vsfp-cmpnote">Compared with the published price and contents of a leading UK online property valuation report, priced at around &pound;20 including VAT, checked 5 December 2026. Price per valuation assumes you use your full monthly allowance. Both are automated estimates, not RICS valuations.</p>
+</div></section>
