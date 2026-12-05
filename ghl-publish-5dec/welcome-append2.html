@@ -1,0 +1,32 @@
+<!-- VS add-on: valuation report rewards, public lines (marker __vsValRepPub, 5 Dec 2026). Adds one line to every plan card (#planGrid on Home, #vsfp-plangrid on Welcome), a sentence under the Welcome plans and a FAQ entry. Append at the very end of the custom code on BOTH the Home page and the Welcome page. -->
+<style>
+.vsvr-li{color:#2F6B12;font-weight:600}
+</style>
+<script>
+(function(){
+  if(window.__vsValRepPub)return;window.__vsValRepPub=1;
+  var LI='Share a lender’s valuation when you get one: 5 free valuations';
+  var FAQ_Q='Do I need a RICS or lender’s valuation?';
+  var FAQ_A='No. Instant Valuation is built so you can structure a deal without paying for one. If and when you do get a lender’s valuation or survey on a home you valued with us, upload it from Saved Properties and we’ll add 5 free valuations to your account (2 if you only have the page showing the figure). It helps us keep our figures accurate for every member.';
+  function run(){
+    ['planGrid','vsfp-plangrid'].forEach(function(id){
+      var g=document.getElementById(id);if(!g)return;
+      Array.prototype.forEach.call(g.querySelectorAll('ul'),function(ul){
+        if(ul.querySelector('.vsvr-li'))return;
+        var li=document.createElement('li');li.className='vsvr-li';li.textContent=LI;ul.appendChild(li);
+      });
+    });
+    var t=document.querySelector('.vsfp-topup');
+    if(t&&!t.querySelector('.vsvr-s')){var s=document.createElement('span');s.className='vsvr-s';s.textContent='. Had a lender’s valuation on a home you valued with us? Share it and get 5 free valuations.';t.appendChild(s)}
+    var f=document.querySelector('.vsfp-faq');
+    if(f&&!f.querySelector('.vsvr-faq')){
+      var d=document.createElement('details');d.className='vsvr-faq';
+      var sm=document.createElement('summary');sm.textContent=FAQ_Q;var p=document.createElement('p');p.textContent=FAQ_A;
+      d.appendChild(sm);d.appendChild(p);
+      var first=f.querySelector('details');if(first&&first.nextSibling)f.insertBefore(d,first.nextSibling);else f.appendChild(d);
+    }
+  }
+  var tm=null;new MutationObserver(function(){if(tm)return;tm=setTimeout(function(){tm=null;run()},120)}).observe(document.documentElement,{childList:true,subtree:true});
+  if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',run);else run();
+})();
+</script>
