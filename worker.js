@@ -4097,12 +4097,17 @@ export const ISSUES = {
     sev: { patch: { label: "Patch repair", cost: [350 * VAT, 600 * VAT, 850 * VAT] }, reline: { label: "Reline about 10 m", cost: [1000 * VAT, 1500 * VAT, 2100 * VAT] }, collapsed: { label: "Collapsed drain, dig and replace about 5 m", cost: [2000 * VAT, 3600 * VAT, 5000 * VAT] } },
     source: CT + " (May 2024, plus VAT), including a CCTV survey" },
   flood: { label: "Flood risk", group: "defects", scale: 0, permanent: true,
-    sev: { medium: { label: "Medium risk", cost: [0, 0, 0], today: 0.03, lasting: 0.03 }, high: { label: "High risk or flooded before", cost: [0, 0, 0], today: 0.07, lasting: 0.07 } },
-    source: "Discounts are our assumption, to be checked against sales in flood areas" },
+    // 5 Dec 2026 back-test (790 flood zone 3 sales): no bias, as nearby sales share the risk, so no extra discount
+    // for the area's risk; only a home that has flooded itself keeps one.
+    sev: { medium: { label: "Medium risk", cost: [0, 0, 0], note: "nearby sales already reflect it, so no extra discount" },
+      high: { label: "High risk", cost: [0, 0, 0], note: "nearby sales already reflect it, so no extra discount" },
+      flooded: { label: "This home has flooded before", cost: [0, 0, 0], today: 0.07, lasting: 0.07 } },
+    source: "Back-test of 790 sales in high flood risk areas; the discount for a home that has flooded is our assumption" },
   nonstandard: { label: "Non-standard construction", group: "legal", scale: 0,
     sev: { prc: { label: "Concrete (PRC) house, not repaired", cost: [40000 + 895, 44000 + 945, 48000 + 995], today: 0.1, lasting: 0.05, lenderWarn: true },
       prcRepaired: { label: "Concrete (PRC) house, repaired with a certificate", cost: [0, 0, 0], today: 0.05, lasting: 0.05 },
-      other: { label: "Steel frame or other non-standard", cost: [0, 0, 0], today: 0.05, lasting: 0.05 } },
+      // 5 Dec 2026 back-test (106 system-built sales): already valued right from same-estate sales; a 5% knock made it worse.
+      other: { label: "Steel frame or other non-standard", cost: [0, 0, 0], note: "nearby sales of similar homes already reflect it, so no extra discount" } },
     source: CT + " for Airey repair and certificate (May 2024); discounts are our assumption", specialist: "a report from an approved PRC repair specialist" },
   sprayfoam: { label: "Spray foam insulation", group: "legal", scale: 0.5,
     sev: { remove: { label: "Remove from the roof", cost: [2500, 3200 * VAT, 6000], today: 0.05, lasting: 0, lenderWarn: true } },
@@ -4192,6 +4197,7 @@ export function applyIssues(out, issues, opts = {}) {
     else if (cost > 0 && todayPct) why = `${def.label} (${sev.label.toLowerCase()}): value today allows about ${k(cost)} to put it right, plus ${Math.round(todayPct * 100)}% as buyers and lenders are wary while it is unfixed.`;
     else if (todayPct) why = `${def.label} (${sev.label.toLowerCase()}): value today is ${Math.round(todayPct * 100)}% lower, as buyers and lenders are wary of it.`;
     else if (cost > 0) why = `${def.label}: value today allows about ${k(cost)} to put it right.`;
+    else if (sev.note) why = `${def.label} (${sev.label.toLowerCase()}): ${sev.note}.`;
     else why = `${def.label}: noted, with no cost added. Add your own figure if you have a quote.`;
     if (lastPct) why += def.permanent ? ` This can't be fixed, so the refinance and resale values are ${Math.round(lastPct * 100)}% lower too.` : ` Even once fixed, lenders often mark it down a little, so the refinance and resale values are ${Math.round(lastPct * 100)}% lower.`;
     if (it.key === "roof" && type === "flat") why = "Roof: for a flat this is usually shared and paid through the service charge. Add your share if you know it.";
@@ -4233,7 +4239,7 @@ export const ISSUES_READ_SYSTEM = `You read documents about one UK home that a p
 Find every problem that would cost money to put right or would put buyers or lenders off. Map each one to one of these keys and options:
 rewire (full), boiler (replace), heating (full), roof (full | flat), windows (all), damp (room | several | ground),
 subsidence (active | repaired), wallties (replace), knotweed (plan | dig), asbestos (ceiling | garage), rot (local | structural),
-drains (patch | reline | collapsed), flood (medium | high), nonstandard (prc | prcRepaired | other), sprayfoam (remove),
+drains (patch | reline | collapsed), flood (medium | high | flooded), nonstandard (prc | prcRepaired | other), sprayfoam (remove),
 cladding (unresolved), buildingregs (indemnity | regularise), other (own).
 Only include a problem the documents actually state or clearly show. A recommendation to "investigate further" counts only if it names a likely defect. Asbestos that the document says can be left in place is not a problem. Ignore routine maintenance under about £500.
 Reply with one JSON object only, no other text:

@@ -129,3 +129,13 @@ test("GDV floor uses the value before issues, so adding issues never pulls refin
   const plain = avmGdvFloor({ saleValue: 280000, refinanceValue: 256000, refinanceConfidence: "medium" });
   assert.equal(plain.refinanceValue, 280000);
 });
+
+test("area flood risk and lender-accepted non-standard homes: note only; a home that has flooded keeps 7%", () => {
+  const a = applyIssues(base(), parseIssues([{ key: "flood", sev: "high" }, { key: "nonstandard", sev: "other" }], "semi-detached_house"));
+  assert.equal(a.saleValue, 200000);
+  assert.equal(a.refinanceValue, 230000);
+  assert.ok(a.issues.items.every((x) => /already reflect/.test(x.why)));
+  const b = applyIssues(base(), parseIssues([{ key: "flood", sev: "flooded" }], "semi-detached_house"));
+  assert.equal(b.saleValue, 186000);
+  assert.equal(b.refinanceValue, Math.round(230000 * 0.93 / 1000) * 1000);
+});
