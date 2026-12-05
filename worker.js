@@ -2857,7 +2857,9 @@ async function handlePd(request, env, url, cors, ctx, testId) {
           if (!epc && address && p.property_type !== "flat") { try { neighbourSqft = await epcNeighbourSqft(env, pc, address); } catch (e) {} }
           // Habitable rooms for rooms matching: the home's own certificate, else bedrooms + reception rooms from the form.
           const rooms = epc && epc.rooms > 0 ? epc.rooms : p.receptions > 0 && p.bedrooms > 0 ? p.bedrooms + p.receptions : null;
-          const a = await avmForProperty(env, pc, { ...p, ...extra, areaTrusted: !!epc, neighbourSqft, habitableRooms: rooms }, v.estimate, address, askingPrice);
+          // The test runner can preview the new confidence levels (b.testConfV3) before AVM_CONF_V3 goes on.
+          const envA = id === "avmtest-runner" && b.testConfV3 === true ? { ...env, AVM_CONF_V3: "1" } : env;
+          const a = await avmForProperty(envA, pc, { ...p, ...extra, areaTrusted: !!epc, neighbourSqft, habitableRooms: rooms }, v.estimate, address, askingPrice);
           if (a) a.reasons = [...(a.reasons || []), ...epcAreaNotes(epc, p.internal_area)].slice(0, 5);
           if (a && a.ok) applyCorrectionConfidence(a, dataChecks);
           if (a && a.ok && extra.plotFactor > 1) a.reasons = [`Land Registry plot ${plot.m2.toLocaleString("en-GB")} m² (${Math.round(plot.m2 * 10.764).toLocaleString("en-GB")} sq ft), a large plot for the area, so we added ${Math.round((extra.plotFactor - 1) * 100)}% to the nearby sales.`, ...(a.reasons || [])].slice(0, 6);
@@ -3783,6 +3785,17 @@ export function avmBacktest(sold, area, opts = {}) {
 export function avmConfidenceV2(f, type, opts = {}) {
   if (!f) return "low";
   if (f.floorAdj || f.mixed || !(f.spread >= 0)) return "low";
+  // AVM_CONF_V3=1 (Vincent, 5 Dec 2026: "we're a little bit too harsh"). Back-test 11,274 sales, 25 areas: High
+  // (spread <= 0.25, 10+ effective sales, not detached) covers 57% of homes at 8.8% median error, 56% within 10%
+  // (old High: 36% of homes, 8.6%, 57%); Medium (spread <= 0.40; detached <= 0.35) 31% of homes, 11.0%, 46.5%;
+  // Low 12%, 14.2%, 37%.
+  if (opts.v3) {
+    const det = type === "detached_house";
+    if (!det && f.spread <= 0.25 && f.nEff >= 10) return "high";
+    if (f.spread <= (det ? 0.35 : 0.4)) return "medium";
+    if (opts.streetConf && (f.streetN || 0) >= 4 && f.streetVsComp !== null && f.streetVsComp !== undefined && Math.abs(f.streetVsComp) <= 0.1) return "medium";
+    return "low";
+  }
   if (f.spread > 0.35 || (type === "detached_house" && f.spread > 0.25)) {
     // Street backs it up (Vincent, 4 Dec 2026): 4+ recent sales of the same type on the same street within 10% of the
     // wider comps. In the back-test these homes valued like Medium (median error 10.5%, 47.5% within 10%), not Low (17%).
@@ -5068,7 +5081,7 @@ async function avmForPropertyLevel(env, pc, p, base, address, v2On, sold, area) 
     } catch (e) {}
   }
   const mid = avmValue({ ...base, condition: 3 });
-  return avmApplyV2(a, mid.ok ? mid.asIsValue : null, w, avmType(p.property_type), { streetConf: env.AVM_STREET_CONF === "1", gdvConf: env.AVM_GDV_CONF === "1", nearHigh: env.AVM_CONF_NEAR === "1", noPdDown: env.AVM_NO_PD_DOWN === "1" });
+  return avmApplyV2(a, mid.ok ? mid.asIsValue : null, w, avmType(p.property_type), { streetConf: env.AVM_STREET_CONF === "1", gdvConf: env.AVM_GDV_CONF === "1", nearHigh: env.AVM_CONF_NEAR === "1", noPdDown: env.AVM_NO_PD_DOWN === "1", v3: env.AVM_CONF_V3 === "1" });
 }
 
 // Scale every v1 figure so its average-condition value matches v2's (factor limited to 0.7 to 1.4).
@@ -5121,6 +5134,8 @@ export function avmApplyV2(a, v1Mid, w, type, opts = {}) {
       // than 5 similar homes for sale to read demand for resale). The old rule judged the width of the refreshed band.
       if (!opts.gdvConf) return { refinanceConfidence: cap(ev.refiOwn || a.refinanceConfidence), resaleConfidence: cap(ev.resaleOwn || a.resaleConfidence) };
       const down = (c) => lv[Math.max(0, lv.indexOf(c) - 1)];
+      // AVM_CONF_V3=1: they take today's level, one lower only when no refreshed home sold nearby in 12 months.
+      if (opts.v3) { const refi3 = !(ev.gdvSales12m > 0) ? down(conf) : conf; return { refinanceConfidence: refi3, resaleConfidence: refi3 }; }
       const refi = ev.gdvSales12m < 3 ? down(conf) : conf;
       return { refinanceConfidence: refi, resaleConfidence: ev.resaleMarket && ev.resaleMarket.listings >= 5 ? refi : down(refi) };
     })(),
