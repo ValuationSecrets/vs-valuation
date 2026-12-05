@@ -1,0 +1,92 @@
+<style id="vs-iv5u">
+.iv-newbar{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin:16px 0 0;padding:12px 16px;background:#fff;border:1px solid #d9e3e7;border-left:4px solid #9FA725;border-radius:12px}
+.iv-newbar .lbl{font-size:14px;color:#063F58;min-width:0}
+.iv-newbar .lbl b{color:#074F6E}
+.iv-newbtn{font:inherit;font-weight:600;font-size:15px;border:0;border-radius:10px;padding:10px 18px;background:#9FA725;color:#fff;cursor:pointer;display:inline-flex;align-items:center;gap:8px;white-space:nowrap}
+.iv-newbtn:hover{background:#8c9420}
+.iv-newbtn:focus-visible{outline:3px solid #074F6E;outline-offset:2px}
+.iv-newbtn .pl{font-size:19px;line-height:1;font-weight:700}
+.vspd #pdAgain{background:#9FA725;border-color:#9FA725;color:#fff}
+@media (max-width:600px){.iv-newbar{padding:10px 12px}.iv-newbtn{width:100%;justify-content:center}}
+</style>
+<script>
+/* VS add-on 5u (5 Dec 2026): a clear "New valuation" button.
+   - Shows a bar with "+ New valuation" at the top of every result (the old "Value another property" button sat
+     at the very bottom, under all the result boxes, and was easy to miss; it now does the same full reset).
+   - Clicking "Instant Valuation" in the menu while a result is showing also starts a new valuation.
+   - A new valuation starts completely clean: postcode and address boxes, photos in the tray, photos already read,
+     asking price, screenshot message, lease cost and ticked issues from the last home are all cleared, and the
+     page scrolls back to Step 1 with the postcode box ready to type in.
+   - Until new photos are read, the next valuation tells the server the earlier photos were cleared, so the last
+     home's photo read can't carry over. */
+(function(){if(window.__vsIv5u)return;window.__vsIv5u=true;
+function el(i){return document.getElementById(i)}
+var FRESH=false,NOREAD=false,BUSY=false;
+var MSG='Recommended. Add up to 8 listing or seller photos, the floor plan or the listing page. We\'ll read the condition and details, so your value today reflects this home, not an average.';
+function hasResult(){return !!el('pdAgain')}
+function scrollTop(){
+  var v=el('v-explore')||el('vspdVal');if(!v)return;
+  var y=v.getBoundingClientRect().top+window.pageYOffset-16;window.scrollTo({top:Math.max(0,y),behavior:'smooth'});
+  setTimeout(function(){var p=el('pdPc')||el('pdQPc');if(p){try{p.focus({preventScroll:true})}catch(e){p.focus()}}},350)}
+function newValuation(){
+  if(BUSY)return;BUSY=true;
+  try{
+    var rf=document.querySelector('#ivRefine button');if(rf){rf.click()}          /* cancels "Improve this valuation" */
+    window.__vsLeaseExtCost=null;window.__vsIssuesCost=null;
+    FRESH=true;NOREAD=true;
+    var a=el('pdAgain'),b=el('pdBack');
+    if(a)a.click();else if(b){b.style.display='';b.click()}
+    ['pdPc','pdNum','pdQPc','pdQNum'].forEach(function(i){var e=el(i);if(e&&e.value){e.value=''}});
+    tidy();
+  }finally{BUSY=false}
+  scrollTop()}
+window.__vsNewValuation=newValuation;
+
+/* Clean up the details form the first time it appears after a new valuation starts. */
+function tidy(){
+  if(!FRESH)return;
+  var n=0,t;while((t=document.querySelector('#ivTray .t button'))&&n<50){t.click();n++}
+  var c=document.querySelector('#ivReadStrip .clr');if(c)c.click();
+  var ask=el('ivAsk');if(ask&&ask.value){ask.value='';ask.dispatchEvent(new Event('input',{bubbles:true}))}
+  var m=el('ivShotsMsg');if(m&&NOREAD&&/Filled in from|couldn't find the details|were not read/i.test(m.textContent||''))m.textContent=MSG;
+  [].slice.call(document.querySelectorAll('#ivIssList input[type=checkbox]:checked')).forEach(function(x){x.checked=false;x.dispatchEvent(new Event('change',{bubbles:true}))});
+  var ex=el('ivExtOwn');if(ex&&ex.value)ex.value='';
+}
+var q=0;new MutationObserver(function(){if(!FRESH&&!NOREAD){bar();return}if(q)return;q=setTimeout(function(){q=0;tidy();bar()},60)}).observe(document.body,{childList:true,subtree:true});
+
+/* Once the member starts filling in the new home, stop tidying. */
+function touched(e){if(!e.isTrusted||!FRESH)return;var f=e.target&&e.target.closest&&e.target.closest('#pdForm,#ivIss,#ivTray,#ivDrop');if(f)FRESH=false}
+document.addEventListener('input',touched,true);document.addEventListener('change',touched,true);
+document.addEventListener('drop',function(e){if(e.isTrusted)FRESH=false},true);
+document.addEventListener('paste',function(e){if(e.isTrusted)FRESH=false},true);
+
+/* Route the old buttons through the same clean start. */
+document.addEventListener('click',function(e){if(BUSY)return;var t=e.target&&e.target.closest&&e.target.closest('#pdAgain,#pdBack,a[data-v="explore"],.iv-newbtn');if(!t)return;
+  if(t.matches('a[data-v="explore"]')){if(!hasResult())return;e.preventDefault();e.stopPropagation();if(location.hash!=='#explore')location.hash='explore';newValuation();return}
+  e.preventDefault();e.stopImmediatePropagation();newValuation()},true);
+
+/* Next valuation: if no photos were read since the new start, make sure nothing from the last home is sent. */
+var of=window.fetch;
+window.fetch=function(u,o){
+  try{var s=typeof u==='string'?u:(u&&u.url)||'';
+    if(o&&String(o.method||'').toUpperCase()==='POST'){
+      if(/\/pd\/listing-read$/.test(s)){NOREAD=false;FRESH=false}
+      else if(/\/pd\/value$/.test(s)){
+        if(NOREAD&&typeof o.body==='string'){var b=JSON.parse(o.body);b.photosCleared=true;if(!b.conditionSource)b.conditionSource='member';delete b.originalAskingPrice;o=Object.assign({},o,{body:JSON.stringify(b)})}
+        FRESH=false;NOREAD=false}}}catch(e){}
+  return of.call(this,u,o)};
+
+/* The bar at the top of each result. */
+function bar(){
+  if(!hasResult()||el('ivNewBar'))return;
+  var ag=el('pdAgain');if(ag)ag.textContent='+ New valuation';
+  var box=el('vspdVal');if(!box||!box.firstChild)return;
+  var eye=box.querySelector('.pd-eye'),who=eye?String(eye.textContent||'').replace(/^[^·]*·\s*/,'').trim():'';
+  var d=document.createElement('div');d.id='ivNewBar';d.className='iv-newbar';
+  d.innerHTML='<span class="lbl"></span><button type="button" class="iv-newbtn"><span class="pl" aria-hidden="true">+</span>New valuation</button>';
+  d.querySelector('.lbl').innerHTML=who?'Showing the valuation for <b></b>':'Finished with this one?';
+  if(who)d.querySelector('.lbl b').textContent=who;
+  box.insertBefore(d,box.firstChild)}
+bar();
+})();
+</script>
