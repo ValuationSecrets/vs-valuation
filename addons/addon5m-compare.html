@@ -218,6 +218,11 @@ function render(idx,cf,sf){
   body.querySelector('.pick').onclick=function(){PICK[idx]=!PICK[idx];sync();render(idx,cf,sf)};
   var nv=body.querySelectorAll('.nav');for(var i=0;i<nv.length;i++)nv[i].onclick=function(){close();openCmp(+this.getAttribute('data-go'))};
 }
-new MutationObserver(function(){if(LAST)decorate()}).observe(document.body,{childList:true,subtree:true});
+// "If confidence is Medium or Low" tip in the About Instant Valuation box (Vincent, 5 Dec 2026): explain how to check
+// the figure the way a valuer does, from a handful of close sales.
+var ABOUT_OLD='Look through the comparable sales we show you.';
+var ABOUT_NEW='<b>Check it the way a valuer would.</b> Our confidence level looks at all the similar sales nearby, but a RICS valuer usually works from just 3 or 4 of the closest recent sales of similar homes. You can do the same: open the sales we show you, starting with the ones marked Best match and Recommended, and compare each with your home side by side. Tick 1, 3 or more of the most similar and we average their price per sq ft and multiply it by your floor area, so you see your own estimate next to ours. If a few close matches agree with our figure, you can use it with more confidence. If they point elsewhere, look at why: condition, size, position or when they sold.';
+function aboutFix(){var b=el('vsIvAbout');if(!b)return;var li=b.querySelectorAll('li');for(var i=0;i<li.length;i++)if(li[i].textContent.trim()===ABOUT_OLD)li[i].innerHTML=ABOUT_NEW}
+new MutationObserver(function(){aboutFix();if(LAST)decorate()}).observe(document.body,{childList:true,subtree:true});
 })();
 </script>

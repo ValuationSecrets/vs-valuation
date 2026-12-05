@@ -8965,7 +8965,7 @@ WHEN A FIGURE LOOKS WRONG
 - First check floor area, property type, bedrooms and condition, as these move the figure most. A wrong floor area is the most common cause.
 - Choose the condition that matches the home today, or add listing photos so we can read it.
 - Add the seller's asking price or listing screenshots if you have them.
-- Look through the comparable sales shown, and use the side-by-side compare to see how each one differs.
+- Check it the way a valuer would: a RICS valuer usually works from 3 or 4 of the closest recent sales of similar homes. Members can do the same with the sales shown (start with Best match and Recommended), use the side-by-side compare, and tick 1, 3 or more to see their own estimate (average price per sq ft x their floor area) next to ours.
 - Medium or Low confidence means fewer or more mixed sales nearby. Use the "What you can do to firm this up" tips, ask a couple of local agents what similar homes have sold for, and stress-test the deal in Deal Stacker at 5% and 10% below the GDV.
 - Use the figure in your deal unless you have stronger evidence, such as a recent sale of a similar refurbished home nearby.
 - If it still looks wrong, offer to send it to our team with the address so they can check it.
