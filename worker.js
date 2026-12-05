@@ -4818,9 +4818,12 @@ export function avmLenderValue(out) {
 }
 
 export function avmGdvFloor(out) {
-  if (out && out.refinanceConfidence && out.saleValue > 0 && out.refinanceValue < out.saleValue) {
+  // With property issues (5 Dec 2026) the floor is the value before the issues (less any lasting discount):
+  // once they are fixed the home is worth at least what it would be without them.
+  const floor = out && out.valueBeforeIssues > 0 ? Math.max(out.saleValue, avmRound(out.valueBeforeIssues * (1 - ((out.issues && out.issues.lastingPct) || 0)))) : out && out.saleValue;
+  if (out && out.refinanceConfidence && out.saleValue > 0 && out.refinanceValue < floor) {
     out.refinanceValueBeforeFloor = out.refinanceValue;
-    out.refinanceValue = out.saleValue;
+    out.refinanceValue = floor;
   }
   return out;
 }

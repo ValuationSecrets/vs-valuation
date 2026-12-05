@@ -119,3 +119,13 @@ test("issue list for the form: cladding only for flats, flat roof shared", () =>
   assert.ok(f.some((x) => x.key === "cladding"));
   assert.equal(f.find((x) => x.key === "roof").options[0].mid, 0);
 });
+
+import { avmGdvFloor } from "../worker.js";
+test("GDV floor uses the value before issues, so adding issues never pulls refinance down to the lower value today", () => {
+  const out = { saleValue: 280000, refinanceValue: 256000, resaleValue: 269000, refinanceConfidence: "medium", details: { property_type: "semi-detached_house", finish_quality: "average", internal_area: 743 } };
+  applyIssues(out, parseIssues([{ key: "rewire" }, { key: "knotweed", sev: "plan" }], "semi-detached_house"));
+  avmGdvFloor(out);
+  assert.equal(out.refinanceValue, Math.round(280000 * 0.98 / 1000) * 1000);
+  const plain = avmGdvFloor({ saleValue: 280000, refinanceValue: 256000, refinanceConfidence: "medium" });
+  assert.equal(plain.refinanceValue, 280000);
+});
