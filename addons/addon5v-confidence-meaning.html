@@ -5,13 +5,15 @@
    11,274 sales with the confidence rules switched on by Worker var AVM_CONF_V3=1.) */
 (function(){if(window.__vsIv5v)return;window.__vsIv5v=true;
 var M={High:'Typically within 10%',Medium:'Typically within 10 to 15%',Low:'Wider, check the sales below'};
+/* The rent box (#ivRent) is checked against asking rents nearby (Worker vars RENT_CONF_V2=1, RENT_PULL=1). */
+var MR={High:'Within 10% of what similar homes nearby ask',Medium:'Within 20% of what similar homes nearby ask',Low:'Further from nearby asking rents, check the listings'};
 var RX=/^\s*(High|Medium|Low)( confidence)?\s*$/;
 function run(){var root=document.getElementById('pdRes')||document.querySelector('.pd-res')||document.body;
   var els=root.querySelectorAll('span,div,b,strong,em,small,p');
   for(var i=0;i<els.length;i++){var e=els[i];if(e.children.length||e.dataset.vs5v)continue;var t=e.textContent||'',m=RX.exec(t);
     if(!m||!/confidence/i.test(t+((e.parentNode&&e.parentNode.textContent)||'')))continue;
     if(e.closest&&e.closest('select,option,label,h4,li,button'))continue;
-    e.dataset.vs5v='1';var s=document.createElement('span');s.className='vs5v-m';s.textContent=M[m[1]];
+    e.dataset.vs5v='1';var s=document.createElement('span');s.className='vs5v-m';s.textContent=(e.closest&&e.closest('#ivRent')?MR:M)[m[1]];
     (e.parentNode).insertBefore(s,e.nextSibling)}}
 var q=0;new MutationObserver(function(){if(q)return;q=setTimeout(function(){q=0;run()},150)}).observe(document.documentElement,{childList:true,subtree:true});run();
 })();

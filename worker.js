@@ -2082,7 +2082,16 @@ export function rentCap(listings) {
   const top = rows.reduce((a, b) => (b.monthly > a.monthly ? b : a));
   return { monthly: top.monthly, address: top.address || null };
 }
-export function rentAssess(modelMonthly, listings) {
+// RENT_PULL=1 (proposed 5 Dec 2026): with 8+ similar homes to rent nearby, a model rent more than 10% from their
+// middle asking rent moves halfway towards it (asking rents are the best local evidence of what tenants pay).
+export function rentPull(monthly, listings) {
+  const xs = ((listings && listings.rows) || []).map((r) => r.monthly);
+  if (!(monthly > 0) || xs.length < 8) return monthly;
+  const med = rentQuantile(xs, 0.5);
+  if (!(med > 0) || Math.abs(monthly / med - 1) <= 0.1) return monthly;
+  return Math.round((monthly + med) / 2 / 5) * 5;
+}
+export function rentAssess(modelMonthly, listings, opts = {}) {
   const rows = (listings && listings.rows) || [];
   const xs = rows.map((r) => r.monthly);
   const n = xs.length;
@@ -2098,7 +2107,11 @@ export function rentAssess(modelMonthly, listings) {
   reasons.push(`${n} similar homes to rent nearby ask a middle rent of £${(Math.round(med / 5) * 5).toLocaleString("en-GB")} a month; this estimate is ${gapTxt} that.`);
   if (spread > 0.35) reasons.push("Asking rents nearby vary a lot, so the right rent depends more on this home's size, condition and position.");
   let confidence = "low";
-  if (n >= 15 && Math.abs(gap) <= 0.1 && spread <= 0.35) confidence = "high";
+  // RENT_CONF_V2=1 (Vincent, 5 Dec 2026: same as the value confidence, not too harsh): High = 8+ similar homes to rent
+  // nearby and our rent within 10% of their middle asking rent; Medium = 5+ within 20%. No record of achieved rents
+  // exists to back-test against, so the label says exactly what was checked.
+  if (opts.v2) { if (n >= 8 && Math.abs(gap) <= 0.1) confidence = "high"; else if (Math.abs(gap) <= 0.2) confidence = "medium"; }
+  else if (n >= 15 && Math.abs(gap) <= 0.1 && spread <= 0.35) confidence = "high";
   else if (n >= 8 && Math.abs(gap) <= 0.2) confidence = "medium";
   if (confidence === "low" && Math.abs(gap) > 0.2) reasons.push("Nearby asking rents are well apart from the estimate, so check the closest listings before you rely on it.");
   return { confidence, reasons, n, median: Math.round(med / 25) * 25, low: Math.round(q1 / 25) * 25, high: Math.round(q3 / 25) * 25 };
@@ -2112,7 +2125,8 @@ export function rentExplain(out) {
   const lines = [];
   const mm = r.modelMonthly || r.monthly, capTxt = r.cap ? `the highest asking rent for a similar home nearby (${m(r.cap.monthly)} a month${r.cap.address ? ", " + r.cap.address : ""})` : "";
   lines.push(`Monthly rent today ${m(r.monthly)}: from a rent model built on local rental data, run on this home's type, floor area, bedrooms, bathrooms, age, condition, outdoor space and parking. It gives ${m(r.weekly)} a week, which is ${m(mm)} a month (a week's rent x 52 weeks, divided by 12 months).` +
-    (r.cap && mm > r.monthly ? ` That is above ${capTxt}, and we never put the rent above that, so we use ${m(r.monthly)}.` : ""));
+    (r.cap && mm > r.monthly && !r.pulledFrom ? ` That is above ${capTxt}, and we never put the rent above that, so we use ${m(r.monthly)}.` : "") +
+    (r.pulledFrom ? ` ${r.cap && mm > r.pulledFrom ? `We cap it at ${capTxt}, ${m(r.pulledFrom)}. ` : ""}That is well away from the middle asking rent for similar homes nearby, so we move it halfway towards that, to ${m(r.monthly)}.` : ""));
   if (r.refreshedMonthly) lines.push(`Monthly rent after a refresh ${m(r.refreshedMonthly)}: the same model with the home in average condition, as it would be after a cosmetic refresh. Use this rent with the refinance value, as tenants pay more for a refreshed home and a lender will judge the rent on that basis.` +
     (r.cap && r.modelRefreshed > r.refreshedMonthly ? ` The model gave ${m(r.modelRefreshed)}, above ${capTxt}, so we use ${m(r.refreshedMonthly)}.` : ""));
   const a = r.asking;
@@ -2121,7 +2135,12 @@ export function rentExplain(out) {
     const cmp = Math.abs(gap) <= 0.03 ? "in line with that" : `${Math.round(Math.abs(gap) * 100)}% ${gap > 0 ? "above" : "below"} that`;
     lines.push(`Check against the market: ${a.n} ${a.sameType ? "similar " : ""}${a.homes || "homes"}${a.beds ? ` with ${a.beds} bedroom${a.beds === 1 ? "" : "s"}` : ""} to rent${a.radius ? ` within ${a.radius} miles` : " nearby"} ask a middle rent of ${m(a.median)} a month${a.low && a.high ? `, with most between ${m(a.low)} and ${m(a.high)}` : ""}. Our ${r.refreshedMonthly ? "refreshed " : ""}rent is ${cmp}.`.replace(/\s+/g, " "));
   }
-  if (r.confidence) lines.push({
+  if (r.confidence && r.confV2) lines.push({
+    high: "High confidence: 8 or more similar homes to rent nearby, and our figure is within 10% of what they ask.",
+    medium: "Medium confidence: our figure is within 20% of what similar homes nearby ask.",
+    low: "Low confidence: few similar homes to rent nearby, or our figure is more than 20% from what they ask. Look at the closest listings before you rely on it.",
+  }[r.confidence]);
+  else if (r.confidence) lines.push({
     high: "High confidence: plenty of similar homes to rent nearby, their rents agree, and our figure sits within 10% of the middle of them.",
     medium: "Medium confidence: enough similar homes to rent nearby, and our figure is within 20% of the middle of them, but the evidence is thinner or more mixed.",
     low: "Low confidence: few similar homes to rent nearby, or their rents are well apart from ours. Look at the closest listings before you rely on it.",
@@ -2166,14 +2185,16 @@ async function rentForProperty(env, pc, p, out) {
   const listings = rentListings(raw, p.property_type);
   const cap = rentCap(listings);
   const modelMonthly = rentMonthly(now.weekly), modelRefreshed = after && after.weekly ? rentMonthly(after.weekly) : null;
-  const monthly = cap ? Math.min(modelMonthly, cap.monthly) : modelMonthly;
-  const refreshed = modelRefreshed && cap ? Math.min(modelRefreshed, cap.monthly) : modelRefreshed;
-  const a = rentAssess(refreshed && needsWork ? refreshed : monthly, listings);
+  const pull = (x) => (env.RENT_PULL === "1" && x > 0 ? rentPull(x, listings) : x);
+  const capped = cap ? Math.min(modelMonthly, cap.monthly) : modelMonthly;
+  const cappedRef = modelRefreshed && cap ? Math.min(modelRefreshed, cap.monthly) : modelRefreshed;
+  const monthly = pull(capped), refreshed = cappedRef ? pull(cappedRef) : cappedRef;
+  const a = rentAssess(refreshed && needsWork ? refreshed : monthly, listings, { v2: env.RENT_CONF_V2 === "1" });
   return {
     monthly, weekly: now.weekly, modelMonthly, modelRefreshed: needsWork ? modelRefreshed : null,
     cap: cap && (modelMonthly > cap.monthly || (needsWork && modelRefreshed > cap.monthly)) ? cap : null,
     refreshedMonthly: needsWork && refreshed ? refreshed : null,
-    confidence: a.confidence, reasons: a.reasons,
+    confidence: a.confidence, reasons: a.reasons, pulledFrom: monthly !== capped ? capped : undefined, confV2: env.RENT_CONF_V2 === "1" || undefined,
     yieldToday: rentYield(monthly, out.saleValue),
     yieldRefinance: rentYield(refreshed || monthly, out.refinanceValue),
     asking: listings.rows.length ? { n: a.n, median: a.median || null, low: a.low || null, high: a.high || null, radius: listings.radius, homes: RENT_TYPE_NAME[p.property_type] || "homes", sameType: listings.sameType, beds } : null,
