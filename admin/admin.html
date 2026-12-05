@@ -667,7 +667,7 @@ document.querySelectorAll('#login input[type=password]').forEach(function(inp){
             td(el("div", null, [el("div", { text: m.name || "(no name)" }), el("div", { cls: "muted", text: m.email })])),
             m.seatOf ? td(el("div", null, [el("div", { text: "Team seat" }), el("div", { cls: "muted", text: "on " + (m.seatOfEmail || "another account") })]))
               : td((PLAN_NAMES[m.plan] || m.plan) + (m.seats ? " + " + m.seats + (m.seats === 1 ? " seat" : " seats") : "")), td(el("span", null, [statusPill(m), m.test ? " " : null, m.test ? el("span", { cls: "pill test", text: "test" }) : null])),
-            a.valuations ? td(usedVals(m) + " of " + a.pd, "num") : td(m.used.pd + " of " + a.pd, "num"), a.valuations ? td(String(m.used.ai), "num") : td(m.used.ai + " of " + a.ai, "num"),
+            a.staff ? td(usedVals(m) + " (staff, no limit)", "num") : a.valuations ? td(usedVals(m) + " of " + a.pd, "num") : td(m.used.pd + " of " + a.pd, "num"), a.valuations ? td(String(m.used.ai), "num") : td(m.used.ai + " of " + a.ai, "num"),
             td(m.monthly ? gbp(m.monthly, 2) : "", "num"), td(day(m.joined)),
           ]);
         });
@@ -761,6 +761,13 @@ document.querySelectorAll('#login input[type=password]').forEach(function(inp){
         api("/admin/member/link", { id: m.id }).then(function (d) { say("Sent the \"" + d.sent + "\" email.", true); }).catch(function (e) { say(e.message); }).then(function () { linkBtn.disabled = false; });
       });
       acts.push(linkBtn);
+      var staffBtn = el("button", { cls: "btn alt", text: m.staff ? "Remove staff access" : "Make staff (no monthly limit)" });
+      staffBtn.addEventListener("click", function () {
+        staffBtn.disabled = true;
+        api("/admin/member/staff", { id: m.id, on: !m.staff, by: meEmail || "admin" }).then(function () { return reopen(m.id, m.staff ? "Staff access removed." : "Now a staff account: every Partner feature, no monthly limit, daily safety limit on valuations."); })
+          .catch(function (e) { say(e.message); staffBtn.disabled = false; });
+      });
+      acts.push(staffBtn);
     }
     acts.push(el("button", { cls: "btn alt", text: "Close", onclick: function () { box.textContent = ""; } }));
     kids.push(el("div", { cls: "actions" }, acts));

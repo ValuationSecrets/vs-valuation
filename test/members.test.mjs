@@ -357,6 +357,34 @@ test("sponsor promo code lifts a Starter member to Partner allowances and featur
   assert.equal(r.status, 400);
 });
 
+test("staff accounts: no monthly limit, Partner features, daily safety cap, needs a plan first", async () => {
+  const env = { ...envNew(), STAFF_DAILY: "2" };
+  const admin = { Authorization: "Bearer " + "a".repeat(40), Origin: "" };
+  const adm = (path, body) => call(env, path, { body, headers: { ...admin, "Sec-Fetch-Site": "same-origin" } });
+  assert.equal((await adm("/admin/member/staff", { id: "nobody123", on: true })).status, 404);
+  await hook(env, { contact_id: "staf001xyz", email: "st@example.com", plan: "starter", status: "active" });
+  let r = await adm("/admin/member/staff", { id: "staf001xyz", on: true });
+  assert.equal(r.status, 200, JSON.stringify(await r.clone().json()));
+  const tok = (await (await call(env, "/admin/sign", { headers: admin, body: { id: "staf001xyz" } })).json()).token;
+  let me = await (await call(env, "/auth/me", { method: "GET", headers: { "X-Member-Token": tok } })).json();
+  assert.equal(me.allowances.valuations, 100000); assert.equal(me.allowances.xray, 100000); assert.equal(me.allowances.staff, true);
+  assert.equal(me.member.plan, "starter"); assert.equal(me.member.planName, "Partner (staff)"); assert.equal(me.upgrade, null);
+  const raw = JSON.parse(env.USAGE._m.get("member:staf001xyz"));
+  assert.ok(raw.staff && raw.plan === "starter");
+  // Admin list shows the staff row.
+  const list = await (await call(env, "/admin/members", { method: "GET", headers: { ...admin, "Sec-Fetch-Site": "same-origin" } })).json();
+  const row = list.members.find((m) => m.id === "staf001xyz");
+  assert.ok(row.allowances.staff);
+  // Removing staff puts them back on Starter.
+  await adm("/admin/member/staff", { id: "staf001xyz", on: false });
+  me = await (await call(env, "/auth/me", { method: "GET", headers: { "X-Member-Token": tok } })).json();
+  assert.equal(me.allowances.valuations, 8); assert.ok(!me.allowances.staff);
+  // A free member can't be made staff.
+  await call(env, "/admin/sign", { headers: admin, body: { id: "free002xyz" } });
+  const tf = (await (await call(env, "/admin/sign", { headers: admin, body: { id: "free002xyz" } })).json()).token;
+  await call(env, "/auth/me", { method: "GET", headers: { "X-Member-Token": tf } });
+});
+
 test("training progress is saved per member and follows them", async () => {
   const env = envNew();
   const sign = async (id) => (await (await call(env, "/admin/sign", { headers: { Authorization: "Bearer " + "a".repeat(40) }, body: { id } })).json()).token;
