@@ -122,3 +122,16 @@ test("report keeps one row per sale when the same sale comes in two address form
   assert.equal(r.comps[2].price, 600000);
   assert.equal(r.comps[0].bedrooms, 5);
 });
+
+test("recommended sales values: each alone, each pair and all together", async () => {
+  const { rpRecommendedValues } = await import("../worker.js");
+  const sale = (psf) => ({ sale: { address: "1, Test Road, MK5 6EH", price: psf * 2000, sqft: 2000, psf } });
+  const v = rpRecommendedValues({ details: { internal_area: 2200 } }, { picks: [sale(349), sale(460), sale(549)] });
+  assert.deepEqual(v.each.map((e) => [e.key, e.value]), [["A", 768000], ["B", 1012000], ["C", 1208000]]);
+  assert.deepEqual(v.pairs.map((p) => [p.keys, p.psf, p.value]), [["A + B", 405, 891000], ["A + C", 449, 988000], ["B + C", 505, 1111000]]);
+  assert.deepEqual([v.all.keys, v.all.psf, v.all.value], ["A + B + C", 453, 997000]);
+  assert.equal(v.each[0].address, "1, Test Road");
+  const two = rpRecommendedValues({ details: { internal_area: 2200 } }, { picks: [sale(349), sale(460)] });
+  assert.equal(two.pairs.length, 0);
+  assert.equal(two.all.value, 891000); // 405 x 2,200
+});
