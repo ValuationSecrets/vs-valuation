@@ -1,0 +1,57 @@
+<style id="vs-iv5q">
+.iv-rent{margin:14px 0 4px;padding:12px 14px;border:1px solid #d5dde1;border-left:4px solid #074F6E;border-radius:8px;background:#f5f9fa;font-size:14px;color:#1f3a45}
+.iv-rent h4{margin:0 0 6px;font-size:15px;color:#063F58}
+.iv-rent .figs{display:flex;flex-wrap:wrap;gap:10px 28px}
+.iv-rent .lab{font-size:12.5px;color:#56707b}
+.iv-rent .fig{font-size:22px;font-weight:700;color:#063F58;margin:1px 0}
+.iv-rent .sub{font-size:12.5px;color:#56707b}
+.iv-rent .conf{display:inline-flex;align-items:center;gap:6px;font-size:12.5px;font-weight:600;margin-top:2px}
+.iv-rent .dot{width:9px;height:9px;border-radius:2px;display:inline-block}
+.iv-rent details{margin-top:10px;font-size:13px}
+.iv-rent summary{cursor:pointer;color:#074F6E;font-weight:600}
+.iv-rent table{width:100%;border-collapse:collapse;margin-top:6px;font-size:13px}
+.iv-rent td{padding:5px 6px;border-top:1px solid #e1e8eb;vertical-align:top}
+.iv-rent td.r{text-align:right;font-weight:700;color:#063F58;white-space:nowrap}
+.iv-rent .note{margin-top:6px;font-size:12px;color:#6b818a}
+</style>
+<script>
+/* VS add-on 5q (5 Dec 2026): "Monthly rent" box on the valuation card, from out.rent (Worker var AVM_RENT=1).
+   Rent today (and after a refresh when the home needs work), confidence, gross yields, and nearby asking rents.
+   The "how we got these figures" lines for the rent are already in the explain box (out.explain.lines). */
+(function(){if(window.__vsIv5q)return;window.__vsIv5q=true;
+function el(i){return document.getElementById(i)}
+function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,function(c){return{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]})}
+function gbp(n){return '£'+Math.round(n).toLocaleString('en-GB')}
+var CONF={high:['High confidence','#9FA725'],medium:['Medium confidence','#C99A1E'],low:['Low confidence','#B5533C']};
+var TYPE={flat:'Flat','terraced_house':'Terraced','semi-detached_house':'Semi-detached','detached_house':'Detached'};
+var LAST=null,tries=0,of=window.fetch;
+window.fetch=function(u,o){var p=of.apply(this,arguments);try{var s=String(u&&u.url||u);if(/\/pd\/value(\?|$)/.test(s)&&o&&String(o.method||'').toUpperCase()==='POST'){p.then(function(r){r.clone().json().then(function(d){if(d&&!d.error){LAST=d;tries=0;setTimeout(draw,300)}}).catch(function(){})})}}catch(e){}return p};
+function draw(){
+  var d=LAST;if(!d)return;var old=el('ivRent');
+  if(!d.rent||!d.rent.monthly){if(old)old.remove();return}
+  var anchor=el('ivLender')||el('ivExplain')||el('ivSales');
+  if(!anchor){if(++tries<20)setTimeout(draw,250);return}
+  if(old&&old.__d===d)return;
+  var R=d.rent,box=old||document.createElement('div');box.id='ivRent';box.className='iv-rent';box.__d=d;
+  var c=CONF[R.confidence];
+  var h='<h4>Monthly rent</h4><div class="figs">'+
+    '<div><div class="lab">Rent today</div><div class="fig">'+gbp(R.monthly)+' <span style="font-size:14px;font-weight:600">a month</span></div>'+
+    (c?'<div class="conf"><span class="dot" style="background:'+c[1]+'"></span>'+c[0]+'</div>':'')+
+    (R.yieldToday?'<div class="sub">Gross yield '+esc(R.yieldToday)+'% on value today</div>':'')+'</div>';
+  if(R.refreshedMonthly)h+='<div><div class="lab">Rent after a refresh</div><div class="fig">'+gbp(R.refreshedMonthly)+' <span style="font-size:14px;font-weight:600">a month</span></div>'+
+    (R.yieldRefinance?'<div class="sub">Gross yield '+esc(R.yieldRefinance)+'% on the refinance value</div>':'')+'</div>';
+  else if(R.yieldRefinance)h+='<div><div class="lab">Gross yield on refinance value</div><div class="fig">'+esc(R.yieldRefinance)+'%</div><div class="sub">A year\'s rent divided by the refinance value</div></div>';
+  h+='</div>';
+  var L=R.listings||[];
+  if(L.length){
+    h+='<details><summary>Similar homes to rent nearby ('+L.length+')</summary><table>'+L.map(function(x){
+      var bits=[x.beds===0?'Studio':x.beds?x.beds+' bed':'',TYPE[x.type]||'',x.miles!=null?x.miles+' mi':'',x.let?'Let agreed':''].filter(Boolean).join(' · ');
+      return '<tr><td>'+esc(x.address)+'<div class="sub">'+esc(bits)+'</div></td><td class="r">'+gbp(x.monthly)+' pcm</td></tr>'}).join('')+
+      '</table><div class="note">Asking rents on the market now, closest first. Asking rents can sit a little above the rent finally agreed.</div></details>';
+  }
+  h+='<div class="note">How we got these figures is explained below. Automated estimate, not a letting agent\'s valuation.</div>';
+  box.innerHTML=h;
+  if(!old)anchor.parentNode.insertBefore(box,anchor);
+}
+})();
+</script>

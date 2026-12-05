@@ -51,7 +51,7 @@ export default {
       ? {
           "Access-Control-Allow-Origin": origin,
           "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
-          "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Member-Token, X-Draft-Id, X-File-Name, X-File-Kind",
+          "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Member-Token, X-Draft-Id, X-File-Name, X-File-Kind, Range",
           "Access-Control-Max-Age": "86400",
           Vary: "Origin",
         }
@@ -125,7 +125,7 @@ export default {
       const req = new Request(url.origin + "/pd/value", { method: "POST", headers: { "content-type": "application/json" }, body });
       return handlePd(req, env, new URL(url.origin + "/pd/value"), cors, ctx, "avmtest-runner");
     }
-    if (request.method === "GET" && (url.pathname === "/avm-test" || url.pathname === "/avm-test/summary" || url.pathname === "/avm-test/repeat" || url.pathname === "/avm-test/vs-pd" || url.pathname === "/avm-test/h2h" || url.pathname === "/avm-test/db" || url.pathname === "/avm-test/national" || url.pathname === "/avm-test/live" || url.pathname === "/avm-test/epcfacts" || url.pathname === "/avm-test/dump" || url.pathname === "/avm-test/dbprio")) {
+    if (request.method === "GET" && (url.pathname === "/avm-test" || url.pathname === "/avm-test/summary" || url.pathname === "/avm-test/repeat" || url.pathname === "/avm-test/vs-pd" || url.pathname === "/avm-test/h2h" || url.pathname === "/avm-test/db" || url.pathname === "/avm-test/national" || url.pathname === "/avm-test/live" || url.pathname === "/avm-test/epcfacts" || url.pathname === "/avm-test/dump" || url.pathname === "/avm-test/epcx" || url.pathname === "/avm-test/learn" || url.pathname === "/avm-test/uprn" || url.pathname === "/avm-test/inspire" || url.pathname === "/avm-test/dbprio")) {
       if (env.AVM_TEST_OPEN !== "1" || !env.USAGE) return json({ error: "Not found" }, 404, cors);
       return handleAvmTest(env, url, cors);
     }
@@ -231,6 +231,9 @@ export default {
     if (env.USAGE) ctx.waitUntil(avmDbCron(env).catch((e) => console.error("db cron failed", e && e.message)));
     if (env.USAGE) ctx.waitUntil(refCron(env).catch((e) => console.error("referral cron failed", e && e.message)));
     if (env.USAGE) ctx.waitUntil(incompleteCron(env).catch((e) => console.error("incomplete cron failed", e && e.message)));
+    if (env.USAGE) ctx.waitUntil(avmPairCron(env).catch((e) => console.error("pair cron failed", e && e.message)));
+    if (env.USAGE) ctx.waitUntil(avmTrackCron(env).catch((e) => console.error("track cron failed", e && e.message)));
+    if (env.USAGE) ctx.waitUntil(avmRoomsCron(env).catch((e) => console.error("rooms cron failed", e && e.message)));
   },
 };
 
@@ -1579,6 +1582,289 @@ async function pdLimit(env, id) {
   if (plan !== null) return plan;
   return parseInt(env.PD_MONTHLY_LIMIT || "2", 10) + (await promoFor(env, await getMember(env, id))).pd;
 }
+// ---------------------------------------------------------------------------------------------------------------
+// Valuation report rewards (5 Dec 2026, Vincent). If and when a member gets a lender's valuation or a RICS survey on
+// a home they valued with Instant Valuation, they can upload it and get free valuations. We keep the figures and
+// property facts (never the people named) to measure and improve our own valuations. Off unless VALREPORTS=1.
+//   GET  /pd/valreport                    rules, this month's rewards, the member's uploads by property key
+//   POST /pd/valreport {key, consent, files:[{name, type, data(base64)}]}   read, check, credit or queue for review
+//   Admin: GET /admin/valreports, POST /admin/valreports/decide {rid, action, reason}, GET /admin/valreports/file
+// KV: valrep:<reverse time>:<rid> record (6 years), valrepid:<rid> -> key, valrepaddr:<home> one reward per home ever,
+// valrephash:<hash> same file once, valrepmine:<id> member's list, valrepn:<YYYY-MM>:<id> rewards this month.
+// Files: vrf:<rid>:<n> in the X-Ray file store; kept until reviewed, then 30 days.
+const VALREP_MAX_FILES = 6;
+const VALREP_MAX_BYTES = 14 * 1024 * 1024; // the whole request, base64
+const VALREP_KEEP_TTL = 6 * 365 * 86400;
+const VALREP_FILE_WAIT_TTL = 400 * 86400; // until someone reviews it
+const VALREP_FILE_DONE_TTL = 30 * 86400; // after review
+const VALREP_DAILY = 10;
+export function valrepRules(env) {
+  const n = (v, d) => { const x = parseInt(v || "", 10); return x >= 0 ? x : d; };
+  return { full: n(env.VALREP_FULL, 5), figure: n(env.VALREP_FIGURE, 2), cap: n(env.VALREP_CAP, 3), auto: env.VALREP_AUTO !== "0", plausible: 0.4, earlyDays: 92 };
+}
+const VALREP_SYSTEM = `You read a UK property valuation document a member has uploaded: a lender's mortgage valuation report, a RICS Home Survey (Level 2 or 3) with a market value, a mortgage offer showing the valuation, or something else.
+Reply with one JSON object only, no other text:
+{"isValuationDocument": true|false, "documentType": "lender_valuation"|"rics_survey"|"mortgage_offer"|"other",
+ "address": "first line of the property address" , "postcode": "postcode",
+ "valuationDate": "YYYY-MM-DD" (date of inspection or valuation; null if none), "marketValue": whole pounds or null,
+ "value90Day": null|pounds, "value180Day": null|pounds, "reinstatementCost": null|pounds, "marketRentMonthly": null|pounds,
+ "purpose": "purchase"|"remortgage"|"refinance"|"other"|null, "lender": "lender name"|null, "valuerFirm": "firm name"|null,
+ "ricsRegulated": true|false (mentions RICS, MRICS, FRICS or RICS Registered Valuer), "inspected": true|false|null,
+ "propertyType": "flat"|"terraced_house"|"semi-detached_house"|"detached_house"|"bungalow"|"other"|null,
+ "floorAreaSqft": whole sq ft or null (convert square metres x 10.764), "bedrooms": null|number, "tenure": "freehold"|"leasehold"|null,
+ "condition": "one or two sentences on the condition the valuer recorded"|null, "worksNeeded": "short list of works or retentions"|null,
+ "comparables": [{"address": "first line", "postcode": "postcode or null", "price": pounds, "date": "YYYY-MM or YYYY-MM-DD or null", "note": "short note or null"}] (up to 12, only sales or listings the valuer relied on),
+ "doubts": "anything that suggests the document is edited, incomplete or not about a real valuation, else null"}
+Never include the names of people (borrowers, applicants, valuers), signatures, account or loan numbers, loan amounts, phone numbers or email addresses anywhere in the reply. Use null when something is not shown.`;
+function valrepNum(x, lo, hi) { const n = Math.round(Number(String(x == null ? "" : x).replace(/[£,\s]/g, ""))); return Number.isFinite(n) && n >= lo && n <= hi ? n : null; }
+function valrepText(x, n) { return x == null ? null : str(x, n) || null; }
+// Keeps only the fields we store, so nothing personal the reader might still return gets saved.
+export function valrepClean(r) {
+  r = r && typeof r === "object" ? r : {};
+  const one = (v, list) => (list.includes(v) ? v : null);
+  const date = (v) => (/^\d{4}-\d{2}-\d{2}$/.test(String(v || "")) ? String(v) : null);
+  const comps = (Array.isArray(r.comparables) ? r.comparables : []).slice(0, 12).map((c) => ({
+    address: valrepText(c && c.address, 120), postcode: pdPostcode(c && c.postcode) || null, price: valrepNum(c && c.price, 10000, 50000000),
+    date: /^\d{4}-\d{2}(-\d{2})?$/.test(String((c && c.date) || "")) ? String(c.date) : null, note: valrepText(c && c.note, 200),
+  })).filter((c) => c.address && c.price);
+  return {
+    isValuationDocument: r.isValuationDocument === true,
+    documentType: one(r.documentType, ["lender_valuation", "rics_survey", "mortgage_offer", "other"]) || "other",
+    address: valrepText(r.address, 160), postcode: pdPostcode(r.postcode) || null, valuationDate: date(r.valuationDate),
+    marketValue: valrepNum(r.marketValue, 10000, 50000000), value90Day: valrepNum(r.value90Day, 10000, 50000000), value180Day: valrepNum(r.value180Day, 10000, 50000000),
+    reinstatementCost: valrepNum(r.reinstatementCost, 10000, 50000000), marketRentMonthly: valrepNum(r.marketRentMonthly, 100, 100000),
+    purpose: one(r.purpose, ["purchase", "remortgage", "refinance", "other"]), lender: valrepText(r.lender, 80), valuerFirm: valrepText(r.valuerFirm, 100),
+    ricsRegulated: r.ricsRegulated === true, inspected: typeof r.inspected === "boolean" ? r.inspected : null,
+    propertyType: one(r.propertyType, ["flat", "terraced_house", "semi-detached_house", "detached_house", "bungalow", "other"]),
+    floorAreaSqft: valrepNum(r.floorAreaSqft, 100, 50000), bedrooms: valrepNum(r.bedrooms, 0, 30), tenure: one(r.tenure, ["freehold", "leasehold"]),
+    condition: valrepText(r.condition, 400), worksNeeded: valrepText(r.worksNeeded, 400), comparables: comps, doubts: valrepText(r.doubts, 300),
+  };
+}
+// The house number or name that tells one home from another on the same postcode ("Flat 2, 14 High St" -> "2/14").
+export function valrepHouse(address) {
+  const a = String(address || "").toLowerCase().replace(/,/g, " ").replace(/\s+/g, " ").trim();
+  const nums = a.match(/\d+[a-z]?\b/g) || [];
+  const flat = /\b(flat|apartment|apt|unit)\b/.test(a);
+  if (nums.length) return flat && nums.length > 1 ? nums.slice(0, 2).join("/") : nums[0];
+  return a.split(" ").slice(0, 2).join(" ");
+}
+export function valrepHomeKey(postcode, address) { return `${String(postcode || "").replace(/\s/g, "")}:${valrepHouse(address)}`; }
+// Every check, in plain words, and what the member gets. item = the Saved Properties entry they uploaded against.
+export function valrepAssess(read, item, rules, ctx) {
+  const checks = [];
+  const add = (id, ok, why) => checks.push({ id, ok: !!ok, why });
+  const genuine = read.isValuationDocument && read.marketValue && read.valuationDate && (read.valuerFirm || read.lender || read.ricsRegulated);
+  add("genuine", genuine, genuine ? "Reads as a real valuation with a figure, a date and a valuer or lender." : "We couldn't find a valuation figure, date and valuer or lender.");
+  const pcOk = read.postcode && item && read.postcode === pdPostcode(item.postcode);
+  const houseOk = pcOk && valrepHouse(read.address) === valrepHouse(item.address);
+  add("address", houseOk, houseOk ? "Same home as the one you valued." : pcOk ? "Same postcode, but the house number doesn't match the home you valued." : "The address doesn't match the home you valued.");
+  const valued = item && item.at ? new Date(item.at).getTime() : 0;
+  const d = read.valuationDate ? new Date(read.valuationDate + "T00:00:00Z").getTime() : 0;
+  const now = (ctx && ctx.now) || Date.now();
+  const dateOk = d && d <= now + 86400000 && d >= valued - rules.earlyDays * 86400000 && d >= now - 2 * 365 * 86400000;
+  add("date", dateOk, dateOk ? "Dated after (or shortly before) you valued it." : "The valuation date is too long before you valued this home.");
+  const ours = item && item.saleValue;
+  const gap = ours && read.marketValue ? read.marketValue / ours - 1 : null;
+  const plausible = gap == null || Math.abs(gap) <= rules.plausible;
+  add("plausible", plausible, plausible ? "Figure is in a believable range." : "Figure is very different from ours, so our team will check it.");
+  add("new_home", !(ctx && ctx.homeTaken), ctx && ctx.homeTaken ? "A report for this home has already been rewarded." : "First report for this home.");
+  add("new_file", !(ctx && ctx.fileSeen), ctx && ctx.fileSeen ? "This file has been uploaded before." : "New file.");
+  const capOk = !ctx || (ctx.monthCount || 0) < rules.cap;
+  add("cap", capOk, capOk ? "Within this month's limit." : `You've had the most report rewards for this month (${rules.cap}).`);
+  if (read.doubts) add("doubts", false, "Our reader noted: " + read.doubts);
+  const full = ["lender_valuation", "rics_survey"].includes(read.documentType) && read.comparables.length > 0;
+  const kind = full ? "full" : "figure";
+  const reward = full ? rules.full : rules.figure;
+  const ok = (k) => checks.find((c) => c.id === k).ok;
+  let status;
+  if (!ok("new_home") || !ok("new_file")) status = "duplicate";
+  else if (!ok("genuine") && !read.marketValue) status = "rejected";
+  else if (!ok("cap")) status = "no_reward";
+  else if (rules.auto && checks.every((c) => c.ok)) status = "approved";
+  else status = "pending";
+  return { checks, kind, reward: ["approved", "pending"].includes(status) ? reward : 0, status, gap: gap == null ? null : Math.round(gap * 1000) / 1000 };
+}
+async function valrepGrant(env, id, rid, n) {
+  const t = await topupRead(env, id);
+  if (t.grants.some((g) => g.order === "valrep:" + rid)) return;
+  const now = new Date();
+  const exp = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + TOPUP_MONTHS, now.getUTCDate())).toISOString();
+  t.grants.push({ kind: "pd", n, left: n, at: now.toISOString(), exp, order: "valrep:" + rid, product: "Valuation report reward" });
+  t.updated = now.toISOString();
+  await env.USAGE.put("topup:" + id, JSON.stringify(t));
+}
+async function valrepTakeBack(env, id, rid) {
+  const t = await topupRead(env, id);
+  const g = t.grants.find((x) => x.order === "valrep:" + rid);
+  if (!g) return 0;
+  const back = Math.max(0, g.left | 0);
+  g.left = 0; g.revoked = new Date().toISOString();
+  await env.USAGE.put("topup:" + id, JSON.stringify(t));
+  return back;
+}
+async function valrepMine(env, id) { try { return JSON.parse((await env.USAGE.get("valrepmine:" + id)) || "[]"); } catch (e) { return []; } }
+async function valrepSetMine(env, id, rid, patch) {
+  const list = await valrepMine(env, id);
+  const i = list.findIndex((x) => x.rid === rid);
+  if (i >= 0) list[i] = { ...list[i], ...patch }; else list.unshift({ rid, ...patch });
+  await env.USAGE.put("valrepmine:" + id, JSON.stringify(list.slice(0, 200)), { expirationTtl: VALREP_KEEP_TTL });
+}
+function valrepFiles(list) {
+  if (!Array.isArray(list) || !list.length) throw new Error("Please add your valuation report (PDF) or photos of its pages.");
+  if (list.length > VALREP_MAX_FILES) throw new Error(`Please add up to ${VALREP_MAX_FILES} files.`);
+  return list.map((f) => {
+    const name = str(f && f.name, 120).replace(/[\\/:*?"<>|]+/g, "_") || "report";
+    const data = String((f && f.data) || "").replace(/^data:[^,]*,/, "").replace(/\s/g, "");
+    if (!/^[A-Za-z0-9+/]+=*$/.test(data)) throw new Error("One of the files couldn't be read. Please try again.");
+    const bytes = Uint8Array.from(atob(data.slice(0, 16)), (c) => c.charCodeAt(0));
+    const t = XRAY_TYPES.pdf.test(bytes) ? XRAY_TYPES.pdf : XRAY_TYPES.png.test(bytes) ? XRAY_TYPES.png : XRAY_TYPES.jpg.test(bytes) ? XRAY_TYPES.jpg : null;
+    if (!t) throw new Error("Please upload a PDF, JPG or PNG.");
+    return { name, type: t.type, data, size: Math.floor(data.length * 0.75) };
+  });
+}
+async function valrepRead(env, files) {
+  const content = files.map((f) => f.type === "application/pdf"
+    ? { type: "document", source: { type: "base64", media_type: "application/pdf", data: f.data } }
+    : { type: "image", source: { type: "base64", media_type: f.type, data: f.data } });
+  content.push({ type: "text", text: "Read the valuation document above and reply with the JSON only." });
+  let lastErr;
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    try {
+      const res = await fetch(API_URL, {
+        method: "POST",
+        headers: { "x-api-key": env.ANTHROPIC_API_KEY, "anthropic-version": API_VERSION, "content-type": "application/json" },
+        body: JSON.stringify({ model: env.MODEL || "claude-sonnet-5-5", max_tokens: 4000, system: VALREP_SYSTEM, messages: [{ role: "user", content }] }),
+      });
+      if (!res.ok) { const e = new Error("api " + res.status); e.retry = [408, 429, 500, 502, 503, 504, 529].includes(res.status); throw e; }
+      const d = await res.json();
+      const text = (d.content || []).filter((c) => c.type === "text").map((c) => c.text).join("\n");
+      const m = text.match(/\{[\s\S]*\}/);
+      if (!m) { const e = new Error("no json"); e.retry = true; throw e; }
+      return valrepClean(JSON.parse(m[0]));
+    } catch (e) {
+      lastErr = e;
+      if (!e.retry || attempt === 2) break;
+      await new Promise((r) => setTimeout(r, 1500));
+    }
+  }
+  throw lastErr || new Error("read failed");
+}
+async function valrepRoute(request, env, url, cors, id) {
+  const rules = valrepRules(env);
+  const on = env.VALREPORTS === "1";
+  const month = pdMonth();
+  if (request.method === "GET") {
+    const used = parseInt((await env.USAGE.get(`valrepn:${month}:${id}`)) || "0", 10);
+    const mine = (await valrepMine(env, id)).map(({ rid, key, status, reward, at, kind }) => ({ rid, key, status, reward, at, kind }));
+    return json({ on, rewards: { full: rules.full, figure: rules.figure }, cap: rules.cap, usedThisMonth: used, mine }, 200, cors);
+  }
+  if (!on) return json({ error: "Not found" }, 404, cors);
+  if (!env.ANTHROPIC_API_KEY) return json({ error: "Uploading reports is not set up yet." }, 503, cors);
+  if (Number(request.headers.get("Content-Length") || 0) > VALREP_MAX_BYTES) return json({ error: "Those files are too large. Please upload the report as one PDF, or fewer photos." }, 413, cors);
+  let b;
+  try { b = JSON.parse(await request.text()); } catch (e) { return json({ error: "Invalid request." }, 400, cors); }
+  if (!b || b.consent !== true) return json({ error: "Please tick the box to say you're allowed to share this report." }, 400, cors);
+  const item = (await pdRecent(env, id)).find((r) => r.key === String(b.key || ""));
+  if (!item) return json({ error: "Please choose a home from your Saved Properties." }, 404, cors);
+  if ((await valrepMine(env, id)).some((x) => x.key === item.key && x.status !== "rejected")) return json({ error: "You've already uploaded a report for this home." }, 409, cors);
+  let files;
+  try { files = valrepFiles(b.files); } catch (e) { return json({ error: e.message }, 400, cors); }
+  const dayKey = `valrepday:${new Date().toISOString().slice(0, 10)}:${id}`;
+  const today = parseInt((await env.USAGE.get(dayKey)) || "0", 10);
+  if (today >= VALREP_DAILY) return json({ error: "You've uploaded the most reports allowed today. Please try again tomorrow." }, 429, cors);
+  await env.USAGE.put(dayKey, String(today + 1), { expirationTtl: 172800 });
+  const hash = await sha(files.map((f) => f.data).join("|"));
+  let read;
+  try { read = await valrepRead(env, files); } catch (e) {
+    console.error("valuation report read failed", e && e.message);
+    return json({ error: "We couldn't read that report. Please try again, or upload a clearer PDF." }, 502, cors);
+  }
+  const homeKey = valrepHomeKey(item.postcode, item.address);
+  const ctx = {
+    homeTaken: !!(await env.USAGE.get("valrepaddr:" + homeKey)), fileSeen: !!(await env.USAGE.get("valrephash:" + hash)),
+    monthCount: parseInt((await env.USAGE.get(`valrepn:${month}:${id}`)) || "0", 10),
+  };
+  const a = valrepAssess(read, item, rules, ctx);
+  const rid = xrayId(14);
+  const now = new Date().toISOString();
+  const store = xrayStore(env);
+  const keepFiles = a.status !== "duplicate";
+  if (keepFiles) for (let i = 0; i < files.length; i++) {
+    const f = files[i];
+    const bin = Uint8Array.from(atob(f.data), (c) => c.charCodeAt(0));
+    await store.put(`vrf:${rid}:${i}`, bin.buffer, { name: f.name, type: f.type, size: bin.byteLength, uploaded: now }, a.status === "pending" ? VALREP_FILE_WAIT_TTL : VALREP_FILE_DONE_TTL);
+  }
+  const rec = {
+    rid, at: now, member: id, key: item.key, address: item.address, postcode: item.postcode, homeKey, hash,
+    files: keepFiles ? files.map((f, i) => ({ n: i, name: f.name, type: f.type, size: f.size })) : [],
+    read, checks: a.checks, kind: a.kind, reward: a.reward, status: a.status, gap: a.gap, auto: a.status === "approved", decidedAt: a.status === "approved" ? now : undefined,
+    ours: { saleValue: item.saleValue || null, refinanceValue: item.refinanceValue || null, confidence: item.confidence || null, type: item.type || null, sqft: item.sqft || null, beds: item.beds ?? null, valuedAt: item.at || null },
+  };
+  const recKey = `valrep:${String(9e12 - Date.now()).padStart(13, "0")}:${rid}`;
+  await env.USAGE.put(recKey, JSON.stringify(rec), { expirationTtl: VALREP_KEEP_TTL });
+  await env.USAGE.put("valrepid:" + rid, recKey, { expirationTtl: VALREP_KEEP_TTL });
+  if (a.status !== "duplicate") await env.USAGE.put("valrephash:" + hash, rid, { expirationTtl: VALREP_KEEP_TTL });
+  if (["approved", "pending"].includes(a.status)) {
+    await env.USAGE.put("valrepaddr:" + homeKey, rid, { expirationTtl: VALREP_KEEP_TTL });
+    await env.USAGE.put(`valrepn:${month}:${id}`, String(ctx.monthCount + 1), { expirationTtl: 40 * 86400 });
+  }
+  if (a.status === "approved") await valrepGrant(env, id, rid, a.reward);
+  await valrepSetMine(env, id, rid, { key: item.key, status: a.status, reward: a.reward, kind: a.kind, at: now });
+  const msg = {
+    approved: `Thank you. We've added ${a.reward} free valuations to your account.`,
+    pending: `Thank you. Our team will check this report, usually within 2 working days, and then add ${a.reward} free valuations to your account.`,
+    duplicate: "Thank you. A report for this home has already been rewarded, so there are no extra valuations this time.",
+    no_reward: `Thank you. You've had the most report rewards for this month (${rules.cap}), so there are no extra valuations this time.`,
+    rejected: "Sorry, we couldn't find a valuation figure and date in this document. Please upload the valuation report itself, or the page of your mortgage offer that shows the valuation.",
+  }[a.status];
+  return json({ ok: true, rid, status: a.status, reward: a.reward, kind: a.kind, message: msg,
+    found: { marketValue: read.marketValue, valuationDate: read.valuationDate, lender: read.lender, valuerFirm: read.valuerFirm, comparables: read.comparables.length } }, 200, cors);
+}
+async function valrepAdmin(request, env, url, cors) {
+  if (request.method === "GET" && url.pathname === "/admin/valreports") {
+    const rows = (await listAll(env, "valrep:", 3000)).map(({ _key, hash, ...r }) => r);
+    const scored = rows.filter((r) => r.read && r.read.marketValue && r.ours && r.ours.saleValue && ["approved", "pending"].includes(r.status));
+    const errs = scored.map((r) => r.ours.saleValue / r.read.marketValue - 1).sort((x, y) => x - y);
+    const med = (a) => (a.length ? a[Math.floor(a.length / 2)] : null);
+    const abs = errs.map(Math.abs).sort((x, y) => x - y);
+    return json({ ok: true, reports: rows, rules: valrepRules(env), on: env.VALREPORTS === "1",
+      benchmark: { n: errs.length, medianBias: med(errs), medianAbs: med(abs), within10: errs.length ? abs.filter((x) => x <= 0.1).length / errs.length : null } }, 200, cors);
+  }
+  if (request.method === "GET" && url.pathname === "/admin/valreports/file") {
+    const rid = url.searchParams.get("rid") || "", n = url.searchParams.get("n") || "0";
+    if (!/^[a-z0-9]{14}$/.test(rid) || !/^\d$/.test(n)) return json({ error: "Unknown file." }, 400, cors);
+    const f = await xrayStore(env).get(`vrf:${rid}:${n}`);
+    if (!f) return json({ error: "This file has been deleted (files are kept 30 days after review)." }, 404, cors);
+    return new Response(f.data, { headers: { ...cors, "Content-Type": f.meta.type || "application/octet-stream", "Cache-Control": "no-store" } });
+  }
+  if (request.method === "POST" && url.pathname === "/admin/valreports/decide") {
+    const b = await request.json().catch(() => ({}));
+    const recKey = await env.USAGE.get("valrepid:" + String(b.rid || ""));
+    const rec = recKey && JSON.parse((await env.USAGE.get(recKey)) || "null");
+    if (!rec) return json({ error: "Report not found." }, 404, cors);
+    const action = String(b.action || "");
+    const now = new Date().toISOString();
+    const rules = valrepRules(env);
+    if (action === "approve") {
+      if (rec.status === "approved") return json({ ok: true, rec }, 200, cors);
+      const n = (b.reward == null || b.reward === "" ? null : valrepNum(b.reward, 0, 50)) ?? (rec.reward || (rec.kind === "full" ? rules.full : rules.figure));
+      await valrepGrant(env, rec.member, rec.rid, n);
+      Object.assign(rec, { status: "approved", reward: n });
+      await env.USAGE.put("valrepaddr:" + rec.homeKey, rec.rid, { expirationTtl: VALREP_KEEP_TTL });
+    } else if (action === "reject" || action === "revoke") {
+      const back = rec.status === "approved" ? await valrepTakeBack(env, rec.member, rec.rid) : 0;
+      Object.assign(rec, { status: action === "reject" ? "rejected" : "revoked", reward: 0, takenBack: back });
+      if ((await env.USAGE.get("valrepaddr:" + rec.homeKey)) === rec.rid) await env.USAGE.delete("valrepaddr:" + rec.homeKey);
+    } else return json({ error: "Unknown action." }, 400, cors);
+    Object.assign(rec, { decidedAt: now, reason: valrepText(b.reason, 300), decidedBy: valrepText(b.by, 80) });
+    await env.USAGE.put(recKey, JSON.stringify(rec), { expirationTtl: VALREP_KEEP_TTL });
+    for (let i = 0; i < (rec.files || []).length; i++) { try { await xrayStore(env).keep(`vrf:${rec.rid}:${i}`, VALREP_FILE_DONE_TTL); } catch (e) {} }
+    await valrepSetMine(env, rec.member, rec.rid, { status: rec.status, reward: rec.reward, reason: rec.reason || null });
+    return json({ ok: true, rec }, 200, cors);
+  }
+  return null;
+}
+
 // Saved Properties (4 Dec 2026). Each member's valuations live in pdrecent:<id>, newest first (up to SAVED_MAX).
 // Every plan sees its list and reports. Notes, deal stage and star are for Pro, Investor and Partner (saved deals).
 const SAVED_MAX = 200;
@@ -1663,7 +1949,7 @@ async function sha(s) {
 
 // PropertyData credits used, counted per successful call (most endpoints cost 1 credit; a few cost more).
 // Approximate under heavy parallel use (read then write), fine for the daily report.
-const PD_CREDITS = { "valuation-sale": 1, "prices-per-sqf": 1, "sold-prices": 1, "sold-prices-per-sqf": 1, "growth": 1, "demand": 1, "sourced-properties": 1, "property": 20, "title": 6 };
+const PD_CREDITS = { "valuation-sale": 1, "prices-per-sqf": 1, "sold-prices": 1, "sold-prices-per-sqf": 1, "growth": 1, "demand": 1, "valuation-rent": 1, "rents": 1, "sourced-properties": 1, "property": 20, "title": 6 };
 async function pdCount(env, path) {
   try {
     const now = new Date().toISOString(), n = PD_CREDITS[path] || 1;
@@ -1693,7 +1979,7 @@ async function avmStats(env, fresh) {
   };
   const len = (v) => (Array.isArray(v) ? v.length : v && Array.isArray(v.rows) ? v.rows.length : v && Array.isArray(v.list) ? v.list.length : 0);
   const sumOf = (vals) => ({ areas: vals.length, rows: vals.reduce((t, v) => t + len(v), 0) });
-  const [lr, train, fwd, live] = await Promise.all(["avmlr:", "avmtrain:", "avmfwd:", "avmlive:"].map(all));
+  const [lr, train, fwd, live, vreps] = await Promise.all(["avmlr:", "avmtrain:", "avmfwd:", "avmlive:", "valrep:"].map(all));
   const q = JSON.parse((await env.USAGE.get(AVM_DBQ)) || "null");
   const model = JSON.parse((await env.USAGE.get("avmnat:model")) || "null");
   const now = new Date().toISOString();
@@ -1704,6 +1990,8 @@ async function avmStats(env, fresh) {
     backtest: JSON.parse((await env.USAGE.get("avmstats:backtest")) || "null"),
     fit: JSON.parse((await env.USAGE.get("avmstats:fit")) || "null"),
     forwardTest: avmForwardStats(live),
+    // Valuation report uploads (5 Dec 2026): counts only, no member data.
+    valReports: { total: vreps.length, autoCredited: vreps.filter((r) => r.status === "approved" && r.auto).length, approved: vreps.filter((r) => r.status === "approved").length, awaitingReview: vreps.filter((r) => r.status === "pending").length, rejected: vreps.filter((r) => ["rejected", "revoked"].includes(r.status)).length, noReward: vreps.filter((r) => ["duplicate", "no_reward"].includes(r.status)).length },
     propertyDataCredits: { today: parseInt((await env.USAGE.get("pdcred:day:" + now.slice(0, 10))) || "0", 10), thisMonth: parseInt((await env.USAGE.get("pdcred:month:" + now.slice(0, 7))) || "0", 10), countedSince: "2026-12-04" },
   };
   await env.USAGE.put("avmstats:cache", JSON.stringify(out), { expirationTtl: 1800 });
@@ -1736,6 +2024,161 @@ async function pdGet(env, path, params) {
   throw new PdError("Valuations are very busy right now. Please try again in a minute.", 503);
 }
 class PdError extends Error { constructor(m, s) { super(m); this.status = s || 500; } }
+
+// ---------------------------------------------------------------------------
+// Monthly rent (Vincent, 5 Dec 2026: "a rental assessment for each property per month with the AVM").
+// Switched on with AVM_RENT=1. Never scraped: rents come from PropertyData only.
+//   1) PropertyData's rent valuation model on this home's details (type, floor area, bedrooms, bathrooms,
+//      age, condition, outdoor space, parking): 1 credit, cached 30 days for the same details.
+//   2) If the home needs work (unmodernised or below average), the same model at average condition gives the
+//      rent after a cosmetic refresh, which goes with the refinance value (GDV): 1 more credit, cached.
+//   3) Nearby long-let asking rents for the same kind of home and bedrooms (/rents, 20 listings): 1 credit,
+//      cached 30 days per postcode sector + type + bedrooms. These set the confidence and are shown as evidence.
+// Confidence compares the model's rent with the asking rents: High when 15+ similar listings agree within 10%
+// and the local spread is tight, Medium within 20% on 8+ listings, otherwise Low.
+// Credit guard: if this month's PropertyData credits have reached RENT_CREDIT_STOP (default 1800 of 2,000),
+// only cached rents are used and new homes get no rent rather than spending the last credits.
+export function rentMonthly(weekly) {
+  const w = Number(weekly);
+  if (!(w > 0)) return null;
+  return Math.round((w * 52) / 12 / 5) * 5;
+}
+export function rentYield(monthly, value) {
+  return monthly > 0 && value > 0 ? ((monthly * 12) / value * 100).toFixed(1) : null;
+}
+function pdSector(pc) { const m = /^([A-Z0-9]{2,4}) ([0-9])/.exec(String(pc || "")); return m ? m[1] + " " + m[2] : String(pc || ""); }
+const RENT_TYPE_NAME = { flat: "flats", terraced_house: "houses", "semi-detached_house": "houses", detached_house: "houses" };
+// Nearby asking rents, kept small: monthly figures, bedrooms, type, distance, days listed, let agreed.
+export function rentListings(d, type) {
+  const ll = (d && d.data && d.data.long_let) || {};
+  const tidy = (a) => { const t = String(a || "").replace(/[<>]/g, "").trim(); const pc = /([A-Z]{1,2}[0-9][0-9A-Z]?\s*[0-9][A-Z]{2})\s*$/i.exec(t); const first = t.split(",")[0].trim(); return (pc && first.toUpperCase() !== pc[1].toUpperCase() ? first + ", " + pc[1].toUpperCase() : t).slice(0, 80); };
+  const seen = new Set();
+  const rows = (Array.isArray(ll.raw_data) ? ll.raw_data : []).map((x) => ({
+    address: tidy(x.address),
+    beds: Number(x.bedrooms) >= 0 ? Number(x.bedrooms) : null,
+    type: avmType(x.type) || null,
+    monthly: rentMonthly(x.price),
+    miles: isFinite(Number(x.distance)) ? Math.round(Number(x.distance) * 100) / 100 : null,
+    days: Number(x.days_on_market) >= 0 ? Number(x.days_on_market) : null,
+    let: Number(x.sstc) === 1,
+  })).filter((x) => { const k = x.address.toUpperCase() + "|" + x.monthly + "|" + x.beds; if (seen.has(k)) return false; seen.add(k); return x.monthly > 100 && x.monthly < 50000; });
+  // Prefer the same type when there are enough of them (houses come back as any house).
+  const same = rows.filter((x) => x.type === type);
+  const use = same.length >= 8 ? same : rows;
+  return { rows: use, sameType: use === same, radius: Number(ll.radius) || null };
+}
+function rentQuantile(xs, p) {
+  const a = xs.slice().sort((x, y) => x - y);
+  if (!a.length) return null;
+  const i = (a.length - 1) * p, lo = Math.floor(i), hi = Math.ceil(i);
+  return a[lo] + (a[hi] - a[lo]) * (i - lo);
+}
+// Vincent (5 Dec 2026): the rent is never higher than the highest asking rent for comparable homes nearby
+// (the same listings used for the confidence check). Needs 3 or more listings.
+export function rentCap(listings) {
+  const rows = ((listings && listings.rows) || []).filter((x) => x.monthly > 0);
+  if (rows.length < 3) return null;
+  const top = rows.reduce((a, b) => (b.monthly > a.monthly ? b : a));
+  return { monthly: top.monthly, address: top.address || null };
+}
+export function rentAssess(modelMonthly, listings) {
+  const rows = (listings && listings.rows) || [];
+  const xs = rows.map((r) => r.monthly);
+  const n = xs.length;
+  const med = rentQuantile(xs, 0.5), q1 = rentQuantile(xs, 0.25), q3 = rentQuantile(xs, 0.75);
+  const reasons = [];
+  if (!(modelMonthly > 0)) return { confidence: null, reasons };
+  if (n < 5) {
+    reasons.push(`Only ${n} similar home${n === 1 ? "" : "s"} to rent nearby to check this against.`);
+    return { confidence: "low", reasons, n, median: med ? Math.round(med / 5) * 5 : null };
+  }
+  const gap = modelMonthly / med - 1, spread = (q3 - q1) / med;
+  const gapTxt = Math.abs(gap) <= 0.03 ? "in line with" : `${Math.round(Math.abs(gap) * 100)}% ${gap > 0 ? "above" : "below"}`;
+  reasons.push(`${n} similar homes to rent nearby ask a middle rent of £${(Math.round(med / 5) * 5).toLocaleString("en-GB")} a month; this estimate is ${gapTxt} that.`);
+  if (spread > 0.35) reasons.push("Asking rents nearby vary a lot, so the right rent depends more on this home's size, condition and position.");
+  let confidence = "low";
+  if (n >= 15 && Math.abs(gap) <= 0.1 && spread <= 0.35) confidence = "high";
+  else if (n >= 8 && Math.abs(gap) <= 0.2) confidence = "medium";
+  if (confidence === "low" && Math.abs(gap) > 0.2) reasons.push("Nearby asking rents are well apart from the estimate, so check the closest listings before you rely on it.");
+  return { confidence, reasons, n, median: Math.round(med / 25) * 25, low: Math.round(q1 / 25) * 25, high: Math.round(q3 / 25) * 25 };
+}
+// "How we got these figures" for the rent (Vincent, 5 Dec 2026: "explain to the users how you arrived at each figure").
+// Never names the data supplier: "local rental data".
+export function rentExplain(out) {
+  const r = out && out.rent;
+  if (!r || !(r.monthly > 0)) return [];
+  const m = (n) => "£" + Math.round(n).toLocaleString("en-GB");
+  const lines = [];
+  const mm = r.modelMonthly || r.monthly, capTxt = r.cap ? `the highest asking rent for a similar home nearby (${m(r.cap.monthly)} a month${r.cap.address ? ", " + r.cap.address : ""})` : "";
+  lines.push(`Monthly rent today ${m(r.monthly)}: from a rent model built on local rental data, run on this home's type, floor area, bedrooms, bathrooms, age, condition, outdoor space and parking. It gives ${m(r.weekly)} a week, which is ${m(mm)} a month (a week's rent x 52 weeks, divided by 12 months).` +
+    (r.cap && mm > r.monthly ? ` That is above ${capTxt}, and we never put the rent above that, so we use ${m(r.monthly)}.` : ""));
+  if (r.refreshedMonthly) lines.push(`Monthly rent after a refresh ${m(r.refreshedMonthly)}: the same model with the home in average condition, as it would be after a cosmetic refresh. Use this rent with the refinance value, as tenants pay more for a refreshed home and a lender will judge the rent on that basis.` +
+    (r.cap && r.modelRefreshed > r.refreshedMonthly ? ` The model gave ${m(r.modelRefreshed)}, above ${capTxt}, so we use ${m(r.refreshedMonthly)}.` : ""));
+  const a = r.asking;
+  if (a && a.n) {
+    const used = r.refreshedMonthly || r.monthly, gap = a.median ? used / a.median - 1 : 0;
+    const cmp = Math.abs(gap) <= 0.03 ? "in line with that" : `${Math.round(Math.abs(gap) * 100)}% ${gap > 0 ? "above" : "below"} that`;
+    lines.push(`Check against the market: ${a.n} ${a.sameType ? "similar " : ""}${a.homes || "homes"}${a.beds ? ` with ${a.beds} bedroom${a.beds === 1 ? "" : "s"}` : ""} to rent${a.radius ? ` within ${a.radius} miles` : " nearby"} ask a middle rent of ${m(a.median)} a month${a.low && a.high ? `, with most between ${m(a.low)} and ${m(a.high)}` : ""}. Our ${r.refreshedMonthly ? "refreshed " : ""}rent is ${cmp}.`.replace(/\s+/g, " "));
+  }
+  if (r.confidence) lines.push({
+    high: "High confidence: plenty of similar homes to rent nearby, their rents agree, and our figure sits within 10% of the middle of them.",
+    medium: "Medium confidence: enough similar homes to rent nearby, and our figure is within 20% of the middle of them, but the evidence is thinner or more mixed.",
+    low: "Low confidence: few similar homes to rent nearby, or their rents are well apart from ours. Look at the closest listings before you rely on it.",
+  }[r.confidence]);
+  if (r.yieldToday && out.saleValue > 0) lines.push(`Gross yield ${r.yieldToday}% on value today: a year's rent (${m(r.monthly * 12)}) divided by value today (${m(out.saleValue)}), before any costs such as letting fees, repairs, insurance or voids.`);
+  if (r.yieldRefinance && out.refinanceValue > 0) { const yr = (r.refreshedMonthly || r.monthly) * 12; lines.push(`Gross yield ${r.yieldRefinance}% on the refinance value: ${r.refreshedMonthly ? "a year's rent after a refresh" : "a year's rent"} (${m(yr)}) divided by the refinance value (${m(out.refinanceValue)}).`); }
+  return lines;
+}
+async function rentCached(env, key, fetcher, allowNew) {
+  const hit = await env.USAGE.get(key);
+  if (hit) { try { return JSON.parse(hit); } catch (e) {} }
+  if (!allowNew) return null;
+  const v = await fetcher();
+  if (v) await env.USAGE.put(key, JSON.stringify(v), { expirationTtl: PD_CACHE_TTL });
+  return v;
+}
+async function rentForProperty(env, pc, p, out) {
+  const stop = parseInt(env.RENT_CREDIT_STOP || "1800", 10);
+  const usedMonth = parseInt((await env.USAGE.get("pdcred:month:" + new Date().toISOString().slice(0, 7))) || "0", 10);
+  const allowNew = !(usedMonth >= stop);
+  const model = async (finish) => {
+    const q = { ...p, finish_quality: finish };
+    return rentCached(env, "pdrentv:" + (await sha(JSON.stringify(q))), async () => {
+      const d = await pdGet(env, "valuation-rent", q);
+      const w = Math.round(Number((d.result || {}).estimate) || 0);
+      return w > 0 ? { weekly: w } : null;
+    }, allowNew);
+  };
+  const now = await model(p.finish_quality);
+  if (!now) return allowNew ? null : { unavailable: true };
+  const needsWork = p.finish_quality === "unmodernised" || p.finish_quality === "below_average";
+  const after = needsWork ? await model("average").catch(() => null) : now;
+  const beds = Math.max(0, Math.min(5, Number(p.bedrooms) || 0));
+  const lt = p.property_type === "flat" ? "flat" : "house";
+  let raw = null;
+  try {
+    raw = await rentCached(env, `pdrents:${pdSector(pc)}:${lt}:${beds}`, async () => {
+      const d = await pdGet(env, "rents", { postcode: pc, type: lt, bedrooms: beds, points: 20 });
+      return { data: { long_let: (d.data || {}).long_let || {} } };
+    }, allowNew);
+  } catch (e) { console.error("rents failed", e && e.message); }
+  const listings = rentListings(raw, p.property_type);
+  const cap = rentCap(listings);
+  const modelMonthly = rentMonthly(now.weekly), modelRefreshed = after && after.weekly ? rentMonthly(after.weekly) : null;
+  const monthly = cap ? Math.min(modelMonthly, cap.monthly) : modelMonthly;
+  const refreshed = modelRefreshed && cap ? Math.min(modelRefreshed, cap.monthly) : modelRefreshed;
+  const a = rentAssess(refreshed && needsWork ? refreshed : monthly, listings);
+  return {
+    monthly, weekly: now.weekly, modelMonthly, modelRefreshed: needsWork ? modelRefreshed : null,
+    cap: cap && (modelMonthly > cap.monthly || (needsWork && modelRefreshed > cap.monthly)) ? cap : null,
+    refreshedMonthly: needsWork && refreshed ? refreshed : null,
+    confidence: a.confidence, reasons: a.reasons,
+    yieldToday: rentYield(monthly, out.saleValue),
+    yieldRefinance: rentYield(refreshed || monthly, out.refinanceValue),
+    asking: listings.rows.length ? { n: a.n, median: a.median || null, low: a.low || null, high: a.high || null, radius: listings.radius, homes: RENT_TYPE_NAME[p.property_type] || "homes", sameType: listings.sameType, beds } : null,
+    listings: listings.rows.slice().sort((x, y) => (x.miles ?? 9) - (y.miles ?? 9)).slice(0, 8),
+  };
+}
 
 // Area trend for a postcode district, cached for 30 days (1 credit when not cached).
 async function pdGrowth(env, district, fetchIfMissing) {
@@ -1903,7 +2346,7 @@ async function epcForAddress(env, pc, address) {
       await env.USAGE.put(ck, JSON.stringify(facts), { expirationTtl: PD_CACHE_TTL * 12 });
     } catch (e) { return null; }
   }
-  return facts && facts.floorAreaSqft ? { sqft: facts.floorAreaSqft, date: h.date, cert: h.cert } : null;
+  return facts && facts.floorAreaSqft ? { sqft: facts.floorAreaSqft, date: h.date, cert: h.cert, rooms: facts.rooms || null } : null;
 }
 // One comparable's facts for the side-by-side (4 Dec 2026, Vincent): its energy certificate (size, era, form, rooms,
 // rating) and its own Land Registry sale history. Free open data, cached (postcode list 30 days, certificate 1 year).
@@ -2001,6 +2444,13 @@ async function handlePd(request, env, url, cors, ctx, testId) {
   const pool = who.pool || id; // team seats count against the account owner's allowance
   try {
     if (url.pathname === "/pd/saved") return savedRoute(request, env, url, cors, id);
+    if (url.pathname === "/pd/valreport") return valrepRoute(request, env, url, cors, id);
+    if (request.method === "POST" && url.pathname === "/pd/issues-read") return issuesReadRoute(request, env, cors, id);
+    if (request.method === "GET" && url.pathname === "/pd/issues") {
+      // The issue list with cost ranges for this home's size and type, for the form (5 Dec 2026).
+      const sqft = Math.round(Number(url.searchParams.get("sqft"))) || ISSUE_BASE_SQFT, type = String(url.searchParams.get("type") || "");
+      return json({ on: env.AVM_ISSUES === "1", read: env.ISSUES_READ === "1", issues: issueList(sqft, type) }, 200, cors);
+    }
     if (request.method === "GET" && url.pathname === "/pd/status") {
       const month = pdMonth();
       const limit = await pdLimit(env, pool);
@@ -2276,7 +2726,9 @@ async function handlePd(request, env, url, cors, ctx, testId) {
           let neighbourSqft = null;
           try { epc = await epcForAddress(env, pc, address); } catch (e) {}
           if (!epc && address && p.property_type !== "flat") { try { neighbourSqft = await epcNeighbourSqft(env, pc, address); } catch (e) {} }
-          const a = await avmForProperty(env, pc, { ...p, ...extra, areaTrusted: !!epc, neighbourSqft }, v.estimate, address, askingPrice);
+          // Habitable rooms for rooms matching: the home's own certificate, else bedrooms + reception rooms from the form.
+          const rooms = epc && epc.rooms > 0 ? epc.rooms : p.receptions > 0 && p.bedrooms > 0 ? p.bedrooms + p.receptions : null;
+          const a = await avmForProperty(env, pc, { ...p, ...extra, areaTrusted: !!epc, neighbourSqft, habitableRooms: rooms }, v.estimate, address, askingPrice);
           if (a) a.reasons = [...(a.reasons || []), ...epcAreaNotes(epc, p.internal_area)].slice(0, 5);
           out.floorArea = { used: p.internal_area, epc: epc ? epc.sqft : null, epcDate: epc ? epc.date : null, neighbours: neighbourSqft };
           out.avm = a;
@@ -2303,11 +2755,23 @@ async function handlePd(request, env, url, cors, ctx, testId) {
         if (!tenure) { tenure = p.property_type === "flat" ? "leasehold" : "freehold"; tenureSource = "typical"; }
         applyTenure(out, { tenure, tenureSource, leaseYears: int(b.leaseYears, 1, 999), groundRent: int(b.groundRent, 0, 100000), endTerrace: b.endTerrace === true || b.endTerrace === "1" || b.builtForm === "end", type: p.property_type });
       } catch (e) { console.error("tenure failed", e && e.message); }
+      // Property issues (5 Dec 2026), after the lease so its extension cost joins the total. Off until AVM_ISSUES=1.
+      if (env.AVM_ISSUES === "1") {
+        try {
+          const iss = parseIssues(b.issues, p.property_type);
+          // Comparables in the same situation (AVM_ISSUE_COMPS=1; always for the test runner, to preview it).
+          const shares = iss.length && (env.AVM_ISSUE_COMPS === "1" || id === "avmtest-runner") && !(id === "avmtest-runner" && b.noCompShares) ? await issueCompShares(env, out, iss) : null;
+          applyIssues(out, iss, { shares });
+        } catch (e) { console.error("issues failed", e && e.message); }
+      }
       avmGdvFloor(out);
+      if (b.receptions !== undefined && b.receptions !== null && b.receptions !== "") { const rc = int(b.receptions, 0, 20); if (rc !== null) out.receptions = rc; }
       if (env.AVM_LENDER === "1") { try { out.lenderValue = avmLenderValue(out); } catch (e) {} }
+      if (env.AVM_RENT === "1") { try { const rent = await rentForProperty(env, pc, p, out); if (rent) out.rent = rent; } catch (e) { console.error("rent failed", e && e.message); } }
       let photoSurvey = null;
       if (lr) { out.photoRead = { finish: lr.finish, minutesAgo: Math.round((Date.now() - lr.at) / 60000) }; photoSurvey = { modelCond: lr.modelCond ?? null, surveyCond: lr.surveyCond ?? null, source: lr.surveySource || null, rooms: lr.rooms || null, check: photoCrossCheck(out.saleValue, out.refinanceValue, lr.cosmetic, lr.contingency ?? 0.1) }; }
       if (env.AVM_EXPLAIN === "1") { try { out.explain = avmExplain(out); } catch (e) {} }
+      if (out.rent && out.rent.monthly) { try { out.rent.explain = rentExplain(out); if (out.explain && Array.isArray(out.explain.lines)) out.explain.lines.push(...out.rent.explain); } catch (e) {} }
       // Downloadable PDF report with the comparable sales, also emailed to the member (REPORT_EMAIL).
       if (id !== "avmtest-runner") try { out.report = await reportForValuation(env, ctx, url.origin, id, cacheKey, out); } catch (e) { console.error("report failed", e && e.message); }
       // Saved Properties (4 Dec 2026): every valuation is kept on the member's list with its report.
@@ -2442,7 +2906,7 @@ export function avmComparables(sold, subject, asOf, growthRate) {
     const t = avmType(r.type);
     if (!t || (t === "flat") !== isFlat) continue; // never mix flats and houses
     const idx = Math.pow(1 + (growthRate || 0), months / 12);
-    base.push({ price, sqf, months, t, miles: avmMiles(r.distance), psf: (price * idx) / sqf, date: r.date, address: r.address, bedrooms: r.bedrooms, era: r.era ?? null, form: r.form ?? null });
+    base.push({ price, sqf, months, t, miles: avmMiles(r.distance), psf: (price * idx) / sqf, date: r.date, address: r.address, bedrooms: r.bedrooms, era: r.era ?? null, form: r.form ?? null, tenure: r.tenure ?? null, epcx: r.epcx, rooms: Number(r.rooms) > 0 ? Number(r.rooms) : null });
   }
   const pick = (sameTypeOnly, sizeLo, sizeHi) => base.filter((c) => (!sameTypeOnly || c.t === type) && c.sqf >= subject.sqft * sizeLo && c.sqf <= subject.sqft * sizeHi);
   let comps = pick(true, 0.6, 1.6);
@@ -2476,6 +2940,36 @@ export function avmRecentGrowth(area) {
   const r = Number(pts[pts.length - 1].value) / Number(pts[pts.length - 2].value) - 1;
   return Math.max(-0.15, Math.min(0.15, r));
 }
+// Local market for the report (5 Dec 2026, Vincent: "comparables, local market trend"): the area's average price by
+// year (PropertyData /growth for the district), the average sold price of similar homes nearby by year (same type,
+// and floor area within 35% when that leaves 3+ sales a year), sales of similar homes in the last 12 months and the
+// home's own last sale. Pure: sold rows as used by the AVM ({price, date, type, sqf}).
+export function avmMarketSummary(o) {
+  const asOf = o.asOf ? new Date(o.asOf) : new Date();
+  const type = o.type || "";
+  const sqft = Number(o.sqft) || 0;
+  const rows = (o.sold || []).filter((r) => Number(r.price) > 0 && r.date && avmType(r.type) === type);
+  const similar = sqft > 0 ? rows.filter((r) => Number(r.sqf) > 0 && Math.abs(Number(r.sqf) / sqft - 1) <= 0.35) : [];
+  const med = (xs) => { const v = xs.slice().sort((a, b) => a - b); if (!v.length) return null; const m = Math.floor(v.length / 2); return v.length % 2 ? v[m] : (v[m - 1] + v[m]) / 2; };
+  const y1 = asOf.getFullYear();
+  const byYear = (set) => { const out = []; for (let y = y1 - 5; y <= y1; y++) { const ps = set.filter((r) => Number(String(r.date).slice(0, 4)) === y).map((r) => Number(r.price)); out.push({ year: y, median: ps.length >= 3 ? Math.round(med(ps) / 1000) * 1000 : null, n: ps.length }); } return out; };
+  let years = byYear(similar), sizeMatched = true;
+  if (years.filter((x) => x.median).length < 3) { years = byYear(rows); sizeMatched = false; }
+  const cut = asOf.getTime() - 365 * 864e5;
+  const recent = (sizeMatched ? similar : rows).filter((r) => new Date(r.date).getTime() >= cut);
+  const pts = ((o.area && o.area.points) || []).filter((x) => Number(x.value) > 0).slice(-6).map((x) => ({ label: String(x.label), value: Math.round(Number(x.value)) }));
+  const ch = (a, b) => (a > 0 && b > 0 ? Math.round((b / a - 1) * 1000) / 1000 : null);
+  const ls = o.lastSale && Number(o.lastSale.price) > 0 ? { price: Number(o.lastSale.price), date: String(o.lastSale.date || "").slice(0, 10) } : null;
+  return {
+    district: (o.area && o.area.district) || null, areaPoints: pts,
+    change12m: pts.length >= 2 ? ch(pts[pts.length - 2].value, pts[pts.length - 1].value) : null,
+    change5y: pts.length >= 6 ? ch(pts[pts.length - 6].value, pts[pts.length - 1].value) : null,
+    typeYears: years, sizeMatched,
+    sales12m: recent.length, median12m: recent.length >= 3 ? Math.round(med(recent.map((r) => Number(r.price))) / 1000) * 1000 : null,
+    lastSale: ls,
+  };
+}
+
 export function avmResaleMarket(o) {
   const subject = o.subject || {};
   const like = (type, sqf) => avmType(type) === subject.type && (!(Number(sqf) > 0) || !(subject.sqft > 0) || Math.abs(Number(sqf) / subject.sqft - 1) <= 0.35);
@@ -2763,6 +3257,13 @@ export function avmValueV2(input) {
     c.w = recency * dist * size * (c.t === subject.type ? 1 : 0.5) * sameStreet * samePc;
     // Test only (4 Dec 2026): build era and form from energy certificates (input.eraWeight, back-test ?eraw=).
     if (input.eraWeight > 0 && avmSameBuild(c, s0) === false) c.w *= input.eraWeight;
+    // Rooms matching (5 Dec 2026, Vincent approved building it): a comparable with a different number of habitable
+    // rooms (energy certificate) counts for less, by roomsWeight per room of difference. Back-test 11,274 sales in
+    // 25 areas: about +0.5 points within 10% in all 5 groups of areas. Off unless roomsWeight is set.
+    if (input.roomsWeight > 0 && input.roomsWeight < 1 && s0.rooms > 0 && c.rooms > 0 && c.rooms !== s0.rooms) c.w *= Math.pow(input.roomsWeight, Math.min(4, Math.abs(c.rooms - s0.rooms)));
+    // Test only (4 Dec 2026, offline back-tests of valuer steps): a function may reweight a comparable (c.w) or
+    // adjust its price to the subject (c.adj, e.g. for condition or tenure). Never set by live valuations.
+    if (typeof input.compAdjust === "function") { input.compAdjust(c, s0); if (c.adj > 0) c.v *= c.adj; }
   }
   const cal = input.calibration > 0 ? input.calibration : AVM_V2_CALIBRATION;
   // Test only (4 Dec 2026, ?trim=): drop comparables whose price per sq ft is far from the weighted median
@@ -2782,7 +3283,7 @@ export function avmValueV2(input) {
   const likeSet = beds && like.filter((c) => c.bedsMatch).length >= 4 ? like.filter((c) => c.bedsMatch) : like;
   let priceValue = null;
   if (likeSet.length >= 4) {
-    const items = likeSet.map((c) => ({ v: c.price * Math.pow(1 + (growthRate || 0), c.months / 12), w: c.w }));
+    const items = likeSet.map((c) => ({ v: c.price * (c.adj > 0 ? c.adj : 1) * Math.pow(1 + (growthRate || 0), c.months / 12), w: c.w }));
     priceValue = avmWeightedQuantile(items, 0.5) * cal;
   }
 
@@ -2935,10 +3436,21 @@ export function avmJoinLrEpc(sales, epcHomes) {
 }
 
 // Merge our rows with PropertyData's, keeping PropertyData's copy of a sale both have (it has distance and bedrooms).
+// The same sale is one key whichever source it came from (5 Dec 2026): PropertyData adds the locality
+// ("2, Daubeney Gate, Shenley Church End, MK5 6EH") where Land Registry doesn't ("2, Daubeney Gate, MK5 6EH"), so the old
+// first-14-letters key kept both and every such sale counted twice. Key = date, price, postcode and the house/flat numbers.
+export function avmSameSaleKey(r) {
+  const a = String((r && r.address) || "").toUpperCase();
+  const pcm = a.match(/([A-Z]{1,2}\d[A-Z\d]?)\s*(\d[A-Z]{2})\s*$/);
+  const pc = pcm ? pcm[1] + pcm[2] : String((r && r.postcode) || "").toUpperCase().replace(/\s+/g, "");
+  const nums = (pcm ? a.slice(0, pcm.index) : a).match(/\d+[A-Z]?\b/g);
+  const id = pc && nums ? pc + "#" + nums.join(".") : a.replace(/[^A-Z0-9]/g, "").slice(0, 14);
+  return id + "|" + String((r && r.date) || "").slice(0, 10) + "|" + Math.round(Number(r && r.price) || 0);
+}
 export function avmMergeSold(pdRows, lrRows) {
-  const key = (r) => String(r.address || "").toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 14) + "|" + String(r.date).slice(0, 10) + "|" + Math.round(Number(r.price));
-  const seen = new Set((pdRows || []).map(key));
-  return [...(pdRows || []), ...(lrRows || []).filter((r) => !seen.has(key(r)))];
+  const seen = new Set(), out = [];
+  for (const r of [...(pdRows || []), ...(lrRows || [])]) { const k = avmSameSaleKey(r); if (seen.has(k)) continue; seen.add(k); out.push(r); }
+  return out;
 }
 
 const EPC_STEP = 45; // about 15 KV writes per area in total (one per step)
@@ -3040,6 +3552,7 @@ SELECT ?pc ?paon ?saon ?street ?amount ?date ?ptype ?cat WHERE {
   }
   const rows = avmJoinLrEpc(st.sales, st.homes);
   await env.USAGE.put("avmlr:" + pcKey, JSON.stringify(rows), { expirationTtl: PD_CACHE_TTL });
+  await env.USAGE.delete("avmrooms:ok:" + pcKey).catch(() => {}); // rebuilt rows have no room counts yet
   return { done: true, sales: st.sales.length, rows: rows.length, homes: st.homes.length, log: st.log.slice(-5) };
 }
 async function avmSoldPlus(env, pc, useLr) {
@@ -3103,7 +3616,7 @@ export function avmBacktest(sold, area, opts = {}) {
         const prev = sold.filter((r) => r !== t && avmSaleKey(r.address) === key && String(r.date) < String(t.date) && Number(r.price) > 20000).sort((a, b) => String(b.date).localeCompare(String(a.date)))[0];
         if (prev) lastSale = { price: Number(prev.price), date: prev.date };
       }
-      const w = avmValueV2({ subject: { type: avmType(t.type), sqft: Number(t.sqf), bedrooms: Number(t.bedrooms) || null, address: t.address, exclude: t.address, era: t.era ?? null, form: t.form ?? null, areaTrusted: !!opts.areaTrusted }, sold: soldT, lastSale, eraWeight: opts.eraWeight, trimPsf: opts.trimPsf, sizeBeta: opts.sizeBeta, asOf: t.date, growthRate, subjectMiles: subjMiles, calibration: opts.calibration, distScale: opts.distScale, streetBonus: opts.streetBonus, postcodeBonus: opts.postcodeBonus, streetWeight: opts.streetWeight, streetMonths: opts.streetMonths, streetStrongWeight: opts.streetStrongWeight, streetStrongGap: opts.streetStrongGap, streetStrongN: opts.streetStrongN, tierMin: opts.tierMin, maxMonths: opts.maxMonths, recencyV2: opts.recencyV2 });
+      const w = avmValueV2({ subject: { type: avmType(t.type), sqft: Number(t.sqf), bedrooms: Number(t.bedrooms) || null, address: t.address, exclude: t.address, era: t.era ?? null, form: t.form ?? null, tenure: t.tenure ?? null, epcx: t.epcx, rooms: Number(t.rooms) > 0 ? Number(t.rooms) : null, areaTrusted: !!opts.areaTrusted }, sold: soldT, lastSale, eraWeight: opts.eraWeight, roomsWeight: opts.roomsWeight, compAdjust: opts.compAdjust, trimPsf: opts.trimPsf, sizeBeta: opts.sizeBeta, asOf: t.date, growthRate, subjectMiles: subjMiles, calibration: (opts.calByType && opts.calByType[avmType(t.type)]) || opts.calibration, distScale: opts.distScale, streetBonus: opts.streetBonus, postcodeBonus: opts.postcodeBonus, streetWeight: opts.streetWeight, streetMonths: opts.streetMonths, streetStrongWeight: opts.streetStrongWeight, streetStrongGap: opts.streetStrongGap, streetStrongN: opts.streetStrongN, tierMin: opts.tierMin, maxMonths: opts.maxMonths, recencyV2: opts.recencyV2 });
       if (!w.ok) { rows.push({ date: t.date, type: avmType(t.type), price: Number(t.price), skipped: w.reason }); continue; }
       // The confidence label members would see comes from the v1 spread (avmApplyV2 keeps it).
       const v1 = avmValue({ subject: { type: avmType(t.type), sqft: Number(t.sqf), exclude: t.address }, sold, asOf: t.date, growthRate, condition: 3, maxMonths: opts.maxMonths, recency: opts.recency, dist: opts.dist });
@@ -3299,6 +3812,192 @@ async function avmForwardKeep(env, pc, raw) {
   const next = avmForwardMerge(JSON.parse(await env.USAGE.get(key) || "null"), raw, new Date().toISOString().slice(0, 10));
   if (next) await env.USAGE.put(key, JSON.stringify(next), { expirationTtl: 60 * 60 * 24 * 400 });
 }
+// Learning loop (Vincent, 5 Dec 2026): tracked sold STC listings are matched to their Land Registry sale, so the
+// weekly retune can score the model on real asking -> sold pairs. A listing is checked from 6 weeks after it was seen
+// under offer, then weekly for up to 13 months. Match: same postcode, Land Registry type agrees, sold on or after the
+// day it was seen (less 14 days), price between 70% and 110% of the asking price, and no second sale that close.
+const LR_TYPE_OF = { flat: "Flat", terraced_house: "Terraced", "semi-detached_house": "Semi-detached", detached_house: "Detached" };
+export function avmPairMatch(rec, sales) {
+  const pc = avmPostcodeOf(rec.address);
+  const want = LR_TYPE_OF[avmType(rec.type)] || null;
+  const from = new Date(Date.parse(rec.at) - 14 * 864e5).toISOString().slice(0, 10);
+  const ask = Number(rec.price);
+  const street = avmStreetKey(rec.address);
+  const hits = (sales || []).filter((t) => t.cat !== "B" && t.postcode === pc && t.date >= from && (!want || !t.type || t.type === want)
+    && t.price >= ask * 0.7 && t.price <= ask * 1.1 && (!street || !t.street || avmStreetKey(t.street) === street || t.street.toLowerCase().includes(street)));
+  if (!hits.length) return null;
+  hits.sort((a, b) => Math.abs(a.price - ask) - Math.abs(b.price - ask));
+  if (hits.length > 1 && Math.abs(hits[1].price - ask) - Math.abs(hits[0].price - ask) < ask * 0.03) return { ambiguous: hits.length };
+  const h = hits[0];
+  return { soldPrice: h.price, soldDate: h.date, paon: h.paon || null, saon: h.saon || null, gap: Math.round((h.price / ask - 1) * 1000) / 1000 };
+}
+async function lrSalesSince(postcodes, since) {
+  const list = [...new Set(postcodes)].filter(Boolean).map((p) => `"${p}"`).join(" ");
+  if (!list) return [];
+  const q = `PREFIX lrppi: <http://landregistry.data.gov.uk/def/ppi/>
+PREFIX lrcommon: <http://landregistry.data.gov.uk/def/common/>
+PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+SELECT ?pc ?paon ?saon ?street ?amount ?date ?ptype ?cat WHERE {
+  VALUES ?pc { ${list} }
+  ?addr lrcommon:postcode ?pc .
+  ?tx lrppi:propertyAddress ?addr ; lrppi:pricePaid ?amount ; lrppi:transactionDate ?date ; lrppi:propertyType ?ptype .
+  FILTER (?date >= "${since}"^^xsd:date)
+  OPTIONAL { ?tx lrppi:transactionCategory ?cat }
+  OPTIONAL { ?addr lrcommon:paon ?paon } OPTIONAL { ?addr lrcommon:saon ?saon } OPTIONAL { ?addr lrcommon:street ?street }
+}`;
+  const r = await fetch("https://landregistry.data.gov.uk/landregistry/query", { method: "POST", headers: { Accept: "application/sparql-results+json", "Content-Type": "application/x-www-form-urlencoded" }, body: "query=" + encodeURIComponent(q) });
+  if (!r.ok) throw new Error("land registry " + r.status);
+  const d = await r.json();
+  return lrParseBindings(d.results && d.results.bindings);
+}
+// One pass a day: up to AVM_PAIR_DAILY listings (default 60) due a check, a few postcodes per query.
+async function avmPairCron(env) {
+  const day = new Date().toISOString().slice(0, 10);
+  if ((await env.USAGE.get("avmpair:day")) === day) return;
+  await env.USAGE.put("avmpair:day", day, { expirationTtl: 3 * 86400 });
+  let budget = parseInt(env.AVM_PAIR_DAILY || "60", 10);
+  const now = Date.now();
+  let cursor;
+  do {
+    const page = await env.USAGE.list({ prefix: "avmfwd:", cursor, limit: 1000 });
+    for (const k of page.keys) {
+      if (budget <= 0) return;
+      const area = k.name.slice(7);
+      const fwd = JSON.parse(await env.USAGE.get(k.name) || "null");
+      if (!fwd || !fwd.list) continue;
+      const st = JSON.parse(await env.USAGE.get("avmpair:" + area) || "null") || { checked: {}, pairs: [] };
+      const done = new Set(st.pairs.map((x) => x.id));
+      const due = fwd.list.filter((r) => !done.has(r.id) && now - Date.parse(r.at) >= 42 * 864e5 && now - Date.parse(r.at) <= 400 * 864e5
+        && !(st.checked[r.id] && now - Date.parse(st.checked[r.id]) < 7 * 864e5) && avmPostcodeOf(r.address)).slice(0, budget);
+      if (!due.length) continue;
+      budget -= due.length;
+      const since = due.reduce((m, r) => (r.at < m ? r.at : m), due[0].at);
+      let sales = [];
+      try {
+        for (let i = 0; i < due.length; i += 20) sales.push(...await lrSalesSince(due.slice(i, i + 20).map((r) => avmPostcodeOf(r.address)), new Date(Date.parse(since) - 14 * 864e5).toISOString().slice(0, 10)));
+      } catch (e) { console.error("pair lr failed", area, e && e.message); return; }
+      for (const r of due) {
+        st.checked[r.id] = day;
+        const m = avmPairMatch(r, sales);
+        if (m && m.soldPrice) st.pairs.push({ id: r.id, at: r.at, address: r.address, asking: r.price, type: r.type, sqf: r.sqf, beds: r.beds, dom: r.dom, ...m });
+      }
+      await env.USAGE.put("avmpair:" + area, JSON.stringify(st), { expirationTtl: 60 * 60 * 24 * 800 });
+    }
+    cursor = page.list_complete ? null : page.cursor;
+  } while (cursor);
+}
+// Wider daily tracking (needs Vincent's OK on credits): AVM_TRACK_DAILY built areas a day, in rotation, refresh their
+// asking prices (1 PropertyData credit each, cached a week), which adds new sold STC listings to the forward test.
+async function avmTrackCron(env) {
+  const n = parseInt(env.AVM_TRACK_DAILY || "0", 10);
+  if (!(n > 0)) return;
+  const day = new Date().toISOString().slice(0, 10);
+  const cur = JSON.parse(await env.USAGE.get("avmtrack:cur") || "null") || { i: 0, day: "" };
+  if (cur.day === day) return;
+  const areas = [];
+  let cursor;
+  do { const page = await env.USAGE.list({ prefix: "avmlr:", cursor, limit: 1000 }); areas.push(...page.keys.map((k) => k.name.slice(6))); cursor = page.list_complete ? null : page.cursor; } while (cursor);
+  if (!areas.length) return;
+  const pick = [];
+  for (let j = 0; j < Math.min(n, areas.length); j++) pick.push(areas[(cur.i + j) % areas.length]);
+  await env.USAGE.put("avmtrack:cur", JSON.stringify({ i: (cur.i + pick.length) % areas.length, day }));
+  for (const a of pick) { const pc = pdPostcode(a.slice(0, -3) + " " + a.slice(-3)); if (pc) { try { await avmAsking(env, pc); } catch (e) {} } }
+}
+// Rooms backfill (5 Dec 2026, Vincent approved rooms matching): adds each sale's habitable room count from its
+// newest energy certificate to our sales database (avmlr:<pc> rows get rooms), one area at a time, a budget of
+// AVM_ROOMS_STEPS look-ups (default 150) per cron run. Switched on with AVM_ROOMS_DB=1. Free open data.
+// avmrooms:st:<pc> holds progress; avmrooms:ok:<pc> marks a finished area (removed when the area is rebuilt).
+export function avmRoomsApply(rows, roomsByAddr) {
+  let n = 0;
+  const out = (rows || []).map((r) => { const k = avmSaleKey(r.address); const v = roomsByAddr[k]; if (v > 0) n++; return { ...r, rooms: v > 0 ? v : null }; });
+  return { rows: out, withRooms: n };
+}
+async function avmRoomsCron(env) {
+  if (env.AVM_ROOMS_DB !== "1") return null;
+  let budget = parseInt(env.AVM_ROOMS_STEPS || "150", 10) || 150;
+  const list = async (prefix) => { const out = []; let cursor; do { const page = await env.USAGE.list({ prefix, cursor, limit: 1000 }); out.push(...page.keys.map((k) => k.name.slice(prefix.length))); cursor = page.list_complete ? null : page.cursor; } while (cursor); return out; };
+  const done = new Set(await list("avmrooms:ok:"));
+  const busy = await list("avmrooms:st:");
+  const todo = (await list("avmlr:")).filter((a) => !done.has(a));
+  const key = busy.find((a) => todo.includes(a)) || todo[0];
+  if (!key) return { idle: true, done: done.size };
+  const token = env.EPC_API_TOKEN || env.EPC_API_KEY;
+  if (!token) return null;
+  const auth = { Accept: "application/json", Authorization: "Bearer " + token };
+  const rows = JSON.parse(await env.USAGE.get("avmlr:" + key) || "[]");
+  let st = JSON.parse(await env.USAGE.get("avmrooms:st:" + key) || "null");
+  if (!st) st = { pcs: [...new Set(rows.map((r) => avmPostcodeOf(r.address)).filter(Boolean))], certOf: {}, rooms: {}, failed: 0 };
+  // 1) postcode lists (shared cache with the comparable look-ups), matching each sale to its certificate
+  while (st.pcs.length && budget > 0) {
+    const batch = st.pcs.splice(0, Math.min(10, budget));
+    budget -= batch.length;
+    await Promise.all(batch.map(async (pc) => {
+      const lk = "epcaddr1:" + pc.replace(" ", "");
+      let homes = JSON.parse(await env.USAGE.get(lk) || "null");
+      if (!homes) {
+        try {
+          const res = await fetch(`${EPC_BASE}/api/domestic/search?postcode=${encodeURIComponent(pc)}&page_size=500`, { headers: auth });
+          if (!res.ok) { st.failed++; return; }
+          homes = (((await res.json()) || {}).data || []).filter((r) => r.certificateNumber).map((r) => ({
+            address: [r.addressLine1, r.addressLine2, r.addressLine3, r.addressLine4].filter(Boolean).join(", ").trim().slice(0, 120),
+            cert: String(r.certificateNumber), date: String(r.registrationDate || "").slice(0, 10) }));
+          await env.USAGE.put(lk, JSON.stringify(homes), { expirationTtl: PD_CACHE_TTL });
+        } catch (e) { st.failed++; return; }
+      }
+      for (const r of rows) if (avmPostcodeOf(r.address) === pc) { const h = epcMatchComp(homes, r.address); if (h) st.certOf[avmSaleKey(r.address)] = h.cert; }
+    }));
+  }
+  // 2) certificates (room count only)
+  const need = [...new Set(Object.values(st.certOf))].filter((c) => !(c in st.rooms));
+  for (let i = 0; i < need.length && budget > 0; i += 20) {
+    const batch = need.slice(i, i + Math.min(20, budget));
+    budget -= batch.length;
+    await Promise.all(batch.map(async (cert) => {
+      try {
+        const cached = JSON.parse(await env.USAGE.get("pdcert2:" + cert) || "null");
+        if (cached && "rooms" in cached) { st.rooms[cert] = cached.rooms || 0; return; }
+        const res = await fetch(`${EPC_BASE}/api/certificate?certificate_number=${encodeURIComponent(cert)}`, { headers: auth });
+        const doc = res.ok ? ((await res.json()) || {}).data : null;
+        st.rooms[cert] = doc ? (epcFacts(doc).rooms || 0) : 0;
+        if (!doc) st.failed++;
+      } catch (e) { st.rooms[cert] = 0; st.failed++; }
+    }));
+  }
+  const left = st.pcs.length + [...new Set(Object.values(st.certOf))].filter((c) => !(c in st.rooms)).length;
+  if (left) { await env.USAGE.put("avmrooms:st:" + key, JSON.stringify(st), { expirationTtl: 7 * 86400 }); return { area: key, left }; }
+  // 3) write the room counts into the sales rows (re-read in case the area was rebuilt meanwhile)
+  const fresh = JSON.parse(await env.USAGE.get("avmlr:" + key) || "[]");
+  const byAddr = Object.fromEntries(Object.entries(st.certOf).map(([k, c]) => [k, st.rooms[c] || 0]));
+  const { rows: out, withRooms } = avmRoomsApply(fresh, byAddr);
+  // Keep the area's own expiry, so the monthly rebuild with new sales still happens on time.
+  let exp = null;
+  try { const k = (await env.USAGE.list({ prefix: "avmlr:" + key, limit: 5 })).keys.find((x) => x.name === "avmlr:" + key); exp = k && k.expiration; } catch (e) {}
+  const opts = exp && exp * 1000 > Date.now() + 3600e3 ? { expiration: exp } : { expirationTtl: PD_CACHE_TTL };
+  if (out.length) await env.USAGE.put("avmlr:" + key, JSON.stringify(out), opts);
+  await env.USAGE.put("avmrooms:ok:" + key, JSON.stringify({ at: new Date().toISOString(), rows: out.length, withRooms, failed: st.failed }), { expirationTtl: PD_CACHE_TTL });
+  await env.USAGE.delete("avmrooms:st:" + key);
+  return { area: key, done: true, rows: out.length, withRooms };
+}
+// Asking -> sold gaps from the matched pairs, overall and by type (for the 9 AM report and the weekly retune).
+const AVM_TUNE_KEYS = ["sizeBeta", "maxMonths", "trimPsf", "recencyV2", "calibration", "streetWeight", "distScale", "roomsWeight", "calByType"];
+export function avmTuning(env) {
+  const base = env.AVM_RETUNE === "1" ? { sizeBeta: 0.6, maxMonths: 60, trimPsf: 0.5, recencyV2: 24, calibration: 0.97, streetWeight: 0.15, distScale: 0.05 } : {};
+  let t = {};
+  try { t = env.AVM_TUNE ? JSON.parse(env.AVM_TUNE) : {}; } catch (e) { t = {}; }
+  const out = { ...base };
+  for (const k of AVM_TUNE_KEYS) {
+    if (k === "calByType") { if (t.calByType && typeof t.calByType === "object") out.calByType = Object.fromEntries(Object.entries(t.calByType).filter(([, v]) => v >= 0.85 && v <= 1.15)); continue; }
+    const v = Number(t[k]);
+    if (t[k] !== undefined && isFinite(v) && v > 0) out[k] = v;
+  }
+  return out;
+}
+export function avmPairStats(pairs) {
+  const med = (xs) => { const a = [...xs].sort((x, y) => x - y); return a.length ? Math.round(a[Math.floor(a.length / 2)] * 1000) / 1000 : null; };
+  const by = (f) => { const g = {}; for (const p of pairs) (g[f(p)] ||= []).push(p.gap); return Object.fromEntries(Object.entries(g).map(([k, v]) => [k, { n: v.length, medianGap: med(v) }])); };
+  return { n: pairs.length, medianGap: med(pairs.map((p) => p.gap)), byType: by((p) => avmType(p.type) || "unknown"), byDom: by((p) => (p.dom == null ? "unknown" : p.dom <= 30 ? "0-30" : p.dom <= 90 ? "31-90" : "91+")) };
+}
+
 async function avmAsking(env, pc) {
   // avmask3 keeps the address, price and bedrooms too (to find the member's own home on the market)
   // and lasts 7 days, so a listing is at most a week old: about 1 credit per valued area per week.
@@ -3453,6 +4152,378 @@ export function applyTenure(out, t) {
   out.tenure.notes = notes;
   return out;
 }
+// ---------------------------------------------------------------------------
+// Property issues (Vincent, 5 Dec 2026): members tell us what is wrong with the home (or we read it from a
+// survey or the seller's documents and they tick it). Value today comes down by the cost to put each issue
+// right plus, for a few issues, a buyer or lender discount while unfixed. Refinance and resale values assume
+// the issues are fixed, less a small lasting discount for the few that lenders still mark down after repair.
+// Short lease stays in applyTenure; its extension cost joins the total cost to put right.
+// Costs: published UK guides (mostly Checkatrade), including VAT, for a typical 3-bed house of about 950 sq ft,
+// scaled by floor area. Figures marked "assumption" are our own starting points, tuned as real outcomes arrive.
+// "refurb" issues are part of a normal refurb: when the member chose Needs full modernisation or Below average,
+// value today already reflects them, so they are deal costs only (Vincent approved, 5 Dec 2026).
+// ---------------------------------------------------------------------------
+const VAT = 1.2;
+const CT = "Checkatrade cost guide";
+export const ISSUE_BASE_SQFT = 950;
+export const ISSUES = {
+  rewire: { label: "Full rewire", group: "works", refurb: true, scale: 0.8,
+    sev: { full: { label: "Full rewire", cost: [4800, 6225, 7730] } }, source: CT + " (2023 prices, incl VAT)" },
+  boiler: { label: "New boiler", group: "works", refurb: true, scale: 0,
+    sev: { replace: { label: "Replace the boiler", cost: [2500, 3000, 4000] } }, source: CT + " (March 2026)" },
+  heating: { label: "No central heating, or full new system", group: "works", refurb: true, scale: 0.5,
+    sev: { full: { label: "New boiler, radiators and pipework", cost: [4500, 5250, 6150] } }, source: CT + " (May 2026)" },
+  roof: { label: "Roof needs replacing", group: "works", scale: 0.7, flatShared: true,
+    sev: { full: { label: "Whole pitched roof", cost: [7000 * VAT, 11500 * VAT, 18000 * VAT] },
+      flat: { label: "Flat roof section only", cost: [2800 * VAT, 5000 * VAT, 7500 * VAT], scale: 0 } }, source: CT + " (October 2024, plus VAT)" },
+  windows: { label: "Windows need replacing", group: "works", refurb: true, scale: 0.8,
+    sev: { all: { label: "All windows", cost: [8000, 11500, 15000] } }, source: CT + " (May 2026)" },
+  damp: { label: "Damp", group: "works", scale: 0,
+    // Damp course by house type (Checkatrade, plus VAT) + replastering per room (small to large room, plus VAT).
+    sev: { room: { label: "One room or wall", rooms: 1, dpc: 0.4 }, several: { label: "Several rooms", rooms: 3, dpc: 1 }, ground: { label: "Whole ground floor", rooms: 5, dpc: 1 } },
+    source: CT + "s for damp proof course and replastering (plus VAT)" },
+  subsidence: { label: "Subsidence or structural movement", group: "defects", scale: 0.5,
+    sev: { active: { label: "Active or unexplained cracking", cost: [6000, 13500, 21000], today: 0.05, lasting: 0.02 },
+      repaired: { label: "Past movement, repaired with a certificate", cost: [0, 0, 0], today: 0.02, lasting: 0.02 } },
+    source: CT + " for underpinning (May 2024); discounts are our assumption", specialist: "a structural engineer's report" },
+  wallties: { label: "Wall tie failure", group: "defects", scale: 0.8,
+    sev: { replace: { label: "Replace wall ties", cost: [3250, 4350, 5450] } }, source: CT + " (May 2024): £30 to £50 per m² over about 100 m² plus a survey; wall area is our assumption" },
+  knotweed: { label: "Japanese knotweed", group: "defects", scale: 0,
+    sev: { plan: { label: "Herbicide treatment plan", cost: [950 * VAT, 1950 * VAT, 2950 * VAT], today: 0.05, lasting: 0.02 },
+      dig: { label: "Full dig-out", cost: [4000 * VAT, 12000 * VAT, 20000 * VAT], today: 0.05, lasting: 0 } },
+    source: CT + " (May 2024, plus VAT); about 5% lower prices per Environet research (2026); lasting discount is our assumption", specialist: "a knotweed survey with an insurance-backed guarantee" },
+  asbestos: { label: "Asbestos that needs removing", group: "defects", scale: 0,
+    sev: { ceiling: { label: "Artex ceiling, per room", cost: [2750, 4375, 6000], perRoom: true }, garage: { label: "Garage roof", cost: [950, 2350, 3750] } },
+    survey: [200, 600, 1000], source: CT + " (April 2026), plus an asbestos survey" },
+  rot: { label: "Dry rot, wet rot or woodworm", group: "defects", scale: 0.5,
+    sev: { local: { label: "Localised", cost: [1500, 4600, 9100] }, structural: { label: "Structural timbers", cost: [4000, 8000, 12000] } }, source: CT + " (May 2024)" },
+  drains: { label: "Drainage defects", group: "defects", scale: 0,
+    sev: { patch: { label: "Patch repair", cost: [350 * VAT, 600 * VAT, 850 * VAT] }, reline: { label: "Reline about 10 m", cost: [1000 * VAT, 1500 * VAT, 2100 * VAT] }, collapsed: { label: "Collapsed drain, dig and replace about 5 m", cost: [2000 * VAT, 3600 * VAT, 5000 * VAT] } },
+    source: CT + " (May 2024, plus VAT), including a CCTV survey" },
+  flood: { label: "Flood risk", group: "defects", scale: 0, permanent: true,
+    // 5 Dec 2026 back-test (790 flood zone 3 sales): no bias, as nearby sales share the risk, so no extra discount
+    // for the area's risk; only a home that has flooded itself keeps one.
+    // Vincent, 5 Dec 2026: keep the discount unless the comparables are in the same situation. A back-test of 790
+    // flood zone 3 sales showed no bias, as nearby sales usually share the risk, so the discount is scaled down by
+    // the weighted share of the comparables in the same flood zone (shareKey "flood"). A home that has flooded keeps it.
+    sev: { medium: { label: "Medium risk (flood zone 2)", cost: [0, 0, 0], today: 0.03, lasting: 0.03, shareKey: "flood", zone: 2 },
+      high: { label: "High risk (flood zone 3)", cost: [0, 0, 0], today: 0.07, lasting: 0.07, shareKey: "flood", zone: 3 },
+      flooded: { label: "This home has flooded before", cost: [0, 0, 0], today: 0.07, lasting: 0.07 } },
+    source: "Flood zones from the government's planning data; discounts are our assumption, reduced when the nearby sales share the risk" },
+  nonstandard: { label: "Non-standard construction", group: "legal", scale: 0,
+    sev: { prc: { label: "Concrete (PRC) house, not repaired", cost: [40000 + 895, 44000 + 945, 48000 + 995], today: 0.1, lasting: 0.05, lenderWarn: true },
+      prcRepaired: { label: "Concrete (PRC) house, repaired with a certificate", cost: [0, 0, 0], today: 0.05, lasting: 0.05, shareKey: "system" },
+      // Back-test 5 Dec 2026 (106 system-built sales): usually valued right from same-estate sales, so the discount is
+      // scaled down by the share of comparables whose energy certificate says system built (shareKey "system").
+      other: { label: "Steel frame or other non-standard", cost: [0, 0, 0], today: 0.05, lasting: 0.05, shareKey: "system" } },
+    source: CT + " for Airey repair and certificate (May 2024); discounts are our assumption", specialist: "a report from an approved PRC repair specialist" },
+  sprayfoam: { label: "Spray foam insulation", group: "legal", scale: 0.5,
+    sev: { remove: { label: "Remove from the roof", cost: [2500, 3200 * VAT, 6000], today: 0.05, lasting: 0, lenderWarn: true } },
+    source: CT + " (about £40 per m², 2024); discount is our assumption", specialist: "a spray foam survey for your lender" },
+  cladding: { label: "Cladding or no EWS1 form", group: "legal", scale: 0, flatOnly: true,
+    sev: { unresolved: { label: "Not yet signed off or fixed", cost: [0, 0, 0], today: 0.1, lasting: 0, lenderWarn: true } },
+    source: "Qualifying leaseholders are protected from cladding costs (Building Safety Act 2022); discount is our assumption" },
+  buildingregs: { label: "Missing building regulations or planning sign-off", group: "legal", scale: 0,
+    sev: { indemnity: { label: "Cover with an indemnity policy", cost: [150, 300, 500] }, regularise: { label: "Sign off with the council", cost: [500, 1500, 3000] } },
+    source: "Our assumption; council fees vary by area" },
+  other: { label: "Something else", group: "other", scale: 0, sev: { own: { label: "Your own figure", cost: [0, 0, 0] } }, source: "Your figure" },
+};
+const ISSUE_TODAY_CAP = 0.5, ISSUE_LASTING_CAP = 0.15, ISSUE_SHARE_FULL = 0.5;
+const DAMP_DPC = { terraced_house: [280, 320, 370], "semi-detached_house": [500, 700, 800], detached_house: [1500, 1750, 2000], flat: [280, 320, 370] };
+const ROOM_PLASTER = [600, 893, 1375];
+const r100 = (x) => Math.round(x / 100) * 100;
+
+// One issue's cost range for this home: [low, mid, high], including VAT.
+export function issueCost(key, sevKey, home = {}) {
+  const def = ISSUES[key];
+  if (!def) return null;
+  const sev = def.sev[sevKey] || Object.values(def.sev)[0];
+  let c;
+  if (key === "damp") {
+    const d = DAMP_DPC[home.type] || DAMP_DPC["semi-detached_house"];
+    c = [0, 1, 2].map((i) => (d[i] * sev.dpc + ROOM_PLASTER[i] * sev.rooms) * VAT);
+  } else c = sev.cost.slice();
+  if (sev.perRoom) { const n = Math.max(1, Math.min(10, Number(home.qty) || 1)); c = c.map((x) => x * n); }
+  if (def.survey) c = c.map((x, i) => x + def.survey[i]);
+  const exp = sev.scale !== undefined ? sev.scale : def.scale;
+  const sq = Number(home.sqft) > 0 ? Number(home.sqft) : ISSUE_BASE_SQFT;
+  const k = exp > 0 ? Math.pow(Math.max(0.45, Math.min(2.5, sq / ISSUE_BASE_SQFT)), exp) : 1;
+  return c.map((x) => r100(x * k));
+}
+
+export function issueList(sqft, type) {
+  return Object.entries(ISSUES).filter(([, d]) => !d.flatOnly || type === "flat").map(([key, d]) => ({
+    key, label: d.label, group: d.group, source: d.source, ...(d.specialist ? { specialist: d.specialist } : {}),
+    options: Object.entries(d.sev).map(([sev, o]) => {
+      const c = key === "roof" && type === "flat" ? [0, 0, 0] : issueCost(key, sev, { sqft, type });
+      return { sev, label: o.label, low: c[0], mid: c[1], high: c[2], ...(o.perRoom ? { perRoom: true } : {}), ...(o.today ? { todayPct: o.today } : {}), ...(o.lasting ? { lastingPct: o.lasting } : {}) };
+    }),
+  }));
+}
+// Members' issues, cleaned: [{ key, sev, qty, cost, from, note }]. Unknown keys are dropped.
+export function parseIssues(list, type) {
+  if (!Array.isArray(list)) return [];
+  const seen = new Set(), out = [];
+  for (const x of list.slice(0, 25)) {
+    if (!x || !ISSUES[x.key]) continue;
+    const def = ISSUES[x.key];
+    if (def.flatOnly && type !== "flat") continue;
+    const sev = def.sev[x.sev] ? x.sev : Object.keys(def.sev)[0];
+    const id = x.key + ":" + sev;
+    if (seen.has(id) && x.key !== "other") continue;
+    seen.add(id);
+    const own = Math.round(Number(String(x.cost == null ? "" : x.cost).replace(/[£,\s]/g, "")));
+    out.push({ key: x.key, sev, qty: Math.max(1, Math.min(10, Math.round(Number(x.qty) || 1))),
+      cost: isFinite(own) && own >= 0 && own <= 2000000 && String(x.cost ?? "").trim() !== "" ? own : null,
+      from: ["member", "document", "photos"].includes(x.from) ? x.from : "member",
+      note: String(x.note || "").replace(/[<>]/g, "").trim().slice(0, 120) });
+  }
+  return out;
+}
+
+// Applied to the /pd/value answer after applyTenure. issues: parseIssues output.
+export function applyIssues(out, issues, opts = {}) {
+  if (!out || !(out.saleValue > 0) || !issues || !issues.length) return out;
+  const p = out.details || {};
+  const type = p.property_type;
+  const refurbCovered = p.finish_quality === "unmodernised" || p.finish_quality === "below_average";
+  const base = out.saleValue;
+  const k = (n) => "£" + Math.round(n).toLocaleString("en-GB");
+  const items = [];
+  let cut = 0, lasting = 0;
+  for (const it of issues) {
+    const def = ISSUES[it.key], sev = def.sev[it.sev];
+    let range = issueCost(it.key, it.sev, { sqft: p.internal_area, type, qty: it.qty });
+    if (it.key === "roof" && type === "flat") range = [0, 0, 0];
+    const cost = it.cost !== null ? it.cost : range[1];
+    const covered = !!def.refurb && refurbCovered;
+    // Discount scaled by the weighted share of comparables in the same situation: full when none are, none when half or more are.
+    const sh = sev.shareKey && opts.shares ? opts.shares[sev.shareKey] : null;
+    const kShare = sh && sh.n > 0 ? Math.max(0, 1 - sh.share / ISSUE_SHARE_FULL) : 1;
+    const todayPct = Math.round((sev.today || 0) * kShare * 1000) / 1000, lastPct = Math.round((sev.lasting || 0) * kShare * 1000) / 1000;
+    const todayCut = (covered ? 0 : cost) + base * todayPct;
+    cut += todayCut; lasting += lastPct;
+    let why;
+    if (covered) why = `${def.label}: already allowed for in value today, as you chose ${p.finish_quality === "unmodernised" ? "needs full modernisation" : "below average"} condition. Shown as a deal cost of about ${k(cost)}.`;
+    else if (cost > 0 && todayPct) why = `${def.label} (${sev.label.toLowerCase()}): value today allows about ${k(cost)} to put it right, plus ${Math.round(todayPct * 100)}% as buyers and lenders are wary while it is unfixed.`;
+    else if (todayPct) why = `${def.label} (${sev.label.toLowerCase()}): value today is ${Math.round(todayPct * 100)}% lower, as buyers and lenders are wary of it.`;
+    else if (cost > 0) why = `${def.label}: value today allows about ${k(cost)} to put it right.`;
+    else if (sev.note) why = `${def.label} (${sev.label.toLowerCase()}): ${sev.note}.`;
+    else why = `${def.label}: noted, with no cost added. Add your own figure if you have a quote.`;
+    if (sev.shareKey && !todayPct && !cost) why = `${def.label} (${sev.label.toLowerCase()}):`;
+    if (lastPct) why += def.permanent ? ` This can't be fixed, so the refinance and resale values are ${Math.round(lastPct * 100)}% lower too.` : ` Even once fixed, lenders often mark it down a little, so the refinance and resale values are ${Math.round(lastPct * 100)}% lower.`;
+    if (sh && sh.n > 0 && sev.today) {
+      const what = sev.shareKey === "flood" ? "in the same flood zone" : "also system built or non-standard";
+      const of = `${sh.matched} of the ${sh.n} nearby sales we used ${sh.matched === 1 ? "is" : "are"} ${what}`;
+      why += kShare <= 0 ? ` ${of}, so those prices already reflect it and we take nothing extra off.`
+        : kShare < 1 ? ` ${of}, so we've reduced the usual ${Math.round(sev.today * 100)}% to ${Math.round(todayPct * 1000) / 10}%.`
+        : ` None of the ${sh.n} nearby sales we used ${sev.shareKey === "flood" ? "are in the same flood zone" : "are system built"}, so the full discount applies.`;
+    } else if (sev.shareKey && sev.today) why += sev.shareKey === "flood" ? " We couldn't check the flood zones of the nearby sales, so the full discount applies." : " We couldn't check how the nearby sales were built, so the full discount applies.";
+    if (it.key === "roof" && type === "flat") why = "Roof: for a flat this is usually shared and paid through the service charge. Add your share if you know it.";
+    items.push({ key: it.key, label: def.label, sev: it.sev, sevLabel: Object.keys(def.sev).length > 1 ? sev.label : null, qty: it.qty, from: it.from, note: it.note || undefined,
+      cost, low: range[0], high: range[2], costSource: it.cost !== null ? "yours" : "estimate", inValueToday: !covered,
+      todayCut: Math.round(todayCut), todayPct, lastingPct: lastPct, source: def.source, ...(sh && sh.n > 0 ? { compShare: { matched: sh.matched, n: sh.n, share: Math.round(sh.share * 100) / 100, scale: Math.round(kShare * 100) / 100 } } : {}),
+      ...(def.specialist ? { specialist: def.specialist } : {}), ...(sev.lenderWarn ? { lenderWarn: true } : {}), why });
+  }
+  const maxCut = base * ISSUE_TODAY_CAP;
+  const capped = cut > maxCut;
+  cut = Math.min(cut, maxCut);
+  lasting = Math.min(lasting, ISSUE_LASTING_CAP);
+  const kToday = (base - cut) / base;
+  out.valueBeforeIssues = base;
+  out.saleValue = avmRound(base - cut);
+  if (out.low) out.low = avmRound(out.low * kToday);
+  if (out.high) out.high = avmRound(out.high * kToday);
+  if (lasting > 0) {
+    if (out.refinanceValue) { out.refinanceValueBeforeIssues = out.refinanceValue; out.refinanceValue = avmRound(out.refinanceValue * (1 - lasting)); }
+    if (out.resaleValue) { out.resaleValueBeforeIssues = out.resaleValue; out.resaleValue = avmRound(out.resaleValue * (1 - lasting)); }
+  }
+  const worksCost = items.reduce((t, x) => t + x.cost, 0);
+  const leaseCost = (out.tenure && out.tenure.lease && out.tenure.lease.premium) || 0;
+  const notes = items.map((x) => x.why);
+  if (capped) notes.push("These issues add up to more than half the value, so we've capped the reduction at 50%. Check the sales below and your own quotes carefully.");
+  if (items.some((x) => x.lenderWarn)) notes.push("Many lenders won't lend on this home until the issue marked is resolved, so plan for a cash or specialist purchase.");
+  out.issues = { items, worksCost: r100(worksCost), leaseCost, costToPutRight: r100(worksCost + leaseCost), todayCut: Math.round(cut), lastingPct: Math.round(lasting * 1000) / 1000, capped, notes,
+    disclaimer: "Estimated costs from published UK price guides, adjusted for this home's size. Get quotes before you commit." };
+  return out;
+}
+// Comparables in the same situation (Vincent, 5 Dec 2026): for steel frame / non-standard homes and flood risk, the
+// discount only applies in full when the nearby sales we used are not in the same situation. Returns
+// { system?: {matched, n, share}, flood?: {...} } over the top 10 comparables, weighted towards the closest matches
+// (the order the card shows them). Needs at least 3 comparables we could check, else that key is left out (full discount).
+const ISSUE_COMP_MAX = 10;
+export function issueShare(flags) {
+  let w = 0, wy = 0, n = 0, matched = 0;
+  flags.forEach((f, i) => { if (f === null || f === undefined) return; const wi = 1 / (1 + 0.15 * i); w += wi; n++; if (f) { wy += wi; matched++; } });
+  return n >= 3 ? { matched, n, share: wy / w } : null;
+}
+export function epcWall(doc) {
+  const code = Number(epcFind(doc, ["wall_construction", "wallConstruction"]));
+  const wd = Array.isArray(doc && doc.walls) && doc.walls[0] ? String(doc.walls[0].description || "") : String(epcFind(doc, ["walls_description", "wallsDescription"]) || "");
+  return { code: isFinite(code) && code > 0 ? code : null, desc: wd.slice(0, 120), system: code === 8 || /system built/i.test(wd) };
+}
+async function compWall(env, address) {
+  const pc = pdPostcode(avmPostcodeOf(address) || "");
+  if (!pc || !(env.EPC_API_TOKEN || env.EPC_API_KEY)) return null;
+  const auth = { Accept: "application/json", Authorization: "Bearer " + (env.EPC_API_TOKEN || env.EPC_API_KEY) };
+  const lk = "epcaddr1:" + pc.replace(" ", "");
+  let homes = JSON.parse(await env.USAGE.get(lk) || "null");
+  if (!homes) {
+    try {
+      const res = await fetch(`${EPC_BASE}/api/domestic/search?postcode=${encodeURIComponent(pc)}&page_size=500`, { headers: auth });
+      if (!res.ok) return null;
+      homes = (((await res.json()) || {}).data || []).filter((r) => r.certificateNumber).map((r) => ({
+        address: [r.addressLine1, r.addressLine2, r.addressLine3, r.addressLine4].filter(Boolean).join(", ").trim().slice(0, 120),
+        cert: String(r.certificateNumber), date: String(r.registrationDate || "").slice(0, 10) }));
+      await env.USAGE.put(lk, JSON.stringify(homes), { expirationTtl: PD_CACHE_TTL });
+    } catch (e) { return null; }
+  }
+  const h = epcMatchComp(homes, address);
+  if (!h) return null;
+  const ck = "pdwall1:" + h.cert;
+  let w = JSON.parse(await env.USAGE.get(ck) || "null");
+  if (!w) {
+    try {
+      const res = await fetch(`${EPC_BASE}/api/certificate?certificate_number=${encodeURIComponent(h.cert)}`, { headers: auth });
+      const doc = res.ok ? ((await res.json()) || {}).data : null;
+      if (!doc) return null;
+      w = epcWall(doc);
+      await env.USAGE.put(ck, JSON.stringify(w), { expirationTtl: PD_CACHE_TTL * 12 });
+    } catch (e) { return null; }
+  }
+  return w.code || w.desc ? w.system : null;
+}
+// Flood zone (1, 2 or 3) at a postcode's centre: postcodes.io, then the government's planning data (flood-risk-zone).
+async function floodZone(env, pc) {
+  pc = pdPostcode(pc || "");
+  if (!pc) return null;
+  const k = "floodz1:" + pc.replace(" ", "");
+  const hit = await env.USAGE.get(k);
+  if (hit) return Number(hit) || null;
+  try {
+    const g = await fetch("https://api.postcodes.io/postcodes/" + encodeURIComponent(pc));
+    const r = g.ok ? ((await g.json()) || {}).result : null;
+    if (!r || !isFinite(r.latitude)) return null;
+    const res = await fetch(`https://www.planning.data.gov.uk/entity.json?dataset=flood-risk-zone&longitude=${r.longitude}&latitude=${r.latitude}&limit=10`);
+    if (!res.ok) return null;
+    const ents = ((await res.json()) || {}).entities || [];
+    const z = ents.reduce((m, e) => Math.max(m, Number(e["flood-risk-level"]) || 0), 0) || 1;
+    await env.USAGE.put(k, String(z), { expirationTtl: 365 * 86400 });
+    return z;
+  } catch (e) { return null; }
+}
+export async function issueCompShares(env, out, issues) {
+  const keys = new Set(), shares = {};
+  let zone = 0;
+  for (const it of issues || []) { const sev = ISSUES[it.key] && ISSUES[it.key].sev[it.sev]; if (sev && sev.shareKey) { keys.add(sev.shareKey); if (sev.zone) zone = Math.max(zone, sev.zone); } }
+  if (!keys.size) return shares;
+  const comps = (out.sales || []).filter((c) => c && c.address).slice(0, ISSUE_COMP_MAX);
+  if (keys.has("system")) { try { const f = await Promise.all(comps.map((c) => compWall(env, c.address).catch(() => null))); const sh = issueShare(f); if (sh) shares.system = sh; } catch (e) {} }
+  if (keys.has("flood") && zone) {
+    try {
+      const f = await Promise.all(comps.map((c) => floodZone(env, avmPostcodeOf(c.address)).then((z) => (z ? z >= zone : null)).catch(() => null)));
+      const sh = issueShare(f); if (sh) shares.flood = sh;
+    } catch (e) {}
+  }
+  return shares;
+}
+
+// Reading a survey or the seller's documents for property issues (5 Dec 2026). The member uploads a building
+// survey, damp/timber/structural/knotweed report, seller's property or leasehold information forms, the legal
+// pack and searches, a PRC or EWS1 certificate, or photos. We return the issues found, each mapped to our list,
+// with where it came from; the member ticks which to apply. Files are read and discarded, nothing is stored
+// except a daily count. Off until ISSUES_READ=1.
+const ISSUES_READ_MAX_FILES = 10;
+const ISSUES_READ_MAX_BYTES = 14 * 1024 * 1024;
+export const ISSUES_READ_SYSTEM = `You read documents about one UK home that a property investor has uploaded: a building survey or homebuyer report, a damp, timber, structural, drainage, asbestos or knotweed report, the seller's property information or leasehold information form, a legal pack or searches, a PRC or EWS1 certificate, an energy certificate, or photos.
+Find every problem that would cost money to put right or would put buyers or lenders off. Map each one to one of these keys and options:
+rewire (full), boiler (replace), heating (full), roof (full | flat), windows (all), damp (room | several | ground),
+subsidence (active | repaired), wallties (replace), knotweed (plan | dig), asbestos (ceiling | garage), rot (local | structural),
+drains (patch | reline | collapsed), flood (medium | high | flooded), nonstandard (prc | prcRepaired | other), sprayfoam (remove),
+cladding (unresolved), buildingregs (indemnity | regularise), other (own).
+Only include a problem the documents actually state or clearly show. A recommendation to "investigate further" counts only if it names a likely defect. Asbestos that the document says can be left in place is not a problem. Ignore routine maintenance under about £500.
+Reply with one JSON object only, no other text:
+{"documents": [short names of what you were given],
+ "issues": [{"key": key, "sev": option, "qty": rooms affected for asbestos ceilings else 1, "quotedCost": whole pounds if the document gives a cost or quote for this item else null,
+   "evidence": "the document's own words, under 140 characters", "where": "document name and page or section, under 60 characters", "certainty": "stated"|"likely"}],
+ "lease": {"yearsLeft": number|null, "groundRent": yearly pounds|null, "groundRentDoubles": true|false|null} ,
+ "notes": "anything else important for value in under 200 characters, or null"}`;
+export function issuesReadClean(x) {
+  const out = { documents: [], issues: [], lease: null, notes: null };
+  if (!x || typeof x !== "object") return out;
+  out.documents = (Array.isArray(x.documents) ? x.documents : []).slice(0, 12).map((d) => String(d || "").replace(/[<>]/g, "").slice(0, 80)).filter(Boolean);
+  const seen = new Set();
+  for (const it of Array.isArray(x.issues) ? x.issues.slice(0, 30) : []) {
+    const def = it && ISSUES[it.key];
+    if (!def) continue;
+    const sev = def.sev[it.sev] ? it.sev : Object.keys(def.sev)[0];
+    const id = it.key + ":" + sev;
+    if (seen.has(id) && it.key !== "other") continue;
+    seen.add(id);
+    const q = Math.round(Number(it.quotedCost));
+    out.issues.push({ key: it.key, sev, label: def.label, sevLabel: def.sev[sev].label, qty: Math.max(1, Math.min(10, Math.round(Number(it.qty) || 1))),
+      quotedCost: isFinite(q) && q > 0 && q <= 2000000 ? q : null,
+      evidence: String(it.evidence || "").replace(/[<>]/g, "").slice(0, 140), where: String(it.where || "").replace(/[<>]/g, "").slice(0, 60),
+      certainty: it.certainty === "likely" ? "likely" : "stated" });
+  }
+  const L = x.lease && typeof x.lease === "object" ? x.lease : null;
+  if (L) {
+    const y = Math.round(Number(L.yearsLeft)), g = Math.round(Number(L.groundRent));
+    const lease = { yearsLeft: isFinite(y) && y > 0 && y < 1000 ? y : null, groundRent: isFinite(g) && g >= 0 && g < 100000 ? g : null, groundRentDoubles: L.groundRentDoubles === true };
+    if (lease.yearsLeft || lease.groundRent !== null || lease.groundRentDoubles) out.lease = lease;
+  }
+  if (x.notes) out.notes = String(x.notes).replace(/[<>]/g, "").slice(0, 200);
+  return out;
+}
+async function issuesReadRoute(request, env, cors, id) {
+  if (env.ISSUES_READ !== "1") return json({ error: "Not found" }, 404, cors);
+  if (!env.ANTHROPIC_API_KEY) return json({ error: "Reading documents is not set up yet." }, 503, cors);
+  if (Number(request.headers.get("Content-Length") || 0) > ISSUES_READ_MAX_BYTES) return json({ error: "Those files are too large. Please upload fewer, or the key pages only." }, 413, cors);
+  let b;
+  try { b = JSON.parse(await request.text()); } catch (e) { return json({ error: "Invalid request." }, 400, cors); }
+  if (!b || b.consent !== true) return json({ error: "Please tick the box to say you're allowed to share these documents." }, 400, cors);
+  let files;
+  try {
+    if (Array.isArray(b.files) && b.files.length > ISSUES_READ_MAX_FILES) throw new Error(`Please add up to ${ISSUES_READ_MAX_FILES} files.`);
+    files = valrepFiles(b.files);
+  } catch (e) { return json({ error: String(e.message).replace("your valuation report (PDF) or photos of its pages", "your survey or documents (PDF) or photos") }, 400, cors); }
+  const day = new Date().toISOString().slice(0, 10);
+  const dayKey = `iread:${day}:${id}`, allKey = `iread:${day}:all`;
+  const mine = parseInt((await env.USAGE.get(dayKey)) || "0", 10), all = parseInt((await env.USAGE.get(allKey)) || "0", 10);
+  if (mine >= parseInt(env.ISSUES_READ_DAILY || "10", 10)) return json({ error: "You've read the most documents allowed today. Please try again tomorrow." }, 429, cors);
+  if (all >= parseInt(env.ISSUES_READ_GLOBAL_DAILY || "200", 10)) return json({ error: "This is very busy today. Please try again tomorrow." }, 503, cors);
+  await env.USAGE.put(dayKey, String(mine + 1), { expirationTtl: 172800 });
+  await env.USAGE.put(allKey, String(all + 1), { expirationTtl: 172800 });
+  const content = files.map((f) => f.type === "application/pdf"
+    ? { type: "document", source: { type: "base64", media_type: "application/pdf", data: f.data } }
+    : { type: "image", source: { type: "base64", media_type: f.type, data: f.data } });
+  content.push({ type: "text", text: `${files.length} file(s) about one home are attached above. Reply with the JSON only.` });
+  let lastErr;
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    try {
+      const res = await fetch(API_URL, {
+        method: "POST",
+        headers: { "x-api-key": env.ANTHROPIC_API_KEY, "anthropic-version": API_VERSION, "content-type": "application/json" },
+        body: JSON.stringify({ model: env.MODEL || "claude-sonnet-5-5", max_tokens: 4000, system: ISSUES_READ_SYSTEM, messages: [{ role: "user", content }] }),
+      });
+      if (!res.ok) { const e = new Error("api " + res.status); e.retry = [408, 429, 500, 502, 503, 504, 529].includes(res.status); throw e; }
+      const d = await res.json();
+      const text = (d.content || []).filter((c) => c.type === "text").map((c) => c.text).join("\n");
+      const m = text.match(/\{[\s\S]*\}/);
+      if (!m) { const e = new Error("no json"); e.retry = true; throw e; }
+      const out = issuesReadClean(JSON.parse(m[0]));
+      return json({ ...out, files: files.length }, 200, cors);
+    } catch (e) {
+      lastErr = e;
+      if (!e.retry || attempt === 2) break;
+      await new Promise((r) => setTimeout(r, 1500));
+    }
+  }
+  console.error("issues read failed", lastErr && lastErr.message);
+  await env.USAGE.put(dayKey, String(mine), { expirationTtl: 172800 });
+  return json({ error: "We couldn't read those documents. Please try again, or tick the issues yourself." }, 502, cors);
+}
+
 // "How we got this figure" (Vincent, 4 Dec 2026: "you need this explanation for our users"). Plain steps from the
 // evidence to the figures, for the card and the PDF. Lines that don't apply are left out.
 export function avmExplain(out) {
@@ -3480,11 +4551,13 @@ export function avmExplain(out) {
     else if (out.photoRead.finish !== fin) lines.splice(1, 0, `Your photos suggested ${String(out.photoRead.finish).replace("_", " ")} condition, but the condition was set differently when you pressed Value.`);
   }
   const base = Number(v2.value) || 0;
-  if (base > 0 && fin && fin !== "average" && Math.abs(out.saleValue / base - 1) > 0.02) {
-    lines.push(`Putting the evidence together gives about ${k(base)} for a home in average condition. As this one ${{ unmodernised: "needs full modernisation", below_average: "is in below average condition", high: "is recently refurbished", very_high: "has a high-end finish" }[fin]}, we value it towards the ${out.saleValue < base ? "cheaper" : "dearer"} end of those sales, at ${k(out.saleValue)}.`);
+  const sv = out.valueBeforeIssues || out.saleValue;
+  if (base > 0 && fin && fin !== "average" && Math.abs(sv / base - 1) > 0.02) {
+    lines.push(`Putting the evidence together gives about ${k(base)} for a home in average condition. As this one ${{ unmodernised: "needs full modernisation", below_average: "is in below average condition", high: "is recently refurbished", very_high: "has a high-end finish" }[fin]}, we value it towards the ${sv < base ? "cheaper" : "dearer"} end of those sales, at ${k(sv)}${out.valueBeforeIssues ? " before the issues below" : ""}.`);
   }
   if (ev.condCapped) lines.push("Valued below the typical sale price because few nearby sales were of homes needing this much work.");
   for (const n of (out.tenure && out.tenure.notes) || []) lines.push(n);
+  for (const n of (out.issues && out.issues.notes) || []) lines.push(n);
   if (x.excluded > 0) lines.push(`Not used: ${x.excluded} sale${x.excluded === 1 ? "" : "s"} on this street that Land Registry marks as non-standard, such as repossessions or sales to companies.`);
   if (out.refinanceValue > 0 && Math.abs(out.refinanceValue - out.saleValue) < 500 && (fin === "average" || fin === "high" || fin === "very_high")) lines.push("Refinance value is the same as today's value because this home was valued as already in average condition, so a cosmetic refresh adds little. If it needs work, choose Needs work or add photos and today's value will come down.");
   // One line each for the refinance value and the resale value (Vincent, 4 Dec 2026: explain all three figures).
@@ -3507,7 +4580,7 @@ export function avmExplain(out) {
     else if (m.demand < -0.003) bits.push("similar homes taking longer to sell");
     head.push(`Resale value ${k(out.resaleValue)}: the typical price of refreshed similar homes nearby${psf(out.resaleValue)}, allowing for ${bits.length ? bits.join(" and ") : "local prices and demand"} over the time to refresh and sell.`);
   }
-  return { title: "How we got these figures", lines: [...lines.slice(0, 1), head[0], ...lines.slice(1, 8), ...head.slice(1)] };
+  return { title: "How we got these figures", lines: [...lines.slice(0, 1), head[0], ...lines.slice(1, 8 + ((out.issues && out.issues.notes.length) || 0)), ...head.slice(1)] };
 }
 
 // Plain reasons behind every confidence level, for the member (Vincent, 4 Dec 2026): a short line on the evidence,
@@ -3801,7 +4874,16 @@ async function avmForProperty(env, pc, p, crossCheck, address, askingPrice) {
   if ((env.AVM_ASK_CAP === "1" || env.AVM_ASK_V2 === "1") && askUse) a1 = avmAskingCap(a1, askUse);
   if (v2On) { try { await avmDbEnqueue(env, pc); } catch (e) {} }
   const last = a1 && a1.evidence && a1.evidence.v2 ? a1.evidence.v2.lastSale : null;
-  return avmLowReasons(avmDisagreement(a1, { lastSale: last, propertyData: env.AVM_NO_PD_DOWN === "1" ? null : crossCheck }));
+  const res = avmLowReasons(avmDisagreement(a1, { lastSale: last, propertyData: env.AVM_NO_PD_DOWN === "1" ? null : crossCheck }));
+  // Local market for the PDF report (trend chart, similar sales by year, the home's last sale).
+  if (res && res.ok) {
+    try {
+      let own = null;
+      if (address) { try { own = await avmLastSale(env, address + ", " + pc, pc, new Date(Date.now() + 40 * 864e5)); } catch (e) {} }
+      res.market = avmMarketSummary({ sold, area, type: p.property_type, sqft: p.internal_area, lastSale: own });
+    } catch (e) { console.error("market summary failed", e && e.message); }
+  }
+  return res;
 }
 async function avmForPropertyLevel(env, pc, p, base, address, v2On, sold, area) {
   const a = avmValue({ ...base, condition: AVM_FINISH_COND[p.finish_quality] || 3 });
@@ -3813,7 +4895,10 @@ async function avmForPropertyLevel(env, pc, p, base, address, v2On, sold, area) 
   // AVM_STREET_W (e.g. 0.6) turns on the same-street anchor: the subject postcode's own Land Registry sales.
   // AVM_RETUNE=1 (Vincent approved 4 Dec 2026): retuned comparable model. Back-test on 3,741 sales in 25 areas:
   // median error 9.7% -> 9.0%, within 10% 51.9% -> 54.2%, detached 13.5% -> 11.3%. Unset the var to go back.
-  const RT = env.AVM_RETUNE === "1" ? { sizeBeta: 0.6, maxMonths: 60, trimPsf: 0.5, recencyV2: 24, calibration: 0.97, streetWeight: 0.15, distScale: 0.05 } : {};
+  // AVM_TUNE (5 Dec 2026, weekly learning loop): a JSON var of settings the weekly retune found better on unseen
+  // sales, set only with Vincent's OK. It overrides the retuned settings key by key; calByType sets the calibration
+  // per property type. Unset = AVM_RETUNE as before.
+  const RT = avmTuning(env);
   const streetWeight = RT.streetWeight || parseFloat(env.AVM_STREET_W) || 0;
   let streetSales;
   if (streetWeight && address) {
@@ -3833,7 +4918,7 @@ async function avmForPropertyLevel(env, pc, p, base, address, v2On, sold, area) 
       if (here) soldV2 = sold.map((r) => { const m = geoMiles(here, geo[avmPostcodeOf(r.address)]); if (m === null) return r; geoN++; return { ...r, distance: m.toFixed(3) + " mi" }; });
     } catch (e) {}
   }
-  let w = avmValueV2({ subject: { type: p.property_type, sqft: p.internal_area, bedrooms: p.bedrooms || null, areaTrusted: !!p.areaTrusted, neighbourSqft: p.neighbourSqft || null, address: address ? address + ", " + pc : pc }, sold: soldV2, area, lastSale: last, calibration: RT.calibration || parseFloat(env.AVM_V2_CALIBRATION) || undefined, streetWeight, streetSales, distScale: RT.distScale || parseFloat(env.AVM_DIST_SCALE) || undefined,
+  let w = avmValueV2({ subject: { type: p.property_type, sqft: p.internal_area, bedrooms: p.bedrooms || null, rooms: p.habitableRooms || null, areaTrusted: !!p.areaTrusted, neighbourSqft: p.neighbourSqft || null, address: address ? address + ", " + pc : pc }, sold: soldV2, area, roomsWeight: RT.roomsWeight || parseFloat(env.AVM_ROOMS_WEIGHT) || undefined, lastSale: last, calibration: (RT.calByType && RT.calByType[avmType(p.property_type)]) || RT.calibration || parseFloat(env.AVM_V2_CALIBRATION) || undefined, streetWeight, streetSales, distScale: RT.distScale || parseFloat(env.AVM_DIST_SCALE) || undefined,
     // Retune (4 Dec 2026, back-test on 3,741 sales): vars AVM_SIZE_BETA, AVM_MAX_MONTHS, AVM_TRIM, AVM_RECENCY. Unset = old behaviour.
     sizeBeta: RT.sizeBeta || parseFloat(env.AVM_SIZE_BETA) || undefined, maxMonths: RT.maxMonths || parseFloat(env.AVM_MAX_MONTHS) || undefined, trimPsf: RT.trimPsf || parseFloat(env.AVM_TRIM) || undefined, recencyV2: RT.recencyV2 || parseFloat(env.AVM_RECENCY) || undefined });
   if (w.ok) w.parts.located = geoN;
@@ -3878,8 +4963,18 @@ export function avmApplyV2(a, v1Mid, w, type, opts = {}) {
   // in the figure (real distance, same street and postcode count most), not the old model's list.
   let shown = a.comparables;
   if (opts.streetConf && w.parts.topComps && w.parts.topComps.length) {
-    const seen = new Set(), key = (c) => String(c.address || "").toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 14) + "|" + String(c.date).slice(0, 10);
-    shown = [...(w.parts.streetList || []).slice(0, 4), ...w.parts.topComps].filter((c) => { const k = key(c); if (seen.has(k)) return false; seen.add(k); return true; }).slice(0, 12);
+    const seen = new Set();
+    shown = [...(w.parts.streetList || []).slice(0, 4), ...w.parts.topComps].filter((c) => { const k = avmSameSaleKey(c); if (seen.has(k)) return false; seen.add(k); return true; }).slice(0, 12);
+  }
+  // Say what actually made it Low (Vincent, 5 Dec 2026): the evidence line alone ("prices broadly agree") read as reassuring.
+  const cf = avmConfFeatures(w, { ok: true, evidence: a.evidence, asIsValue: v1Mid });
+  if (conf === "low" && !cf.floorAdj && !cf.mixed && cf.spread >= 0) {
+    const ps = (shown || []).map((c) => Number(c.psf) || (c.price > 0 && Number(c.sqft || c.sqf) > 0 ? Math.round(c.price / Number(c.sqft || c.sqf)) : 0)).filter((x) => x > 0).sort((x, y) => x - y);
+    const gbp = (x) => "£" + Math.round(x).toLocaleString("en-GB");
+    const range = ps.length >= 3 ? ` (the sales below run from ${gbp(ps[0])} to ${gbp(ps[ps.length - 1])} per sq ft)` : "";
+    const det = type === "detached_house" && cf.spread <= 0.35;
+    if (reasons.length && /; prices (agree closely|broadly agree)\.$/.test(reasons[0])) reasons[0] = reasons[0].replace(/; prices (agree closely|broadly agree)\.$/, det ? "; prices vary more than we need for a detached home." : "; but prices vary widely.");
+    reasons.splice(reasons.length ? 1 : 0, 0, `This is why confidence is Low: the prices per sq ft of similar sales nearby differ a lot${range}, so no single figure stands out${det ? ". Detached homes differ more from one another, so we need their prices to agree more closely" : ""}. Comparing your home with the closest sales below is the best way to firm it up.`);
   }
   return {
     ...a,
@@ -3939,9 +5034,12 @@ export function avmLenderValue(out) {
 }
 
 export function avmGdvFloor(out) {
-  if (out && out.refinanceConfidence && out.saleValue > 0 && out.refinanceValue < out.saleValue) {
+  // With property issues (5 Dec 2026) the floor is the value before the issues (less any lasting discount):
+  // once they are fixed the home is worth at least what it would be without them.
+  const floor = out && out.valueBeforeIssues > 0 ? Math.max(out.saleValue, avmRound(out.valueBeforeIssues * (1 - ((out.issues && out.issues.lastingPct) || 0)))) : out && out.saleValue;
+  if (out && out.refinanceConfidence && out.saleValue > 0 && out.refinanceValue < floor) {
     out.refinanceValueBeforeFloor = out.refinanceValue;
-    out.refinanceValue = out.saleValue;
+    out.refinanceValue = floor;
   }
   return out;
 }
@@ -4137,6 +5235,151 @@ async function handleAvmTest(env, url, cors) {
       await env.USAGE.put("avmepcf:" + key, JSON.stringify(ef), { expirationTtl: PD_CACHE_TTL });
       return json(ef.done ? { done: true, sales: Object.keys(ef.bySale).length, eras: ef.eras, failed: ef.failed } : { left: homes.length - ef.i, got: Object.keys(ef.facts).length, failed: ef.failed }, 200, cors);
     }
+    if (url.pathname === "/avm-test/epcx") {
+      // Test only (4 Dec 2026, Vincent: test the last valuer steps). For one built area, every energy certificate
+      // (not only the newest) of every home that sold, with its rating, rooms, extensions, floor level, glazing,
+      // heating and other condition clues, joined to each sale with its Land Registry tenure. Kept under
+      // avmepcx:<pc>; call repeatedly until done. ?raw=<cert> returns one certificate as the service sends it.
+      const token = env.EPC_API_TOKEN || env.EPC_API_KEY;
+      const auth = { Accept: "application/json", Authorization: "Bearer " + token };
+      const raw = url.searchParams.get("raw");
+      if (raw) {
+        const res = await fetch(`${EPC_BASE}/api/certificate?certificate_number=${encodeURIComponent(raw)}`, { headers: auth });
+        return json({ status: res.status, doc: res.ok ? await res.json() : null }, 200, cors);
+      }
+      const pc = pdPostcode(url.searchParams.get("pc") || "");
+      if (!pc) return json({ error: "postcode" }, 400, cors);
+      const key = pc.replace(" ", "");
+      let ex = JSON.parse(await env.USAGE.get("avmepcx:" + key) || "null");
+      if (ex && ex.done && url.searchParams.get("redo") !== "1") return json({ done: true, sales: Object.keys(ex.bySale).length, certs: ex.certs }, 200, cors);
+      const st = JSON.parse(await env.USAGE.get("avmdb:" + key) || "null");
+      if (!st || !st.sales) return json({ error: "no sales database state for " + pc }, 404, cors);
+      if (!ex || ex.done) ex = { pcs: [...new Set(st.sales.map((t) => t.postcode).filter(Boolean))], todo: [], facts: {}, failed: 0 };
+      const KEEP = /efficien|energy_?eff|rating|habitable|heated|extension|floor_?level|storey|glaz|light|transaction|tenure|built_?form|age_?band|floor_?area|heating|boiler|wall|roof|window|insulat|hot_?water|secondheat|mainheat|fuel|lodg|inspection|registration|date/i;
+      const flat = (o, pre, out, depth) => {
+        if (!o || typeof o !== "object" || depth > 5) return out;
+        for (const [k, v] of Object.entries(o)) {
+          const kk = pre ? pre + "." + k : k;
+          if (v && typeof v === "object") flat(v, kk, out, depth + 1);
+          else if (v !== null && v !== "" && KEEP.test(kk) && String(v).length <= 120) out[kk] = v;
+        }
+        return out;
+      };
+      const t0 = Date.now();
+      if (ex.pcs.length) {
+        const batch = ex.pcs.splice(0, 12);
+        await Promise.all(batch.map(async (p) => {
+          try {
+            const res = await fetch(`${EPC_BASE}/api/domestic/search?postcode=${encodeURIComponent(p)}&page_size=500`, { headers: auth });
+            if (!res.ok) { ex.failed++; return; }
+            for (const r of ((await res.json()) || {}).data || []) {
+              const address = [r.addressLine1, r.addressLine2, r.addressLine3, r.addressLine4].filter(Boolean).join(", ").trim();
+              if (!address || !r.certificateNumber) continue;
+              if (!st.sales.some((t) => t.postcode === p && avmMatchLrAddress(address, t))) continue;
+              ex.todo.push({ p, a: address, c: String(r.certificateNumber), d: r.registrationDate || r.lodgementDate || "" });
+            }
+          } catch (e) { ex.failed++; }
+        }));
+        await env.USAGE.put("avmepcx:" + key, JSON.stringify(ex), { expirationTtl: PD_CACHE_TTL });
+        return json({ step: "search", left: ex.pcs.length, certs: ex.todo.length }, 200, cors);
+      }
+      const need = ex.todo.filter((h) => !ex.facts[h.c]);
+      const batch = need.slice(0, 90);
+      await Promise.all(batch.map(async (h) => {
+        try {
+          const res = await fetch(`${EPC_BASE}/api/certificate?certificate_number=${encodeURIComponent(h.c)}`, { headers: auth });
+          if (!res.ok) { ex.facts[h.c] = { err: res.status }; ex.failed++; return; }
+          const doc = ((await res.json()) || {}).data;
+          ex.facts[h.c] = doc ? flat(doc, "", {}, 0) : { err: "empty" };
+        } catch (e) { ex.facts[h.c] = { err: "fetch" }; ex.failed++; }
+      }));
+      if (need.length > batch.length) {
+        await env.USAGE.put("avmepcx:" + key, JSON.stringify(ex), { expirationTtl: PD_CACHE_TTL });
+        return json({ step: "certificates", left: need.length - batch.length, ms: Date.now() - t0 }, 200, cors);
+      }
+      const bySale = {};
+      let certs = 0;
+      for (const t of st.sales) {
+        const address = [t.saon, t.paon, t.street].filter(Boolean).map((x) => x.replace(/\b([A-Z])([A-Z]*)\b/g, (m, a, b) => a + b.toLowerCase())).join(", ") + ", " + t.postcode;
+        const list = ex.todo.filter((h) => h.p === t.postcode && avmMatchLrAddress(h.a, t)).map((h) => ({ date: h.d, ...ex.facts[h.c] }));
+        certs += list.length;
+        bySale[avmSaleKey(address)] = { tenure: t.tenure || null, certs: list };
+      }
+      ex = { done: true, bySale, certs, failed: ex.failed };
+      await env.USAGE.put("avmepcx:" + key, JSON.stringify(ex), { expirationTtl: PD_CACHE_TTL });
+      return json({ done: true, sales: Object.keys(bySale).length, certs, failed: ex.failed }, 200, cors);
+    }
+    if (url.pathname === "/avm-test/inspire") {
+      // Test only (5 Dec 2026, garden/plot pilot Vincent approved): passes one council's free Land Registry INSPIRE
+      // plot outline file through, so the plot test can read it in the browser (the download site sends no CORS
+      // headers). Only that site's INSPIRE zips; nothing stored.
+      const f = url.searchParams.get("f") || "";
+      if (!/^[A-Za-z_]{3,80}\.zip$/.test(f)) return json({ error: "file" }, 400, cors);
+      const h = {}; const range = url.searchParams.get("range"); /* no request object here, so the byte range comes as ?range=bytes=a-b */ if (range && /^bytes=\d*-\d*$/.test(range)) h.Range = range;
+      // Follow redirects by hand (the gov page redirects to a short-lived signed S3 link) and report where it fails.
+      let link = "https://use-land-property-data.service.gov.uk/datasets/inspire/download/" + f, res = null;
+      const trail = [], jar = new Map();
+      try {
+        for (let hop = 0; hop < 6; hop++) {
+          const isGov = /^https:\/\/use-land-property-data\.service\.gov\.uk\//.test(link);
+          res = await fetch(link, { headers: isGov ? { "User-Agent": "Mozilla/5.0 (compatible; vs-valuation-test)", Accept: "*/*", ...(jar.size ? { Cookie: [...jar].map(([k, v]) => k + "=" + v).join("; ") } : {}) } : h, redirect: "manual" });
+          // The gov site sets session cookies on a redirect and expects them back (otherwise it loops), so keep them.
+          const sc = typeof res.headers.getSetCookie === "function" ? res.headers.getSetCookie() : (res.headers.get("Set-Cookie") ? [res.headers.get("Set-Cookie")] : []);
+          for (const c of sc) { const m = /^\s*([^=;\s]+)=([^;]*)/.exec(c); if (m) jar.set(m[1], m[2]); }
+          const loc = res.headers.get("Location");
+          trail.push(res.status + " " + new URL(link).host + (loc ? " -> " + new URL(loc, link).pathname.slice(0, 80) : "") + (sc.length ? " cookies:" + sc.map((c) => c.split("=")[0]).join(",") : ""));
+          if (res.status >= 300 && res.status < 400 && loc) { link = new URL(loc, link).toString(); continue; }
+          break;
+        }
+      } catch (e) {
+        return json({ error: "fetch failed", detail: String(e && e.message || e).slice(0, 200), trail }, 502, cors);
+      }
+      if (url.searchParams.get("debug") === "1" || !res.ok) return json({ status: res.status, trail, type: res.headers.get("Content-Type"), len: res.headers.get("Content-Length") }, res.ok ? 200 : 502, cors);
+      const oh = new Headers(cors); oh.set("Content-Type", "application/zip");
+      for (const k of ["Content-Length", "Content-Range", "Accept-Ranges"]) { const v = res.headers.get(k); if (v) oh.set(k, v); }
+      oh.set("Access-Control-Expose-Headers", "Content-Length, Content-Range");
+      return new Response(res.body, { status: res.status, headers: oh });
+    }
+    if (url.pathname === "/avm-test/uprn") {
+      // Test only (5 Dec 2026, garden/plot test): each sold home's UPRN from its energy certificate listing, for one
+      // built area, so plot outlines can be matched offline. Open data; cached per area (avmuprn:<pc>).
+      const pc = pdPostcode(url.searchParams.get("pc") || "");
+      if (!pc) return json({ error: "postcode" }, 400, cors);
+      const key = pc.replace(" ", "");
+      const hit = JSON.parse(await env.USAGE.get("avmuprn:" + key) || "null");
+      if (hit && url.searchParams.get("redo") !== "1") return json(hit, 200, cors);
+      const rows = JSON.parse(await env.USAGE.get("avmlr:" + key) || "[]");
+      const auth = { Accept: "application/json", Authorization: "Bearer " + (env.EPC_API_TOKEN || env.EPC_API_KEY) };
+      const pcs = [...new Set(rows.map((r) => avmPostcodeOf(r.address)).filter(Boolean))];
+      const out = {}; let sample = null, failed = 0;
+      for (let i = 0; i < pcs.length; i += 10) {
+        await Promise.all(pcs.slice(i, i + 10).map(async (p) => {
+          try {
+            const res = await fetch(`${EPC_BASE}/api/domestic/search?postcode=${encodeURIComponent(p)}&page_size=500`, { headers: auth });
+            if (!res.ok) { failed++; return; }
+            const data = ((await res.json()) || {}).data || [];
+            if (!sample && data[0]) sample = Object.keys(data[0]);
+            const homes = data.map((r) => ({ address: [r.addressLine1, r.addressLine2, r.addressLine3, r.addressLine4].filter(Boolean).join(", ").trim(), cert: String(r.certificateNumber || ""), date: String(r.registrationDate || "").slice(0, 10), uprn: epcFind(r, ["uprn", "UPRN"]) }));
+            for (const r of rows) if (avmPostcodeOf(r.address) === p) { const h = epcMatchComp(homes, r.address); if (h && h.uprn) out[avmSaleKey(r.address)] = String(h.uprn); }
+          } catch (e) { failed++; }
+        }));
+      }
+      const res = { pc, rows: rows.length, withUprn: Object.keys(out).length, failed, sampleKeys: sample, uprn: out };
+      await env.USAGE.put("avmuprn:" + key, JSON.stringify(res), { expirationTtl: PD_CACHE_TTL });
+      return json(res, 200, cors);
+    }
+    if (url.pathname === "/avm-test/learn") {
+      // Weekly learning loop data (5 Dec 2026): built areas, matched asking -> sold pairs and their gaps, the live
+      // tuning. Public listing facts and Land Registry only; no member data.
+      const list = async (prefix) => { const out = []; let c; do { const pg = await env.USAGE.list({ prefix, cursor: c, limit: 1000 }); out.push(...pg.keys.map((k) => k.name.slice(prefix.length))); c = pg.list_complete ? null : pg.cursor; } while (c); return out; };
+      const [areas, pairAreas, fwdAreas, roomsDone, roomsBusy] = await Promise.all([list("avmlr:"), list("avmpair:"), list("avmfwd:"), list("avmrooms:ok:"), list("avmrooms:st:")]);
+      const pairs = [];
+      let checked = 0;
+      for (const a of pairAreas.filter((x) => x !== "day")) { const st = JSON.parse(await env.USAGE.get("avmpair:" + a) || "null"); if (st) { checked += Object.keys(st.checked || {}).length; pairs.push(...(st.pairs || []).map((p) => ({ area: a, ...p }))); } }
+      let tracked = 0;
+      if (url.searchParams.get("tracked") === "1") for (const a of fwdAreas) { const f = JSON.parse(await env.USAGE.get("avmfwd:" + a) || "null"); tracked += (f && f.list ? f.list.length : 0); }
+      return json({ at: new Date().toISOString(), areas, forwardAreas: fwdAreas.length, tracked: tracked || undefined, checked, pairs, gaps: avmPairStats(pairs), tune: avmTuning(env), rooms: { areasDone: roomsDone.length, inProgress: roomsBusy, on: env.AVM_ROOMS_DB === "1" } }, 200, cors);
+    }
     if (url.pathname === "/avm-test/dump") {
       // Test only (4 Dec 2026): one tested area's sales, growth and postcode locations as JSON, so model ideas can be
       // back-tested offline in seconds. Cached data only (no credits); public Land Registry and EPC facts.
@@ -4147,6 +5390,8 @@ async function handleAvmTest(env, url, cors) {
       const ef = JSON.parse(await env.USAGE.get("avmepcf:" + pc.replace(" ", "")) || "null");
       const map = (ef && ef.done && ef.bySale) || {};
       sold = sold.map((r) => { const f = map[avmSaleKey(r.address)]; return f ? { ...r, era: f.era, form: f.form } : r; });
+      const exd = JSON.parse(await env.USAGE.get("avmepcx:" + pc.replace(" ", "")) || "null");
+      if (exd && exd.done) sold = sold.map((r) => { const x = exd.bySale[avmSaleKey(r.address)]; return x ? { ...r, tenure: r.tenure || x.tenure, epcx: x.certs } : r; });
       const geo = await geoForSales(env, pc, sold);
       return json({ pc, area, sold, geo }, 200, cors);
     }
@@ -6474,6 +7719,7 @@ async function handleAdminDash(request, env, url, cors) {
     return json({ ok: true, range, unit, from: custom ? custom.from.toISOString().slice(0, 10) : undefined, to: custom ? custom.to.toISOString().slice(0, 10) : undefined,
       ...memberTrends(all, vals, checks, xrays, range, now, custom) }, 200, cors);
   }
+  if (url.pathname.startsWith("/admin/valreports")) { const r = await valrepAdmin(request, env, url, cors); if (r) return r; }
   if (request.method === "GET" && url.pathname === "/admin/enquiries") {
     const rows = (await listAll(env, "entq:", 2000)).map(({ _key, ...r }) => r);
     return json({ ok: true, enquiries: rows }, 200, cors);
@@ -6563,7 +7809,7 @@ function adminPage() {
 }
 
 // ADMIN_HTML start (made by scripts/embed-admin.mjs from admin/admin.html, do not edit here)
-const ADMIN_HTML = "<!doctype html>\n<html lang=\"en-GB\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<meta name=\"robots\" content=\"noindex, nofollow\">\n<title>Valuation Secrets Admin</title>\n<style>\n/* Valuation Secrets admin: brand tokens (same palette as the member area). */\n:root {\n  --olive: #9FA725; --olive-dk: #868D1C; --olive-lt: #F1F3DA;\n  --teal: #074F6E; --teal-dk: #063F58; --deep: #063F58; --teal-lt: #E3EEF2; --teal-xl: #F2F7F9;\n  --bg: #EAF0F2; --card: #fff; --line: #D6E2E7; --line-2: #BFD0D7;\n  --ink: #0B2530; --muted: #4D6470; --faint: #7A8D96;\n  --red: #B3261E; --amber: #8A5A00; --green: #2F6B12;\n  --radius: 14px; --radius-sm: 10px;\n  --shadow: 0 1px 2px rgba(11,37,48,.06), 0 6px 18px rgba(11,37,48,.06);\n  --focus: 0 0 0 3px rgba(159,167,37,.55);\n}\n* { box-sizing: border-box; }\nhtml { -webkit-text-size-adjust: 100%; }\nbody { margin: 0; font-family: system-ui, -apple-system, BlinkMacSystemFont, \"Segoe UI\", Roboto, Helvetica, Arial, sans-serif; background: var(--bg); color: var(--ink); font-size: 15px; line-height: 1.45; }\na { color: var(--teal); text-underline-offset: 2px; }\na:hover { color: var(--teal-dk); }\na:focus-visible { outline: none; box-shadow: var(--focus); border-radius: 4px; }\n\n/* Header: brand bar with olive rule, logo, tabs */\nheader { position: sticky; top: 0; z-index: 20; background: var(--deep); color: #fff; padding: 0 24px; display: flex; align-items: center; gap: 6px 18px; flex-wrap: nowrap; border-bottom: 3px solid var(--olive); box-shadow: 0 2px 10px rgba(6,63,88,.18); }\nheader h1 { font-size: 18px; margin: 0; font-weight: 700; letter-spacing: -.01em; display: flex; align-items: center; gap: 10px; padding: 12px 0; white-space: nowrap; }\nheader h1 .wm > span { color: var(--olive); }\nheader h1 .mark { width: 32px; height: 32px; flex: none; }\nheader h1 .tag { font-size: 10.5px; font-weight: 700; letter-spacing: .12em; text-transform: uppercase; color: var(--deep); background: var(--olive); border-radius: 999px; padding: 3px 8px; }\nnav { display: flex; gap: 0; flex-wrap: nowrap; overflow-x: auto; flex: 1 1 auto; min-width: 0; scrollbar-width: none; align-self: stretch; }\nnav::-webkit-scrollbar { display: none; }\nnav button { position: relative; background: transparent; color: #C9DCE4; border: 0; padding: 0 11px; min-height: 56px; font: inherit; font-size: 14.5px; font-weight: 600; cursor: pointer; white-space: nowrap; border-radius: 0; transition: color .15s, background-color .15s; }\nnav button::after { content: \"\"; position: absolute; left: 10px; right: 10px; bottom: 0; height: 3px; border-radius: 3px 3px 0 0; background: transparent; transition: background-color .15s; }\nnav button:hover { color: #fff; background: rgba(255,255,255,.06); }\nnav button.on { color: #fff; }\nnav button.on::after { background: var(--olive); }\nnav button:focus-visible { outline: none; box-shadow: inset var(--focus); }\nheader .right { margin-left: auto; display: flex; gap: 10px; align-items: center; font-size: 13px; color: #C9DCE4; padding: 10px 0; flex: none; white-space: nowrap; }\nheader .right .btn { min-height: 34px; }\nheader .right #meName { color: #fff; font-weight: 600; }\nheader .btn.alt { background: transparent; color: #fff; border-color: rgba(255,255,255,.5); }\nheader .btn.alt:hover { background: rgba(255,255,255,.12); color: #fff; border-color: #fff; }\n\n/* Page */\nmain { max-width: 1240px; margin: 0 auto; padding: 26px 24px 64px; }\n#pageHead { margin: 0 0 18px; }\n#pageHead h2 { margin: 0; font-size: 26px; line-height: 1.2; font-weight: 700; letter-spacing: -.015em; color: var(--deep); }\n#pageHead p { margin: 4px 0 0; color: var(--muted); font-size: 14.5px; }\n.card { background: var(--card); border: 1px solid var(--line); border-radius: var(--radius); padding: 22px 24px; margin-bottom: 18px; box-shadow: var(--shadow); }\n.card h2 { font-size: 17px; line-height: 1.3; margin: 0 0 14px; color: var(--deep); font-weight: 700; display: flex; align-items: center; gap: 10px; }\n.card h2::before { content: \"\"; width: 4px; height: 18px; border-radius: 2px; background: var(--olive); flex: none; }\n.card.muted { box-shadow: none; }\n.card > p.muted:first-of-type { margin-top: -4px; }\n.muted { color: var(--muted); font-size: 13.5px; }\n.wrap + .muted, .wrap + p, .charts + .muted { margin-top: 12px; }\n\n/* KPI tiles */\n.tiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 14px; margin-bottom: 18px; }\n.tile { background: var(--card); border: 1px solid var(--line); border-top: 3px solid var(--teal); border-radius: var(--radius); padding: 16px 18px 18px; box-shadow: var(--shadow); display: flex; flex-direction: column-reverse; justify-content: flex-end; gap: 6px; min-height: 108px; }\n.tile .n { font-size: 30px; line-height: 1.1; font-weight: 750; color: var(--deep); font-variant-numeric: tabular-nums; letter-spacing: -.02em; }\n.tile .l { font-size: 11.5px; font-weight: 700; letter-spacing: .07em; text-transform: uppercase; color: var(--muted); line-height: 1.35; }\n.tiles.keys { grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); }\n.tile.key { border-top: 4px solid var(--olive); min-height: 124px; padding: 18px 22px 20px; }\n.tile.key .n { font-size: 38px; }\n.tile.key .l { font-size: 12px; color: var(--deep); }\n.tiles:not(.keys) { grid-template-columns: repeat(auto-fill, minmax(165px, 1fr)); }\n.tiles:not(.keys) .tile { min-height: 96px; padding: 14px 16px 16px; }\n.tiles:not(.keys) .tile .n { font-size: 26px; }\n\n/* Tables */\n.wrap { overflow-x: auto; border: 1px solid var(--line); border-radius: var(--radius-sm); -webkit-overflow-scrolling: touch; }\ntable { width: 100%; border-collapse: collapse; font-size: 14px; font-variant-numeric: tabular-nums; }\nth, td { text-align: left; padding: 11px 14px; border-bottom: 1px solid var(--line); vertical-align: top; }\nthead th { position: sticky; top: 0; background: var(--teal-xl); font-size: 11.5px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); font-weight: 700; white-space: nowrap; border-bottom: 1px solid var(--line-2); }\ntbody tr:last-child td { border-bottom: 0; }\ntbody tr:nth-child(even) td { background: #FAFCFD; }\ntd.num, th.num { text-align: right; white-space: nowrap; }\ntd.num { font-weight: 600; color: var(--deep); }\ntr.click { cursor: pointer; }\ntr.click:hover td { background: var(--teal-lt); }\ntr.click:focus-visible td { background: var(--teal-lt); }\ntr.click td:first-child { color: var(--teal); font-weight: 600; }\ntd b, td strong { color: var(--deep); }\ntd.when, .res b { white-space: nowrap; }\n.res b { font-size: 15.5px; margin-right: 8px; }\n.res .muted { font-size: 12.5px; margin-top: 2px; }\n.conf { display: inline-block; font-size: 11px; font-weight: 700; letter-spacing: .04em; text-transform: uppercase; padding: 1px 7px; border-radius: 999px; vertical-align: 1px; background: var(--teal-lt); color: var(--teal); }\n.conf.c-high { background: #E6F2DA; color: var(--green); }\n.conf.c-low { background: #FBEFD2; color: var(--amber); }\n\n/* Status pills */\n.pill { display: inline-flex; align-items: center; gap: 6px; padding: 3px 10px; border-radius: 999px; font-size: 12px; font-weight: 700; background: var(--teal-lt); color: var(--deep); white-space: nowrap; line-height: 1.4; }\n.pill::before { content: \"\"; width: 6px; height: 6px; border-radius: 50%; background: currentColor; opacity: .85; }\n.pill.on { background: #E6F2DA; color: var(--green); }\n.pill.trial { background: #FBEFD2; color: var(--amber); }\n.pill.off { background: #FBE4E2; color: var(--red); }\n.pill.test { background: #ECE7F6; color: #5B3E96; }\n\n/* Forms and filters */\n.bar { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; margin-bottom: 14px; }\ninput, select, textarea { font: inherit; font-size: 14.5px; padding: 9px 12px; min-height: 40px; border: 1px solid var(--line-2); border-radius: var(--radius-sm); background: #fff; color: var(--ink); max-width: 100%; transition: border-color .15s, box-shadow .15s; }\ninput::placeholder, textarea::placeholder { color: var(--faint); }\ninput:hover, select:hover, textarea:hover { border-color: #93AEB9; }\ninput:focus, select:focus, textarea:focus { outline: none; border-color: var(--teal); box-shadow: 0 0 0 3px rgba(7,79,110,.18); }\nselect { -webkit-appearance: none; appearance: none; padding-right: 34px; cursor: pointer; background-image: url(\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='8' viewBox='0 0 12 8'%3E%3Cpath d='M1 1.5l5 5 5-5' fill='none' stroke='%23074F6E' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E\"); background-repeat: no-repeat; background-position: right 12px center; }\ninput[type=checkbox], input[type=radio] { min-height: 0; width: 17px; height: 17px; accent-color: var(--teal); vertical-align: -3px; cursor: pointer; }\ninput[type=date] { cursor: pointer; }\ntextarea { width: 100%; min-height: 70px; }\ninput[type=number] { width: 90px; }\nlabel { display: block; font-size: 13px; font-weight: 600; color: var(--muted); margin-bottom: 5px; }\n.bar > label { margin: 0; }\n.bar > input[type=checkbox] + label { flex: 1 1 0; min-width: 0; cursor: pointer; }\n.grid2 { display: grid; grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); gap: 14px; }\n\n/* Buttons */\n.btn { display: inline-flex; align-items: center; justify-content: center; gap: 6px; background: var(--teal); color: #fff; border: 1px solid var(--teal); border-radius: 999px; padding: 9px 18px; min-height: 40px; font: inherit; font-size: 14px; font-weight: 700; line-height: 1.2; cursor: pointer; text-decoration: none; white-space: nowrap; box-shadow: 0 1px 2px rgba(6,63,88,.18); transition: background-color .15s, border-color .15s, color .15s, box-shadow .15s, transform .05s; }\n.btn:hover { background: var(--teal-dk); border-color: var(--teal-dk); box-shadow: 0 3px 10px rgba(6,63,88,.22); }\n.btn:active { transform: translateY(1px); box-shadow: none; }\n.btn:focus-visible { outline: none; box-shadow: var(--focus); }\n.btn.alt { background: #fff; color: var(--teal); border: 1.5px solid var(--teal); box-shadow: none; }\n.btn.alt:hover { background: var(--teal-lt); color: var(--teal-dk); border-color: var(--teal-dk); }\n.btn.olive { background: var(--olive); border-color: var(--olive); color: var(--ink); }\n.btn.olive:hover { background: var(--olive-dk); border-color: var(--olive-dk); color: #fff; }\n.btn:disabled, .btn:disabled:hover { opacity: .5; cursor: not-allowed; transform: none; box-shadow: none; }\n.btn:disabled:hover { background: inherit; }\n.btn.alt:disabled:hover { background: #fff; }\n\n.msg { margin-top: 10px; font-size: 14px; font-weight: 600; }\n.msg.err { color: var(--red); }\n.msg.ok { color: var(--green); }\n.card.msg.err { border-left: 4px solid var(--red); }\n.fp { margin: 6px 0 0; font-size: 14px; text-align: right; }\n.hide { display: none !important; }\n.detail { border-left: 4px solid var(--olive); }\n.kv { display: grid; grid-template-columns: 170px 1fr; gap: 8px 14px; font-size: 14px; margin-bottom: 16px; }\n.kv div:nth-child(odd) { color: var(--muted); }\n.kv div:nth-child(even) { color: var(--ink); font-weight: 600; }\n.actions { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 14px; }\ndetails > summary { cursor: pointer; color: var(--teal); font-weight: 600; border-radius: 6px; }\ndetails > summary:hover { color: var(--teal-dk); text-decoration: underline; text-underline-offset: 2px; }\ndetails > summary:focus-visible { outline: none; box-shadow: var(--focus); }\n\n/* Sign-in */\n#login { max-width: 420px; margin: 72px auto; padding: 30px 30px 24px; border-top: 4px solid var(--olive); }\n#login h2 { font-size: 22px; }\n#login label { margin-top: 12px; }\n#login .actions .btn { width: 100%; }\n\n/* Charts */\n.charts { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 470px), 1fr)); gap: 18px; }\n.charts .card { margin-bottom: 0; }\n.chart h3 { font-size: 16px; margin: 0 0 2px; color: var(--deep); font-weight: 700; }\n.chart .sub { font-size: 13px; color: var(--muted); margin-bottom: 10px; }\n.chart .plot { position: relative; }\n.chart svg { display: block; width: 100%; height: 230px; overflow: visible; }\n.chart svg text { font-size: 11px; fill: var(--muted); font-variant-numeric: tabular-nums; }\n.chart .legend { display: flex; gap: 6px 16px; flex-wrap: wrap; font-size: 13px; font-weight: 600; color: var(--ink); margin: 6px 0 6px; }\n.chart .legend span::before { content: \"\"; display: inline-block; width: 10px; height: 10px; border-radius: 3px; background: var(--c); margin-right: 7px; vertical-align: -1px; }\n.chart .tip { position: absolute; pointer-events: none; background: #fff; border: 1px solid var(--line); border-radius: 10px; box-shadow: 0 8px 24px rgba(6,63,88,.16); padding: 10px 12px; font-size: 13px; min-width: 160px; display: none; z-index: 2; }\n.chart .tip b { display: block; margin-bottom: 6px; color: var(--deep); }\n.chart .tip div { display: flex; justify-content: space-between; gap: 14px; font-variant-numeric: tabular-nums; }\n.chart .tip i { display: inline-block; width: 8px; height: 8px; border-radius: 2px; margin-right: 6px; }\n.chart details { margin-top: 8px; font-size: 13px; }\n.seg { display: inline-flex; flex-wrap: wrap; background: #fff; border: 1px solid var(--line-2); border-radius: 999px; padding: 3px; gap: 2px; }\n.seg button { border: 0; background: transparent; padding: 7px 14px; border-radius: 999px; font: inherit; font-size: 13.5px; font-weight: 600; cursor: pointer; color: var(--muted); transition: background-color .15s, color .15s; }\n.seg button:hover { color: var(--teal); background: var(--teal-lt); }\n.seg button.on { background: var(--teal); color: #fff; }\n.seg button:focus-visible { outline: none; box-shadow: var(--focus); }\n\n.pwwrap { position: relative; display: block; }\n.pwwrap input { padding-right: 64px; }\n.pwshow { position: absolute; right: 6px; top: 50%; transform: translateY(-50%); background: none; border: 0; color: var(--teal); font: inherit; font-size: 13px; font-weight: 700; cursor: pointer; padding: 4px 8px; border-radius: 6px; }\n.pwshow:hover { background: var(--teal-lt); }\n.pwshow:focus-visible { outline: none; box-shadow: var(--focus); }\n\n/* Tablet and phone */\n@media (max-width: 1360px) { header .right #meName { display: none; } }\n@media (max-width: 1100px) {\n  header { padding: 0 16px; flex-wrap: wrap; }\n  header h1 { order: 1; }\n  header .right { order: 2; }\n  nav { order: 3; flex-basis: 100%; margin: 0 -16px; padding: 0 8px; border-top: 1px solid rgba(255,255,255,.1); }\n  nav button { min-height: 46px; }\n}\n@media (max-width: 640px) {\n  main { padding: 18px 14px 48px; }\n  header h1 .tag { display: none; }\n  header .right #stamp, header .right #meName { display: none; }\n  #pageHead h2 { font-size: 22px; }\n  .card { padding: 18px 16px; }\n  .tiles { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }\n  .tile { min-height: 96px; padding: 14px; }\n  .tile .n, .tiles:not(.keys) .tile .n { font-size: 24px; }\n  .tiles.keys { grid-template-columns: 1fr; }\n  .tile.key { min-height: 0; }\n  .tile.key .n { font-size: 30px; }\n  .kv { grid-template-columns: 1fr; }\n  .kv div:nth-child(odd) { margin-top: 6px; }\n  .bar > input:not([type=checkbox]):not([type=radio]), .bar > select { flex: 1 1 100%; min-width: 0 !important; width: 100% !important; }\n  header { padding: 0 12px; gap: 6px 10px; }\n  header h1 { gap: 8px; padding: 10px 0; }\n  header h1 .mark { width: 28px; height: 28px; }\n  header h1 .wm { font-size: 15px; line-height: 1.15; max-width: 130px; white-space: normal; }\n  header .right { gap: 6px; padding: 8px 0; }\n  header .right .btn { padding: 6px 12px; min-height: 32px; font-size: 13px; }\n  nav { margin: 0 -12px; }\n  .bar > .btn { flex: 1 1 auto; }\n}\n@media (prefers-reduced-motion: reduce) { * { transition: none !important; } }\n</style>\n</head>\n<body>\n<header>\n  <h1><svg class=\"mark\" viewBox=\"0 0 32 32\" aria-hidden=\"true\"><path d=\"M4 15.5 16 5l12 10.5\" fill=\"none\" stroke=\"#fff\" stroke-width=\"2.6\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/><path d=\"M7.5 13.5V27h17V13.5\" fill=\"none\" stroke=\"#fff\" stroke-width=\"2.6\" stroke-linejoin=\"round\"/><rect x=\"11\" y=\"19\" width=\"2.8\" height=\"5.5\" rx=\".6\" fill=\"#9FA725\"/><rect x=\"14.6\" y=\"16.5\" width=\"2.8\" height=\"8\" rx=\".6\" fill=\"#9FA725\"/><rect x=\"18.2\" y=\"14\" width=\"2.8\" height=\"10.5\" rx=\".6\" fill=\"#9FA725\"/></svg><span class=\"wm\">Valuation <span>Secrets</span> Admin</span></h1>\n  <nav id=\"tabs\" class=\"hide\">\n    <button data-tab=\"overview\" class=\"on\">Overview</button>\n    <button data-tab=\"members\">Members</button>\n    <button data-tab=\"valuations\">Valuations</button>\n    <button data-tab=\"plans\">Plans</button>\n    <button data-tab=\"promos\">Promo codes</button>\n    <button data-tab=\"pap\">PAP members</button>\n    <button data-tab=\"enquiries\">Enterprise</button>\n    <button data-tab=\"content\">Site content</button>\n    <button data-tab=\"admins\">Admin users</button>\n  </nav>\n  <div class=\"right hide\" id=\"who\"><span id=\"meName\"></span><span id=\"stamp\"></span><button class=\"btn alt\" id=\"refresh\" style=\"padding:5px 10px\">Refresh</button><button class=\"btn alt\" id=\"logout\" style=\"padding:5px 10px\">Sign out</button></div>\n</header>\n\n<main>\n  <div id=\"pageHead\" class=\"hide\"><h2 id=\"pageTitle\"></h2><p id=\"pageSub\"></p></div>\n  <div id=\"login\" class=\"card\">\n    <h2>Admin sign-in</h2>\n    <form id=\"emailForm\">\n      <label for=\"lemail\">Email</label>\n      <input type=\"email\" id=\"lemail\" autocomplete=\"username\" style=\"width:100%\" required>\n      <label for=\"lpw\">Password</label>\n      <input type=\"password\" id=\"lpw\" autocomplete=\"current-password\" style=\"width:100%\" required>\n      <p class=\"fp\"><a href=\"#\" class=\"toForgot\">Forgot password?</a></p>\n      <div class=\"actions\"><button class=\"btn\" type=\"submit\">Sign in</button></div>\n      <p class=\"muted\">You stay signed in on this computer for 30 days, until you sign out. No password yet? Ask another admin to send you a link from Admin users.</p>\n      <p><a href=\"#\" id=\"usePass\">Use the admin passcode instead</a></p>\n    </form>\n    <form id=\"loginForm\" class=\"hide\">\n      <p class=\"muted\">Enter the admin passcode. It is kept in this browser tab only and forgotten when you close it.</p>\n      <input type=\"password\" id=\"pass\" autocomplete=\"off\" style=\"width:100%\" placeholder=\"Admin passcode\" required>\n      <p class=\"fp\"><a href=\"#\" class=\"toForgot\">Forgot the passcode? Reset your own password instead</a></p>\n      <div class=\"actions\"><button class=\"btn\" type=\"submit\">Sign in</button></div>\n      <p><a href=\"#\" id=\"useEmail\">Sign in with email instead</a></p>\n    </form>\n    <form id=\"setForm\" class=\"hide\">\n      <p id=\"setIntro\"></p>\n      <label for=\"spw\">New password (at least 8 characters)</label>\n      <input type=\"password\" id=\"spw\" autocomplete=\"new-password\" minlength=\"8\" style=\"width:100%\" required>\n      <label for=\"spw2\">Type it again</label>\n      <input type=\"password\" id=\"spw2\" autocomplete=\"new-password\" minlength=\"8\" style=\"width:100%\" required>\n      <div class=\"actions\"><button class=\"btn\" type=\"submit\">Save password and sign in</button></div>\n      <p class=\"fp\"><a href=\"#\" class=\"toForgot\">Link not working? Email me a new one</a></p>\n    </form>\n    <form id=\"forgotForm\" class=\"hide\">\n      <p class=\"muted\">Enter your admin email and we'll send you a link to set a new password. It works once, for 1 hour.</p>\n      <label for=\"femail\">Email</label>\n      <input type=\"email\" id=\"femail\" autocomplete=\"username\" style=\"width:100%\" required>\n      <div class=\"actions\"><button class=\"btn\" type=\"submit\">Email me a link</button></div>\n      <p><a href=\"#\" class=\"toSignin\">Back to sign in</a></p>\n    </form>\n    <div class=\"msg err\" id=\"loginMsg\"></div>\n  </div>\n\n  <section id=\"overview\" class=\"hide\"></section>\n  <section id=\"members\" class=\"hide\"></section>\n  <section id=\"valuations\" class=\"hide\"></section>\n  <section id=\"plans\" class=\"hide\"></section>\n  <section id=\"promos\" class=\"hide\"></section>\n  <section id=\"pap\" class=\"hide\"></section>\n  <section id=\"enquiries\" class=\"hide\"></section>\n  <section id=\"content\" class=\"hide\"></section>\n  <section id=\"admins\" class=\"hide\"></section>\n</main>\n\n<script>\ndocument.querySelectorAll('#login input[type=password]').forEach(function(inp){\n  var w=document.createElement('span'); w.className='pwwrap'; inp.parentNode.insertBefore(w,inp); w.appendChild(inp);\n  var b=document.createElement('button'); b.type='button'; b.className='pwshow'; b.textContent='Show';\n  b.setAttribute('aria-label','Show password'); b.setAttribute('aria-pressed','false');\n  b.addEventListener('click',function(){ var on=inp.type==='password'; inp.type=on?'text':'password'; b.textContent=on?'Hide':'Show'; b.setAttribute('aria-label',on?'Hide password':'Show password'); b.setAttribute('aria-pressed',String(on)); inp.focus(); });\n  w.appendChild(b);\n});\n\n(function () {\n  var KEY = \"vsAdminKey\", TOK = \"vsAdminToken\";\n  var key = \"\", meEmail = \"\";\n  try { key = sessionStorage.getItem(KEY) || \"\"; } catch (e) {}\n  if (!key) try {\n    var saved = JSON.parse(localStorage.getItem(TOK) || \"null\");\n    if (saved && saved.token && saved.exp > Date.now()) { key = saved.token; meEmail = saved.email || \"\"; }\n  } catch (e) {}\n  var PAGE_SUB = {\n    overview: \"How Valuation Secrets is doing: members, revenue and valuations at a glance.\",\n    members: \"Everyone with a Valuation Secrets account. Click a member to see or change their details.\",\n    valuations: \"Every Instant Valuation and check members have run.\",\n    plans: \"Plans, prices and monthly allowances, with paying members over time.\",\n    promos: \"Codes that give members extra valuations each month.\",\n    pap: \"Franchise licence holders on the free Partner plan until their licence ends.\",\n    enquiries: \"Enterprise enquiries from the plans section. Each one is also saved in GHL with the tag vs-enterprise-enquiry.\",\n    content: \"The announcement banner and quick valuation text members see on their dashboard.\",\n    admins: \"People who can sign in to this admin dashboard.\"\n  };\n  var TABS = [\"overview\", \"members\", \"valuations\", \"plans\", \"promos\", \"pap\", \"enquiries\", \"content\", \"admins\"];\n  var cache = {};\n  var STATUSES = [\"active\", \"trialing\", \"past_due\", \"paused\", \"cancelled\"];\n  var PLAN_NAMES = { trial: \"Free trial\", starter: \"Starter\", pro: \"Pro\", investor: \"Investor\", partner: \"Partner\" };\n  var TOOL_NAMES = { commercial: \"Commercial valuation\", hmo: \"HMO Valuation\", reno: \"Renovation estimate\" };\n\n  function $(id) { return document.getElementById(id); }\n  function el(tag, attrs, kids) {\n    var e = document.createElement(tag);\n    if (attrs) Object.keys(attrs).forEach(function (k) {\n      if (k === \"text\") e.textContent = attrs[k];\n      else if (k === \"cls\") e.className = attrs[k];\n      else if (k.slice(0, 2) === \"on\") e.addEventListener(k.slice(2), attrs[k]);\n      else e.setAttribute(k, attrs[k]);\n    });\n    (kids || []).forEach(function (c) { if (c != null) e.appendChild(typeof c === \"string\" ? document.createTextNode(c) : c); });\n    return e;\n  }\n  function gbp(n, dp) { if (n == null || n === \"\") return \"\"; return \"£\" + Number(n).toLocaleString(\"en-GB\", { minimumFractionDigits: dp || 0, maximumFractionDigits: dp || 0 }); }\n  function day(t) { if (!t) return \"\"; var d = new Date(t); return isNaN(d) ? String(t) : d.toLocaleDateString(\"en-GB\", { day: \"numeric\", month: \"short\", year: \"numeric\" }); }\n  function when(t) { if (!t) return \"\"; var d = new Date(t); return isNaN(d) ? String(t) : d.toLocaleString(\"en-GB\", { day: \"numeric\", month: \"short\", hour: \"2-digit\", minute: \"2-digit\", timeZone: \"Europe/London\" }); }\n  function statusPill(m) {\n    if (!m.active) return el(\"span\", { cls: \"pill off\", text: (m.status || \"off\").replace(/_/g, \" \") });\n    if (/^trial/.test(m.status)) return el(\"span\", { cls: \"pill trial\", text: \"trial\" });\n    return el(\"span\", { cls: \"pill on\", text: \"active\" });\n  }\n  function table(head, rows, opts) {\n    opts = opts || {};\n    var thead = el(\"tr\", null, head.map(function (h, i) { var num = opts.num ? opts.num.indexOf(i) >= 0 : /^(Value|Used|Price|Monthly|Annual|Cost|Count|Range)/.test(h); return el(\"th\", { cls: num ? \"num\" : \"\", text: h }); }));\n    var body = rows.length ? rows : [el(\"tr\", null, [el(\"td\", { colspan: String(head.length), cls: \"muted\", text: opts.empty || \"Nothing yet.\" })])];\n    return el(\"div\", { cls: \"wrap\" }, [el(\"table\", null, [el(\"thead\", null, [thead]), el(\"tbody\", null, body)])]);\n  }\n  function td(v, cls) { return el(\"td\", { cls: cls || \"\" }, [typeof v === \"string\" || typeof v === \"number\" ? String(v) : v]); }\n\n  function api(path, body) {\n    var init = { headers: { Authorization: \"Bearer \" + key } };\n    if (body) { init.method = \"POST\"; init.headers[\"Content-Type\"] = \"application/json\"; init.body = JSON.stringify(body); }\n    return fetch(path, init).then(function (r) {\n      return r.json().catch(function () { return {}; }).then(function (d) {\n        if (r.status === 401) { signOut(d.error || \"Please sign in again.\"); throw new Error(d.error || \"Please sign in again.\"); }\n        if (!r.ok) throw new Error(d.error || (\"Error \" + r.status));\n        return d;\n      });\n    });\n  }\n\n  function signOut(msg) {\n    key = \"\"; meEmail = \"\"; cache = {};\n    try { sessionStorage.removeItem(KEY); } catch (e) {}\n    try { localStorage.removeItem(TOK); } catch (e) {}\n    $(\"login\").classList.remove(\"hide\"); $(\"tabs\").classList.add(\"hide\"); $(\"who\").classList.add(\"hide\"); $(\"pageHead\").classList.add(\"hide\");\n    TABS.forEach(function (t) { $(t).classList.add(\"hide\"); });\n    form(\"emailForm\");\n    $(\"loginMsg\").textContent = msg || \"\";\n  }\n\n  var current = \"overview\";\n  function show(tab) {\n    current = tab;\n    Array.prototype.forEach.call(document.querySelectorAll(\"#tabs button\"), function (b) { b.classList.toggle(\"on\", b.getAttribute(\"data-tab\") === tab); });\n    TABS.forEach(function (t) { $(t).classList.toggle(\"hide\", t !== tab); });\n    var tb = document.querySelector('#tabs button[data-tab=\"' + tab + '\"]');\n    $(\"pageTitle\").textContent = tb ? tb.textContent : \"\";\n    $(\"pageSub\").textContent = PAGE_SUB[tab] || \"\";\n    try { history.replaceState(null, \"\", \"#\" + tab); } catch (e) {}\n    load(tab);\n  }\n  function loading(sec) { sec.textContent = \"\"; sec.appendChild(el(\"div\", { cls: \"card muted\", text: \"Loading...\" })); }\n  function failed(sec, e) { sec.textContent = \"\"; sec.appendChild(el(\"div\", { cls: \"card msg err\", text: e.message })); }\n  function stamp() { $(\"stamp\").textContent = \"Updated \" + new Date().toLocaleTimeString(\"en-GB\", { hour: \"2-digit\", minute: \"2-digit\" }); }\n\n  function load(tab, force) {\n    var sec = $(tab);\n    if (cache[tab] && !force) return;\n    cache[tab] = true;\n    loading(sec);\n    var p = tab === \"overview\" ? loadOverview(sec) : tab === \"members\" ? loadMembers(sec) : tab === \"valuations\" ? loadValuations(sec) : tab === \"content\" ? loadContent(sec) : tab === \"admins\" ? loadAdmins(sec) : tab === \"promos\" ? loadPromos(sec) : tab === \"pap\" ? loadPap(sec) : tab === \"enquiries\" ? loadEnquiries(sec) : loadPlans(sec);\n    p.then(stamp).catch(function (e) { cache[tab] = false; failed(sec, e); });\n  }\n\n\n  // ---------- Graphs (Overview) ----------\n  var SERIES = [\"#074F6E\", \"#9FA725\", \"#3E9CC2\", \"#C77B1E\"]; // brand order: teal, olive, sky, amber (adjacent pairs distinct)\n  var ONE = \"#074F6E\"; // brand teal for single-series charts\n  var trendRange = \"30d\", trendFrom = \"\", trendTo = \"\";\n  function trendQuery() { return \"/admin/trends?range=\" + trendRange + (trendRange === \"custom\" ? \"&from=\" + trendFrom + \"&to=\" + trendTo : \"\"); }\n  function periodNote(d) {\n    if (d.range !== \"custom\") return null;\n    var f = function (x) { return new Date(x + \"T00:00:00Z\").toLocaleDateString(\"en-GB\", { day: \"numeric\", month: \"short\", year: \"numeric\", timeZone: \"UTC\" }); };\n    return el(\"p\", { cls: \"muted\", style: \"margin:0 0 8px\", text: \"Showing \" + f(d.from) + \" to \" + f(d.to) + \", by \" + (d.unit === \"12m\" ? \"month\" : d.unit === \"12w\" ? \"week\" : \"day\") + \".\" });\n  }\n  var SVGNS = \"http://www.w3.org/2000/svg\";\n  function sv(tag, attrs) { var e = document.createElementNS(SVGNS, tag); Object.keys(attrs || {}).forEach(function (k) { e.setAttribute(k, attrs[k]); }); return e; }\n  function niceMax(v) { if (v <= 0) return 1; var p = Math.pow(10, Math.floor(Math.log10(v))), n = v / p; return (n <= 1 ? 1 : n <= 2 ? 2 : n <= 5 ? 5 : 10) * p; }\n  function bucketLabel(label, range, short) {\n    if (range === \"12m\") return new Date(label + \"-01T00:00:00Z\").toLocaleDateString(\"en-GB\", { month: \"short\", year: short ? undefined : \"numeric\", timeZone: \"UTC\" });\n    var d = new Date(label + \"T00:00:00Z\").toLocaleDateString(\"en-GB\", { day: \"numeric\", month: \"short\", timeZone: \"UTC\" });\n    return range === \"12w\" && !short ? \"Week of \" + d : d;\n  }\n  // opts: { title, sub, kind: \"line\" | \"bars\" | \"stack\", series: [{ key, name, color }], fmt }\n  function chart(rows, range, opts) {\n    var fmt = opts.fmt || function (v) { return String(v); };\n    var box = el(\"div\", { cls: \"card chart\" }, [el(\"h3\", { text: opts.title }), el(\"div\", { cls: \"sub\", text: opts.sub || \"\" })]);\n    if (opts.series.length > 1) box.appendChild(el(\"div\", { cls: \"legend\" }, opts.series.map(function (s) { return el(\"span\", { style: \"--c:\" + s.color, text: s.name }); })));\n    var plot = el(\"div\", { cls: \"plot\" }); box.appendChild(plot);\n    var W = 560, H = 230, L = 44, R = 12, T = 10, B = 26, iw = W - L - R, ih = H - T - B;\n    var svg = sv(\"svg\", { viewBox: \"0 0 \" + W + \" \" + H, preserveAspectRatio: \"none\", role: \"img\", \"aria-label\": opts.title });\n    var n = rows.length;\n    var totals = rows.map(function (r) { return opts.kind === \"stack\" ? opts.series.reduce(function (a, s) { return a + (r[s.key] || 0); }, 0) : Math.max.apply(null, opts.series.map(function (s) { return r[s.key] || 0; })); });\n    var max = niceMax(Math.max.apply(null, totals.concat([0])) * 1.1 / 4) * 4;\n    if (opts.integer && max < 4) max = 4;\n    var y = function (v) { return T + ih - (v / max) * ih; };\n    var step = iw / n, x = function (i) { return L + step * (i + 0.5); };\n    for (var g = 0; g <= 4; g++) {\n      var v = (max / 4) * g;\n      svg.appendChild(sv(\"line\", { x1: L, x2: W - R, y1: y(v), y2: y(v), stroke: g ? \"#e6ecef\" : \"#b8c4ca\", \"stroke-width\": 1 }));\n      var tl = sv(\"text\", { x: L - 6, y: y(v) + 4, \"text-anchor\": \"end\" }); tl.textContent = opts.integer && v % 1 ? \"\" : fmt(v); svg.appendChild(tl);\n    }\n    var every = Math.ceil(n / 6);\n    rows.forEach(function (r, i) {\n      if ((n - 1 - i) % every) return;\n      var t = sv(\"text\", { x: x(i), y: H - 8, \"text-anchor\": \"middle\" }); t.textContent = bucketLabel(r.label, range, true); svg.appendChild(t);\n    });\n    if (opts.kind === \"line\") {\n      opts.series.forEach(function (s) {\n        var d = rows.map(function (r, i) { return (i ? \"L\" : \"M\") + x(i).toFixed(1) + \" \" + y(r[s.key] || 0).toFixed(1); }).join(\" \");\n        if (opts.series.length === 1) svg.appendChild(sv(\"path\", { d: d + \" L\" + x(n - 1) + \" \" + y(0) + \" L\" + x(0) + \" \" + y(0) + \" Z\", fill: s.color, opacity: 0.08 }));\n        svg.appendChild(sv(\"path\", { d: d, fill: \"none\", stroke: s.color, \"stroke-width\": 2, \"stroke-linejoin\": \"round\", \"vector-effect\": \"non-scaling-stroke\" }));\n        var lastV = rows[n - 1][s.key] || 0;\n        svg.appendChild(sv(\"circle\", { cx: x(n - 1), cy: y(lastV), r: 4, fill: s.color, stroke: \"#fff\", \"stroke-width\": 2 }));\n      });\n    } else {\n      var gap = 2, bw = Math.max(2, Math.min(28, step * 0.7));\n      rows.forEach(function (r, i) {\n        if (opts.kind === \"stack\") {\n          var acc = 0;\n          opts.series.forEach(function (s, k) {\n            var v = r[s.key] || 0; if (!v) return;\n            var y0 = y(acc), y1 = y(acc + v); acc += v;\n            var top = opts.series.slice(k + 1).every(function (z) { return !(r[z.key] || 0); });\n            svg.appendChild(sv(\"rect\", { x: x(i) - bw / 2, y: y1, width: bw, height: Math.max(0, y0 - y1 - (acc > v ? gap : 0)), fill: s.color, rx: top ? 3 : 0 }));\n          });\n        } else {\n          var w = (bw - gap * (opts.series.length - 1)) / opts.series.length;\n          opts.series.forEach(function (s, k) {\n            var v = r[s.key] || 0; if (!v) return;\n            svg.appendChild(sv(\"rect\", { x: x(i) - bw / 2 + k * (w + gap), y: y(v), width: w, height: y(0) - y(v), fill: s.color, rx: Math.min(3, w / 2) }));\n          });\n        }\n      });\n    }\n    var hair = sv(\"line\", { y1: T, y2: T + ih, stroke: \"#5d6f78\", \"stroke-width\": 1, \"stroke-dasharray\": \"3 3\", opacity: 0 });\n    svg.appendChild(hair);\n    var tip = el(\"div\", { cls: \"tip\" });\n    var hit = sv(\"rect\", { x: L, y: T, width: iw, height: ih, fill: \"transparent\" });\n    function show(evt) {\n      var rect = svg.getBoundingClientRect(), px = (evt.clientX - rect.left) * (W / rect.width);\n      var i = Math.max(0, Math.min(n - 1, Math.floor((px - L) / step))), r = rows[i];\n      hair.setAttribute(\"x1\", x(i)); hair.setAttribute(\"x2\", x(i)); hair.setAttribute(\"opacity\", 1);\n      tip.textContent = \"\";\n      tip.appendChild(el(\"b\", { text: bucketLabel(r.label, range) }));\n      opts.series.forEach(function (s) { tip.appendChild(el(\"div\", null, [el(\"span\", null, [el(\"i\", { style: \"background:\" + s.color }), s.name]), el(\"span\", { text: fmt(r[s.key] || 0) })])); });\n      if (opts.kind === \"stack\") tip.appendChild(el(\"div\", { style: \"border-top:1px solid var(--line);margin-top:4px;padding-top:4px\" }, [el(\"span\", { text: \"Total\" }), el(\"span\", { text: fmt(totals[i]) })]));\n      tip.style.display = \"block\";\n      var left = (x(i) / W) * rect.width + 12;\n      if (left + 190 > rect.width) left = (x(i) / W) * rect.width - 200;\n      tip.style.left = Math.max(0, left) + \"px\"; tip.style.top = \"8px\";\n    }\n    hit.addEventListener(\"pointermove\", show);\n    hit.addEventListener(\"pointerleave\", function () { tip.style.display = \"none\"; hair.setAttribute(\"opacity\", 0); });\n    svg.appendChild(hit);\n    plot.appendChild(svg); plot.appendChild(tip);\n    var trs = rows.slice().reverse().map(function (r) { return el(\"tr\", null, [td(bucketLabel(r.label, range))].concat(opts.series.map(function (s) { return td(fmt(r[s.key] || 0), \"num\"); }))); });\n    box.appendChild(el(\"details\", null, [el(\"summary\", { text: \"Show as a table\" }), table([range === \"12m\" ? \"Month\" : range === \"12w\" ? \"Week\" : \"Day\"].concat(opts.series.map(function (s) { return s.name; })), trs, { num: opts.series.map(function (s, k) { return k + 1; }) })]));\n    return box;\n  }\n  function drawTrends(holder) {\n    holder.textContent = \"\";\n    holder.appendChild(el(\"div\", { cls: \"card muted\", text: \"Loading graphs...\" }));\n    return api(trendQuery()).then(function (d) {\n      var rows = d.buckets, u = d.unit || trendRange, per = u === \"12m\" ? \"month\" : u === \"12w\" ? \"week\" : \"day\";\n      var int = function (v) { return String(Math.round(v)); };\n      holder.textContent = \"\";\n      var pn = periodNote(d); if (pn) holder.appendChild(pn);\n      holder.appendChild(el(\"div\", { cls: \"charts\" }, [\n        chart(rows, u, { title: \"Members\", sub: \"Paying and on free trial, at the end of each \" + per, kind: \"line\", integer: true, fmt: int,\n          series: [{ key: \"paying\", name: \"Paying\", color: SERIES[0] }, { key: \"trialing\", name: \"On free trial\", color: SERIES[1] }] }),\n        chart(rows, u, { title: \"Estimated monthly revenue\", sub: \"From paying members' plans, at the end of each \" + per, kind: \"line\", fmt: function (v) { return gbp(v); },\n          series: [{ key: \"revenue\", name: \"Monthly revenue\", color: ONE }] }),\n        chart(rows, u, { title: \"Sign-ups and cancellations\", sub: \"New members and members who cancelled or lapsed, each \" + per, kind: \"bars\", integer: true, fmt: int,\n          series: [{ key: \"signups\", name: \"Sign-ups\", color: SERIES[0] }, { key: \"cancels\", name: \"Cancellations\", color: SERIES[1] }] }),\n        chart(rows, u, { title: \"Valuations and checks run\", sub: \"By members, each \" + per + \" (tests left out)\", kind: \"stack\", integer: true, fmt: int,\n          series: [{ key: \"valuations\", name: \"Instant Valuations\", color: SERIES[0] }, { key: \"checks\", name: \"HMO, commercial and renovation checks\", color: SERIES[1] }, { key: \"xrays\", name: \"Equity X-Ray requests\", color: SERIES[2] }] }),\n        chart(rows, u, { title: \"AI check cost\", sub: \"What the HMO, commercial and renovation checks cost us, each \" + per, kind: \"bars\", fmt: function (v) { return gbp(v, 2); },\n          series: [{ key: \"aiCost\", name: \"Cost\", color: ONE }] }),\n      ]));\n      holder.appendChild(el(\"p\", { cls: \"muted\", text: \"Test accounts are left out. Plan and status changes are recorded from 4 December 2026; before that, the graphs work them out from each member's join date and, for cancelled members, the date of their last change. Revenue uses today's plan prices.\" }));\n    });\n  }\n  function trendsCard(title, draw) {\n    title = title || \"How the business is going\"; draw = draw || drawTrends;\n    var holder = el(\"div\");\n    function redraw() { draw(holder).catch(function (e) { holder.textContent = \"\"; holder.appendChild(el(\"div\", { cls: \"card msg err\", text: e.message })); }); }\n    var today = new Date().toISOString().slice(0, 10);\n    var fromIn = el(\"input\", { type: \"date\", max: today, \"aria-label\": \"From\" }), toIn = el(\"input\", { type: \"date\", max: today, \"aria-label\": \"To\" });\n    if (!trendFrom) { trendFrom = new Date(Date.now() - 89 * 86400000).toISOString().slice(0, 10); trendTo = today; }\n    fromIn.value = trendFrom; toIn.value = trendTo;\n    var apply = el(\"button\", { cls: \"btn\", text: \"Show\" });\n    var customBox = el(\"div\", { cls: \"bar\", style: \"margin:0;display:\" + (trendRange === \"custom\" ? \"flex\" : \"none\") }, [el(\"label\", { style: \"margin:0\", text: \"From\" }), fromIn, el(\"label\", { style: \"margin:0\", text: \"to\" }), toIn, apply]);\n    apply.addEventListener(\"click\", function () {\n      if (!fromIn.value || !toIn.value) return;\n      trendFrom = fromIn.value; trendTo = toIn.value; trendRange = \"custom\"; redraw();\n    });\n    var seg = el(\"div\", { cls: \"seg\" }, [[\"30d\", \"Last 30 days\"], [\"12w\", \"Last 12 weeks\"], [\"12m\", \"Last 12 months\"], [\"custom\", \"Custom\"]].map(function (o) {\n      var b = el(\"button\", { cls: o[0] === trendRange ? \"on\" : \"\", text: o[1] });\n      b.addEventListener(\"click\", function () {\n        Array.prototype.forEach.call(seg.children, function (c) { c.classList.toggle(\"on\", c === b); });\n        customBox.style.display = o[0] === \"custom\" ? \"flex\" : \"none\";\n        trendRange = o[0];\n        redraw();\n      });\n      return b;\n    }));\n    var wrap = el(\"div\", null, [el(\"div\", { cls: \"bar\", style: \"margin:8px 0 12px\" }, [el(\"h2\", { text: title, style: \"margin:0;font-size:16px;color:var(--deep)\" }), seg, customBox]), holder]);\n    draw(holder).catch(function (e) { holder.textContent = \"\"; holder.appendChild(el(\"div\", { cls: \"card msg err\", text: e.message })); });\n    return wrap;\n  }\n\n  // ---------- Overview ----------\n  function loadOverview(sec) {\n    return api(\"/admin/overview\").then(function (d) {\n      sec.textContent = \"\";\n      var m = d.members, t = d.thisMonth, pr = d.photoReads;\n      var monthName = new Date(d.month + \"-01T00:00:00Z\").toLocaleDateString(\"en-GB\", { month: \"long\", year: \"numeric\", timeZone: \"UTC\" });\n      function tile(n, l, key) { return el(\"div\", { cls: \"tile\" + (key ? \" key\" : \"\") }, [el(\"div\", { cls: \"n\", text: String(n) }), el(\"div\", { cls: \"l\", text: l })]); }\n      var T = {\n        paying: [m.paying, \"Paying members\"], revenue: [gbp(d.revenue.monthly), \"Estimated monthly revenue\"], valuations: [t.valuations, \"Instant Valuations in \" + monthName],\n        trial: [m.trialing, \"On free trial\"], newm: [m.newThisMonth, \"New in \" + monthName], off: [m.offThisMonth, \"Cancelled or lapsed in \" + monthName],\n        checks: [t.aiChecks, \"HMO, commercial and renovation checks in \" + monthName], cost: [gbp(t.aiCostGbp, 2), \"AI check cost in \" + monthName], xrays: [t.xrays, \"Equity X-Ray requests in \" + monthName],\n        reads: [pr ? pr.day.total + \" / \" + pr.day.failed + \" failed\" : \"-\", \"Photo reads in the last 24 hours\" + (pr && pr.week.total ? \" (7 days: \" + pr.week.failed + \" of \" + pr.week.total + \" failed, \" + pr.week.failRate + \"%)\" : \"\")]\n      };\n      var KEY = [\"paying\", \"revenue\", \"valuations\"]; // the three headline figures\n      sec.appendChild(el(\"div\", { cls: \"tiles keys\" }, KEY.map(function (k) { return tile(T[k][0], T[k][1], true); })));\n      sec.appendChild(el(\"div\", { cls: \"tiles\" }, [\"trial\", \"newm\", \"off\", \"checks\", \"cost\", \"xrays\", \"reads\"].filter(function (k) { return KEY.indexOf(k) < 0; }).map(function (k) { return tile(T[k][0], T[k][1]); })));\n      sec.appendChild(trendsCard());\n      var rows = Object.keys(m.byPlan).map(function (k) {\n        var b = m.byPlan[k];\n        return el(\"tr\", null, [td(PLAN_NAMES[k] || k), td(String(b.active), \"num\"), td(String(b.trialing), \"num\"), td(String(b.off), \"num\")]);\n      });\n      sec.appendChild(el(\"div\", { cls: \"card\" }, [el(\"h2\", { text: \"Members by plan\" }), table([\"Plan\", \"Active\", \"On trial\", \"Cancelled\"], rows, { num: [1, 2, 3] }),\n        el(\"p\", { cls: \"muted\", text: \"Test accounts (\" + m.test + \") are left out of these numbers and the revenue. Revenue is an estimate from each member's plan and billing period; Stripe in GHL Payments has the real figures.\" })]));\n      var vrows = d.recentValuations.map(function (v) {\n        return el(\"tr\", null, [td(when(v.t)), td([v.address, v.postcode].filter(Boolean).join(\", \")), td(gbp(v.saleValue), \"num\"), td(v.memberName || v.member)]);\n      });\n      sec.appendChild(el(\"div\", { cls: \"card\" }, [el(\"h2\", { text: \"Latest Instant Valuations\" }), table([\"When\", \"Property\", \"Value\", \"Member\"], vrows, { empty: \"No valuations yet.\" })]));\n    });\n  }\n\n  // ---------- Members ----------\n  var members = [];\n  // Filters and sort are kept while you work, so they survive saving a member.\n  var mState = { q: \"\", plan: \"\", status: \"\", billing: \"\", pw: \"\", from: \"\", to: \"\", hideTest: false, sort: \"joined\", dir: -1 };\n  function usedVals(m) { var a = m.allowances || {}; return a.valuations ? (m.used.pd + m.used.ai) : m.used.pd; }\n  function statusKey(m) { return !m.active ? \"3 \" + m.status : /^trial/.test(m.status) ? \"2 trial\" : \"1 active\"; }\n  var SORTS = {\n    name: function (m) { return (m.name || m.email || \"\").toLowerCase(); },\n    plan: function (m) { return [\"starter\", \"pro\", \"investor\", \"partner\"].indexOf(m.plan); },\n    status: statusKey,\n    used: usedVals,\n    checks: function (m) { return m.used.ai; },\n    monthly: function (m) { return m.monthly || 0; },\n    joined: function (m) { return m.joined || \"\"; },\n  };\n  function filtered() {\n    var s = mState.q.trim().toLowerCase();\n    var rows = members.filter(function (m) {\n      if (s && (m.name + \" \" + m.email + \" \" + m.id + \" \" + (m.note || \"\")).toLowerCase().indexOf(s) < 0) return false;\n      if (mState.plan && m.plan !== mState.plan) return false;\n      var st = mState.status;\n      if (st === \"on\" && !(m.active && !/^trial/.test(m.status))) return false;\n      if (st === \"trial\" && !(m.active && /^trial/.test(m.status))) return false;\n      if (st === \"off\" && m.active) return false;\n      if (st === \"test\" && !m.test) return false;\n      if (mState.hideTest && m.test) return false;\n      if (mState.billing && (m.billing || \"monthly\") !== mState.billing) return false;\n      if (mState.pw === \"yes\" && !m.passwordSet) return false;\n      if (mState.pw === \"no\" && m.passwordSet) return false;\n      var j = String(m.joined || \"\").slice(0, 10);\n      if (mState.from && j < mState.from) return false;\n      if (mState.to && j > mState.to) return false;\n      return true;\n    });\n    var key = SORTS[mState.sort] || SORTS.joined, dir = mState.dir;\n    return rows.sort(function (a, b) { var x = key(a), y = key(b); return (x < y ? -1 : x > y ? 1 : 0) * dir || String(a.name).localeCompare(String(b.name)); });\n  }\n  function csvCell(v) {\n    var t = v == null ? \"\" : String(v);\n    if (/^[=+\\-@\\t\\r]/.test(t)) t = \"'\" + t; // stops spreadsheets running a cell as a formula\n    return /[\",\\n]/.test(t) ? '\"' + t.replace(/\"/g, '\"\"') + '\"' : t;\n  }\n  function exportMembers(rows) {\n    var head = [\"Member id\", \"Name\", \"Email\", \"Plan\", \"Status\", \"Test account\", \"Billing\", \"Monthly value (GBP)\", \"Joined\", \"Last change\", \"Password set\", \"Valuations used this month\", \"Valuation allowance\", \"HMO, commercial or renovation checks used\", \"Extra valuations this month\", \"Extra checks this month\", \"Extra X-Rays this month\", \"Note\"];\n    var lines = [head.map(csvCell).join(\",\")].concat(rows.map(function (m) {\n      var a = m.allowances || {}, b = m.bonus || {};\n      return [m.id, m.name, m.email, PLAN_NAMES[m.plan] || m.plan, m.active ? (/^trial/.test(m.status) ? \"trial\" : \"active\") : m.status, m.test ? \"yes\" : \"no\", m.billing || \"monthly\", m.monthly, String(m.joined || \"\").slice(0, 10), String(m.updated || \"\").slice(0, 10), m.passwordSet ? \"yes\" : \"no\", usedVals(m), a.pd != null ? a.pd : \"\", m.used.ai, b.pd || 0, b.ai || 0, b.xray || 0, m.note || \"\"].map(csvCell).join(\",\");\n    }));\n    var blob = new Blob([\"\\ufeff\" + lines.join(\"\\r\\n\")], { type: \"text/csv;charset=utf-8\" });\n    var a = el(\"a\", { href: URL.createObjectURL(blob), download: \"vs-members-\" + new Date().toISOString().slice(0, 10) + \".csv\" });\n    document.body.appendChild(a); a.click(); setTimeout(function () { URL.revokeObjectURL(a.href); a.remove(); }, 1000);\n  }\n\n  function loadMembers(sec) {\n    return api(\"/admin/members\").then(function (d) {\n      members = d.members;\n      sec.textContent = \"\";\n      function bind(e, k, evt) { e.value = mState[k]; e.addEventListener(evt || \"input\", function () { mState[k] = e.value; draw(); }); return e; }\n      function opts(list) { return list.map(function (o) { return el(\"option\", { value: o[0], text: o[1] }); }); }\n      var q = bind(el(\"input\", { type: \"search\", placeholder: \"Search name, email, id or note\", style: \"min-width:240px\" }), \"q\");\n      var planSel = bind(el(\"select\", null, opts([[\"\", \"All plans\"], [\"starter\", \"Starter\"], [\"pro\", \"Pro\"], [\"investor\", \"Investor\"], [\"partner\", \"Partner\"]])), \"plan\");\n      var stSel = bind(el(\"select\", null, opts([[\"\", \"Any status\"], [\"on\", \"Active (paying)\"], [\"trial\", \"On trial\"], [\"off\", \"Cancelled or off\"], [\"test\", \"Test accounts only\"]])), \"status\");\n      var billSel = bind(el(\"select\", null, opts([[\"\", \"Any billing\"], [\"monthly\", \"Monthly\"], [\"annual\", \"Annual\"]])), \"billing\");\n      var pwSel = bind(el(\"select\", null, opts([[\"\", \"Password: any\"], [\"yes\", \"Password set\"], [\"no\", \"No password yet\"]])), \"pw\");\n      var from = bind(el(\"input\", { type: \"date\", title: \"Joined from\" }), \"from\");\n      var to = bind(el(\"input\", { type: \"date\", title: \"Joined to\" }), \"to\");\n      var hide = el(\"input\", { type: \"checkbox\" }); hide.checked = mState.hideTest; hide.addEventListener(\"input\", function () { mState.hideTest = hide.checked; draw(); });\n      var sortSel = el(\"select\", null, opts([[\"joined:-1\", \"Sort: newest first\"], [\"joined:1\", \"Sort: oldest first\"], [\"name:1\", \"Sort: name A to Z\"], [\"name:-1\", \"Sort: name Z to A\"], [\"plan:-1\", \"Sort: plan, highest first\"], [\"status:1\", \"Sort: status\"], [\"used:-1\", \"Sort: most valuations used\"], [\"monthly:-1\", \"Sort: highest monthly value\"]]));\n      function syncSort() { sortSel.value = mState.sort + \":\" + mState.dir; if (sortSel.selectedIndex < 0) sortSel.value = \"\"; }\n      sortSel.addEventListener(\"input\", function () { var p = sortSel.value.split(\":\"); mState.sort = p[0]; mState.dir = Number(p[1]); draw(); });\n      var clear = el(\"button\", { cls: \"btn alt\", text: \"Clear filters\", onclick: function () {\n        [\"q\", \"plan\", \"status\", \"billing\", \"pw\", \"from\", \"to\"].forEach(function (k) { mState[k] = \"\"; });\n        mState.hideTest = false; reopenList();\n      } });\n      var exportBtn = el(\"button\", { cls: \"btn alt\", text: \"Export CSV\" });\n      var addBtn = el(\"button\", { cls: \"btn olive\", text: \"Add a member\", onclick: function () { openMember(null); } });\n      var count = el(\"span\", { cls: \"muted\" });\n      var list = el(\"div\");\n      var detail = el(\"div\", { id: \"memberDetail\" });\n      var cols = [[\"Member\", \"name\"], [\"Plan\", \"plan\"], [\"Status\", \"status\"], [\"Used valuations\", \"used\", \"num\"], [\"Used HMO, commercial or renovation checks\", \"checks\", \"num\"], [\"Monthly value\", \"monthly\", \"num\"], [\"Joined\", \"joined\"]];\n      function draw() {\n        var rows = filtered();\n        syncSort();\n        count.textContent = \"Showing \" + rows.length + \" of \" + members.length;\n        exportBtn.onclick = function () { exportMembers(rows); };\n        var thead = el(\"tr\", null, cols.map(function (c) {\n          var on = mState.sort === c[1];\n          return el(\"th\", { cls: (c[2] || \"\") + \" sortable\", title: \"Sort by \" + c[0].toLowerCase(), style: \"cursor:pointer;user-select:none\", onclick: function () {\n            if (mState.sort === c[1]) mState.dir = -mState.dir; else { mState.sort = c[1]; mState.dir = c[1] === \"name\" || c[1] === \"status\" ? 1 : -1; }\n            draw();\n          } }, [c[0] + (on ? (mState.dir > 0 ? \" ▲\" : \" ▼\") : \"\")]);\n        }));\n        var body = rows.map(function (m) {\n          var a = m.allowances || { pd: 0, ai: 0 };\n          return el(\"tr\", { cls: \"click\", onclick: function () { openMember(m); } }, [\n            td(el(\"div\", null, [el(\"div\", { text: m.name || \"(no name)\" }), el(\"div\", { cls: \"muted\", text: m.email })])),\n            m.seatOf ? td(el(\"div\", null, [el(\"div\", { text: \"Team seat\" }), el(\"div\", { cls: \"muted\", text: \"on \" + (m.seatOfEmail || \"another account\") })]))\n              : td((PLAN_NAMES[m.plan] || m.plan) + (m.seats ? \" + \" + m.seats + (m.seats === 1 ? \" seat\" : \" seats\") : \"\")), td(el(\"span\", null, [statusPill(m), m.test ? \" \" : null, m.test ? el(\"span\", { cls: \"pill test\", text: \"test\" }) : null])),\n            a.valuations ? td(usedVals(m) + \" of \" + a.pd, \"num\") : td(m.used.pd + \" of \" + a.pd, \"num\"), a.valuations ? td(String(m.used.ai), \"num\") : td(m.used.ai + \" of \" + a.ai, \"num\"),\n            td(m.monthly ? gbp(m.monthly, 2) : \"\", \"num\"), td(day(m.joined)),\n          ]);\n        });\n        if (!body.length) body = [el(\"tr\", null, [el(\"td\", { colspan: String(cols.length), cls: \"muted\", text: members.length ? \"No members match.\" : \"No members yet.\" })])];\n        list.textContent = \"\";\n        list.appendChild(el(\"div\", { cls: \"wrap\" }, [el(\"table\", null, [el(\"thead\", null, [thead]), el(\"tbody\", null, body)])]));\n      }\n      function reopenList() { loadMembers(sec); }\n      sec.appendChild(detail);\n      sec.appendChild(el(\"div\", { cls: \"card\" }, [el(\"h2\", { text: \"Members (\" + members.length + \")\" }),\n        el(\"div\", { cls: \"bar\" }, [q, planSel, stSel, billSel, pwSel]),\n        el(\"div\", { cls: \"bar\" }, [el(\"label\", { style: \"margin:0\" }, [\"Joined from\"]), from, el(\"label\", { style: \"margin:0\" }, [\"to\"]), to, el(\"label\", { style: \"margin:0;color:inherit\" }, [hide, \" Hide test accounts\"]), clear]),\n        el(\"div\", { cls: \"bar\" }, [sortSel, exportBtn, addBtn, count]), list,\n        el(\"p\", { cls: \"muted\", text: \"Click a column heading to sort by it, click again to reverse. Export CSV downloads the members shown, with your filters applied. Use this month counts reset on the 1st.\" })]));\n      draw();\n      return null;\n    });\n  }\n\n  function field(lbl, input) { return el(\"div\", null, [el(\"label\", { text: lbl }), input]); }\n  function sel(opts, val) { return el(\"select\", null, opts.map(function (o) { var e = el(\"option\", { value: o[0], text: o[1] }); if (o[0] === val) e.selected = true; return e; })); }\n\n  function reopen(id, text) {\n    cache.overview = false; cache.valuations = false; cache.members = true;\n    return loadMembers($(\"members\")).then(function () {\n      stamp();\n      var m = members.filter(function (x) { return x.id === id; })[0];\n      if (m) openMember(m, text);\n    });\n  }\n\n  function openMember(m, note) {\n    var box = $(\"memberDetail\");\n    box.textContent = \"\";\n    var isNew = !m;\n    m = m || { id: \"\", name: \"\", email: \"\", plan: \"starter\", status: \"active\", billing: \"monthly\", test: false, note: \"\", bonus: { pd: 0, ai: 0, xray: 0 }, used: { pd: 0, ai: 0 } };\n    var msg = el(\"div\", { cls: \"msg\" });\n    function say(text, ok) { msg.className = \"msg \" + (ok ? \"ok\" : \"err\"); msg.textContent = text; }\n    if (note) say(note, true);\n    var idIn = el(\"input\", { value: m.id, placeholder: \"GHL contact id\", style: \"width:100%\" });\n    var nameIn = el(\"input\", { value: m.name, style: \"width:100%\" });\n    var emailIn = el(\"input\", { type: \"email\", value: m.email, style: \"width:100%\" });\n    var planIn = sel([[\"starter\", \"Starter\"], [\"pro\", \"Pro\"], [\"investor\", \"Investor\"], [\"partner\", \"Partner\"]], m.plan);\n    var statusIn = sel(STATUSES.map(function (s) { return [s, s.replace(/_/g, \" \")]; }).concat(STATUSES.indexOf(m.status) < 0 && m.status ? [[m.status, m.status.replace(/_/g, \" \")]] : []), m.status);\n    var billIn = sel([[\"monthly\", \"Monthly\"], [\"annual\", \"Annual\"]], m.billing || \"monthly\");\n    var testIn = el(\"input\", { type: \"checkbox\" }); testIn.checked = !!m.test;\n    var noteIn = el(\"textarea\", { placeholder: \"Private note (only shown here)\" }); noteIn.value = m.note || \"\";\n    var save = el(\"button\", { cls: \"btn\", text: isNew ? \"Add member\" : \"Save changes\" });\n    save.addEventListener(\"click\", function () {\n      save.disabled = true;\n      var body = { id: idIn.value.trim(), name: nameIn.value.trim(), email: emailIn.value.trim(), plan: planIn.value, status: statusIn.value, billing: billIn.value, test: testIn.checked, note: noteIn.value };\n      api(\"/admin/member\", body).then(function () {\n        return reopen(body.id, isNew ? \"Member added.\" : \"Saved. Access follows the status straight away.\");\n      }).catch(function (e) { say(e.message); save.disabled = false; });\n    });\n\n    var kids = [el(\"h2\", { text: isNew ? \"Add a member\" : (m.name || m.email || m.id) })];\n    if (isNew) kids.push(el(\"p\", { cls: \"muted\", text: \"Normally members are added by GHL after checkout. Add one by hand only for a comp or a fix. The id must be their GHL contact id, so sign-in emails reach them.\" }));\n    else kids.push(el(\"div\", { cls: \"kv\" }, [\n      el(\"div\", { text: \"Member id\" }), el(\"div\", { text: m.id }),\n      el(\"div\", { text: \"Joined\" }), el(\"div\", { text: when(m.joined) }),\n      el(\"div\", { text: \"Last change\" }), el(\"div\", { text: when(m.updated) }),\n      el(\"div\", { text: \"Password\" }), el(\"div\", { text: m.passwordSet ? \"Set \" + day(m.passwordSet) : (m.setupSent ? \"Not set yet (account email sent \" + day(m.setupSent) + \")\" : \"Not set yet\") }),\n      el(\"div\", { text: \"This month\" }), el(\"div\", { text: m.used.pd + \" Instant Valuations, \" + m.used.ai + \" HMO, commercial or renovation checks\" }),\n      el(\"div\", { text: \"Allowance\" }), el(\"div\", { text: m.allowances ? (m.allowances.valuations ? m.allowances.pd + \" valuations (any tool) and \" : m.allowances.pd + \" valuations, \" + m.allowances.ai + \" AI checks, \") + m.allowances.xray + \" X-Rays a month\" : \"None (not active)\" }),\n      el(\"div\", { text: \"Monthly value\" }), el(\"div\", { text: gbp(m.monthly, 2) }),\n    ].concat(m.brand ? [\n      el(\"div\", { text: \"Own branding\" + (m.brand.on ? \"\" : \" (off)\") }),\n      el(\"div\", null, [\n        m.brand.name, [m.brand.phone, m.brand.email, m.brand.web].filter(Boolean).length ? el(\"div\", { cls: \"muted\", text: [m.brand.phone, m.brand.email, m.brand.web].filter(Boolean).join(\" · \") }) : null,\n        el(\"div\", { cls: \"muted\", text: \"Colours \" + m.brand.colour + (m.brand.accent && m.brand.accent !== m.brand.colour ? \" and \" + m.brand.accent : \"\") }),\n        m.brand.hasLogo ? el(\"a\", { href: \"#\", text: \"Download logo\", onclick: function (ev) {\n          ev.preventDefault();\n          fetch(\"/admin/brand-logo?id=\" + encodeURIComponent(m.id), { headers: { Authorization: \"Bearer \" + key } }).then(function (r) { if (!r.ok) throw new Error(\"No logo\"); return r.blob(); }).then(function (b) {\n            var a = document.createElement(\"a\"); a.href = URL.createObjectURL(b); a.download = \"logo-\" + m.id + \".jpg\"; document.body.appendChild(a); a.click(); a.remove();\n          }).catch(function (e) { alert(e.message); });\n        } }) : el(\"div\", { cls: \"muted\", text: \"No logo uploaded\" }),\n      ]),\n    ] : [])));\n    kids.push(el(\"div\", { cls: \"grid2\" }, [\n      isNew ? field(\"GHL contact id\", idIn) : null, field(\"Name\", nameIn), field(\"Email\", emailIn), field(\"Plan\", planIn), field(\"Status\", statusIn), field(\"Billing\", billIn),\n      el(\"div\", null, [el(\"label\", { text: \"Test account\" }), el(\"label\", { style: \"color:inherit\" }, [testIn, \" Leave out of numbers and revenue\"])]),\n    ]));\n    kids.push(el(\"div\", { style: \"margin-top:12px\" }, [field(\"Note\", noteIn)]));\n    kids.push(el(\"p\", { cls: \"muted\", text: \"Changing the plan or status here changes access on the site straight away. It does not change billing: cancel, refund or change a subscription in GHL Payments, which then updates this record.\" }));\n    var acts = [save];\n    if (!isNew) {\n      var linkBtn = el(\"button\", { cls: \"btn alt\", text: m.passwordSet ? \"Email a password reset link\" : \"Resend the Create your account email\" });\n      linkBtn.addEventListener(\"click\", function () {\n        linkBtn.disabled = true;\n        api(\"/admin/member/link\", { id: m.id }).then(function (d) { say(\"Sent the \\\"\" + d.sent + \"\\\" email.\", true); }).catch(function (e) { say(e.message); }).then(function () { linkBtn.disabled = false; });\n      });\n      acts.push(linkBtn);\n    }\n    acts.push(el(\"button\", { cls: \"btn alt\", text: \"Close\", onclick: function () { box.textContent = \"\"; } }));\n    kids.push(el(\"div\", { cls: \"actions\" }, acts));\n    if (!isNew) {\n      var b = m.bonus || { pd: 0, ai: 0, xray: 0 };\n      var pd = el(\"input\", { type: \"number\", min: \"0\", max: \"100\", value: String(b.pd) });\n      var shared = !!(m.allowances && m.allowances.valuations);\n      var ai = el(\"input\", { type: shared ? \"hidden\" : \"number\", min: \"0\", max: \"100\", value: String(b.ai) });\n      var xr = el(\"input\", { type: \"number\", min: \"0\", max: \"100\", value: String(b.xray) });\n      var give = el(\"button\", { cls: \"btn alt\", text: \"Save extra allowance\" });\n      give.addEventListener(\"click\", function () {\n        give.disabled = true;\n        api(\"/admin/member/bonus\", { id: m.id, pd: pd.value, ai: ai.value, xray: xr.value }).then(function () {\n          return reopen(m.id, \"Extra allowance saved for this month.\");\n        }).catch(function (e) { say(e.message); give.disabled = false; });\n      });\n      kids.push(el(\"h2\", { text: \"Extra allowance this month\", style: \"margin-top:20px\" }));\n      kids.push(el(\"p\", { cls: \"muted\", text: \"On top of the plan, until the end of this month. Use it for goodwill or a top-up paid outside the site.\" }));\n      kids.push(el(\"div\", { cls: \"bar\" }, [field(shared ? \"Valuations (any tool)\" : \"Instant Valuations\", pd), shared ? ai : field(\"AI checks\", ai), field(\"Equity X-Rays\", xr), el(\"div\", { style: \"align-self:flex-end\" }, [give])]));\n    }\n    kids.push(msg);\n    box.appendChild(el(\"div\", { cls: \"card detail\" }, kids));\n    box.scrollIntoView({ behavior: \"smooth\", block: \"start\" });\n  }\n\n  // ---------- Valuations ----------\n  var vState = { q: \"\", month: \"\", kind: \"\", member: \"\", from: \"\", to: \"\", tests: false, sort: \"t\", dir: -1 };\n  function loadValuations(sec) {\n    return Promise.all([api(\"/admin/valuations\"), api(\"/admin/history\"), api(\"/admin/xray\"), members.length ? Promise.resolve({ members: members }) : api(\"/admin/members\")]).then(function (r) {\n      var vals = r[0].items, checks = r[1].items, xrays = r[2].items;\n      members = r[3].members;\n      var names = {}, testIds = {};\n      members.forEach(function (m) { names[m.id] = m.name || m.email || m.id; if (m.test) testIds[m.id] = 1; });\n      var all = vals.map(function (v) {\n        return { t: v.t, kind: \"Instant Valuation\", member: v.member, place: [v.address, v.postcode].filter(Boolean).join(\", \"), postcode: v.postcode || \"\",\n          detail: [v.type ? v.type.replace(/_/g, \" \") : \"\", v.beds != null ? v.beds + \" bed\" : \"\", v.sqft ? Number(v.sqft).toLocaleString(\"en-GB\") + \" sq ft\" : \"\"].filter(Boolean).join(\", \"),\n          result: gbp(v.saleValue) + (v.low && v.high ? \" (\" + gbp(v.low) + \" to \" + gbp(v.high) + \")\" : \"\") + (v.refinanceValue ? \", refinance \" + gbp(v.refinanceValue) : \"\") + (v.resaleValue ? \", resale \" + gbp(v.resaleValue) : \"\"),\n          value: v.saleValue || null, low: v.low, high: v.high, refinance: v.refinanceValue, resale: v.resaleValue, confidence: v.confidence || \"\",\n          test: !!testIds[v.member] };\n      }).concat(checks.map(function (c) {\n        return { t: c.t, kind: TOOL_NAMES[c.tool] || c.tool, check: true, member: c.member || \"\", place: c.place, detail: c.detail, result: c.result, cost: c.cost && c.cost.gbp, confidence: c.confidence || \"\", test: !!c.test || !!testIds[c.member] };\n      })).concat(xrays.map(function (x) {\n        return { t: x.t, kind: \"Equity X-Ray request\", member: x.member || \"\", place: [(x.property || {}).address, (x.property || {}).postcode].filter(Boolean).join(\", \") || x.ref, detail: x.ref || \"\", result: \"Request received\" + (x.brand && x.brand.name ? \". White-label: make it in \" + x.brand.name + \"'s branding (see the member's details)\" : \"\"), test: !!x.test || !!testIds[x.member] };\n      }));\n\n      sec.textContent = \"\";\n      function bind(e, k) { if (e.type === \"checkbox\") e.checked = vState[k]; else e.value = vState[k]; e.addEventListener(\"input\", function () { vState[k] = e.type === \"checkbox\" ? e.checked : e.value; draw(); }); return e; }\n      function opts(list) { return list.map(function (o) { return el(\"option\", { value: o[0], text: o[1] }); }); }\n      var months = {};\n      all.forEach(function (x) { months[String(x.t).slice(0, 7)] = 1; });\n      var q = bind(el(\"input\", { type: \"search\", placeholder: \"Search property, postcode, details or result\", style: \"min-width:280px\" }), \"q\");\n      var monthSel = bind(el(\"select\", null, opts([[\"\", \"All months\"]].concat(Object.keys(months).sort().reverse().map(function (k) {\n        return [k, new Date(k + \"-01T00:00:00Z\").toLocaleDateString(\"en-GB\", { month: \"long\", year: \"numeric\", timeZone: \"UTC\" })];\n      })))), \"month\");\n      var kindSel = bind(el(\"select\", null, opts([[\"\", \"Everything\"], [\"Instant Valuation\", \"Instant Valuations\"], [\"checks\", \"HMO, commercial and renovation checks\"], [\"Equity X-Ray request\", \"Equity X-Ray requests\"]])), \"kind\");\n      var memSel = bind(el(\"select\", null, opts([[\"\", \"All members\"]].concat(Object.keys(names).sort(function (a, b) { return names[a].localeCompare(names[b]); }).map(function (id) { return [id, names[id]]; })))), \"member\");\n      var from = bind(el(\"input\", { type: \"date\", title: \"From\" }), \"from\");\n      var to = bind(el(\"input\", { type: \"date\", title: \"To\" }), \"to\");\n      var testIn = bind(el(\"input\", { type: \"checkbox\" }), \"tests\");\n      var sortSel = el(\"select\", null, opts([[\"t:-1\", \"Sort: newest first\"], [\"t:1\", \"Sort: oldest first\"], [\"value:-1\", \"Sort: highest value\"], [\"value:1\", \"Sort: lowest value\"], [\"cost:-1\", \"Sort: highest cost\"], [\"member:1\", \"Sort: member A to Z\"], [\"kind:1\", \"Sort: type\"]]));\n      sortSel.addEventListener(\"input\", function () { var p = sortSel.value.split(\":\"); vState.sort = p[0]; vState.dir = Number(p[1]); draw(); });\n      var clear = el(\"button\", { cls: \"btn alt\", text: \"Clear filters\", onclick: function () {\n        [\"q\", \"month\", \"kind\", \"member\", \"from\", \"to\"].forEach(function (k) { vState[k] = \"\"; }); vState.tests = false; loadValuations(sec);\n      } });\n      var exportBtn = el(\"button\", { cls: \"btn alt\", text: \"Export CSV\" });\n      var count = el(\"span\", { cls: \"muted\" });\n      var list = el(\"div\");\n      var KEYS = {\n        t: function (x) { return x.t || \"\"; }, kind: function (x) { return x.kind; }, member: function (x) { return String(names[x.member] || x.member || \"\").toLowerCase(); },\n        place: function (x) { return String(x.place || \"\").toLowerCase(); }, value: function (x) { return x.value == null ? -1 : x.value; }, cost: function (x) { return x.cost == null ? -1 : x.cost; },\n      };\n      var cols = [[\"When\", \"t\"], [\"Type\", \"kind\"], [\"Member\", \"member\"], [\"Property\", \"place\"], [\"Details\"], [\"Result\", \"value\"], [\"Cost\", \"cost\", \"num\"]];\n      function filtered() {\n        var s = vState.q.trim().toLowerCase();\n        var rows = all.filter(function (x) {\n          if (s && [x.place, x.detail, x.result, x.postcode].join(\" \").toLowerCase().indexOf(s) < 0) return false;\n          if (vState.month && String(x.t).slice(0, 7) !== vState.month) return false;\n          if (vState.kind === \"checks\" ? !x.check : vState.kind && x.kind !== vState.kind) return false;\n          if (vState.member && x.member !== vState.member) return false;\n          var d = String(x.t).slice(0, 10);\n          if (vState.from && d < vState.from) return false;\n          if (vState.to && d > vState.to) return false;\n          if (!vState.tests && x.test) return false;\n          return true;\n        });\n        var key = KEYS[vState.sort] || KEYS.t, dir = vState.dir;\n        return rows.sort(function (a, b) { var p = key(a), q2 = key(b); return (p < q2 ? -1 : p > q2 ? 1 : 0) * dir || String(b.t).localeCompare(String(a.t)); });\n      }\n      function exportRows(rows) {\n        var head = [\"Date and time (UK)\", \"Type\", \"Member\", \"Member id\", \"Property\", \"Details\", \"Value (GBP)\", \"Low (GBP)\", \"High (GBP)\", \"Refinance (GBP)\", \"Resale (GBP)\", \"Confidence\", \"Result\", \"AI cost (GBP)\", \"Test\"];\n        var lines = [head.map(csvCell).join(\",\")].concat(rows.map(function (x) {\n          var t = new Date(x.t).toLocaleString(\"en-GB\", { timeZone: \"Europe/London\", day: \"2-digit\", month: \"2-digit\", year: \"numeric\", hour: \"2-digit\", minute: \"2-digit\" }).replace(\",\", \"\");\n          return [t, x.kind, names[x.member] || \"\", x.member, x.place, x.detail, x.value, x.low, x.high, x.refinance, x.resale, x.confidence, x.result, x.cost, x.test ? \"yes\" : \"no\"].map(csvCell).join(\",\");\n        }));\n        var blob = new Blob([\"﻿\" + lines.join(\"\\r\\n\")], { type: \"text/csv;charset=utf-8\" });\n        var a = el(\"a\", { href: URL.createObjectURL(blob), download: \"vs-valuations-\" + new Date().toISOString().slice(0, 10) + \".csv\" });\n        document.body.appendChild(a); a.click(); setTimeout(function () { URL.revokeObjectURL(a.href); a.remove(); }, 1000);\n      }\n      function resultCell(x) {\n        // Display only: the headline value stands out, the rest sits underneath.\n        if (x.value == null) return x.result || \"\";\n        var sub = [x.low && x.high ? gbp(x.low) + \" to \" + gbp(x.high) : \"\", x.refinance ? \"refinance \" + gbp(x.refinance) : \"\", x.resale ? \"resale \" + gbp(x.resale) : \"\"].filter(Boolean).join(\" · \");\n        return el(\"div\", { cls: \"res\" }, [el(\"b\", { text: gbp(x.value) }), x.confidence ? el(\"span\", { cls: \"conf c-\" + String(x.confidence).toLowerCase(), text: x.confidence }) : null, sub ? el(\"div\", { cls: \"muted\", text: sub }) : null]);\n      }\n      function draw() {\n        var rows = filtered();\n        sortSel.value = vState.sort + \":\" + vState.dir; if (sortSel.selectedIndex < 0) sortSel.value = \"\";\n        count.textContent = \"Showing \" + rows.length + \" of \" + all.length + (rows.length > 500 ? \" (first 500 on screen, all in the export)\" : \"\");\n        exportBtn.onclick = function () { exportRows(rows); };\n        var thead = el(\"tr\", null, cols.map(function (c) {\n          if (!c[1]) return el(\"th\", { text: c[0] });\n          var on = vState.sort === c[1];\n          return el(\"th\", { cls: c[2] || \"\", title: \"Sort by \" + c[0].toLowerCase(), style: \"cursor:pointer;user-select:none\", onclick: function () {\n            if (vState.sort === c[1]) vState.dir = -vState.dir; else { vState.sort = c[1]; vState.dir = c[1] === \"member\" || c[1] === \"kind\" || c[1] === \"place\" ? 1 : -1; }\n            draw();\n          } }, [c[0] + (on ? (vState.dir > 0 ? \" ▲\" : \" ▼\") : \"\")]);\n        }));\n        var body = rows.slice(0, 500).map(function (x) {\n          return el(\"tr\", null, [td(when(x.t), \"when\"), td(el(\"span\", null, [x.kind, x.test ? \" \" : null, x.test ? el(\"span\", { cls: \"pill test\", text: \"test\" }) : null])), td(names[x.member] || x.member || \"\"), td(x.place || \"\"), td(x.detail || \"\"), td(resultCell(x)), td(x.cost != null ? gbp(x.cost, 2) : \"\", \"num\")]);\n        });\n        if (!body.length) body = [el(\"tr\", null, [el(\"td\", { colspan: String(cols.length), cls: \"muted\", text: \"Nothing matches.\" })])];\n        list.textContent = \"\";\n        list.appendChild(el(\"div\", { cls: \"wrap\" }, [el(\"table\", null, [el(\"thead\", null, [thead]), el(\"tbody\", null, body)])]));\n      }\n      sec.appendChild(el(\"div\", { cls: \"card\" }, [el(\"h2\", { text: \"Valuations and checks run\" }),\n        el(\"div\", { cls: \"bar\" }, [q, kindSel, memSel, monthSel]),\n        el(\"div\", { cls: \"bar\" }, [el(\"label\", { style: \"margin:0\" }, [\"From\"]), from, el(\"label\", { style: \"margin:0\" }, [\"to\"]), to, el(\"label\", { style: \"margin:0;color:inherit\" }, [testIn, \" Show tests\"]), clear]),\n        el(\"div\", { cls: \"bar\" }, [sortSel, exportBtn, count]), list,\n        el(\"p\", { cls: \"muted\", text: \"Click a column heading to sort by it, click again to reverse. Export CSV downloads everything shown, with your filters applied. Instant Valuations are listed in full from 3 December; earlier ones come from each member's last 50. Cost is the AI cost of each check. Valuations by test accounts are marked test.\" })]));\n      draw();\n    });\n  }\n\n  function drawPlanTrends(holder) {\n    holder.textContent = \"\";\n    holder.appendChild(el(\"div\", { cls: \"card muted\", text: \"Loading graphs...\" }));\n    return api(trendQuery()).then(function (d) {\n      var rows = d.buckets, u = d.unit || trendRange, per = u === \"12m\" ? \"month\" : u === \"12w\" ? \"week\" : \"day\";\n      var int = function (v) { return String(Math.round(v)); };\n      var keys = [\"starter\", \"pro\", \"investor\", \"partner\"];\n      function ser(prefix) { return keys.map(function (k, i) { return { key: prefix + k, name: PLAN_NAMES[k], color: SERIES[i] }; }); }\n      holder.textContent = \"\";\n      var pn = periodNote(d); if (pn) holder.appendChild(pn);\n      holder.appendChild(el(\"div\", { cls: \"charts\" }, [\n        chart(rows, u, { title: \"Paying members by plan\", sub: \"At the end of each \" + per, kind: \"stack\", integer: true, fmt: int, series: ser(\"plan_\") }),\n        chart(rows, u, { title: \"Estimated monthly revenue by plan\", sub: \"At the end of each \" + per + \", annual plans counted as a twelfth\", kind: \"stack\", fmt: function (v) { return gbp(v); }, series: ser(\"rev_\") }),\n        chart(rows, u, { title: \"Free trials by plan\", sub: \"Members on a free trial at the end of each \" + per, kind: \"stack\", integer: true, fmt: int, series: ser(\"trial_\") }),\n      ]));\n      holder.appendChild(el(\"p\", { cls: \"muted\", text: \"Test accounts are left out. Plan changes are recorded from 4 December 2026; before that, each member is counted on the plan they are on now. Revenue uses today's plan prices.\" }));\n    });\n  }\n\n  // ---------- Plans ----------\n  function loadPlans(sec) {\n    return Promise.all([api(\"/admin/plans\"), members.length ? Promise.resolve({ members: members }) : api(\"/admin/members\")]).then(function (r) {\n      members = r[1].members;\n      sec.textContent = \"\";\n      var rows = r[0].plans.map(function (p) {\n        var n = members.filter(function (m) { return m.plan === p.id && m.active && !m.test && !/^trial/.test(m.status); }).length;\n        return el(\"tr\", null, [td(p.name), td(p.monthly ? gbp(p.monthly) : \"Free\", \"num\"), td(p.annual ? gbp(p.annual) : \"\", \"num\"), td(String(p.pd), \"num\"), r[0].shared ? null : td(String(p.ai), \"num\"), td(String(p.xray), \"num\"), td(p.id === \"trial\" ? \"\" : String(n), \"num\")]);\n      });\n      sec.appendChild(el(\"div\", { cls: \"card\" }, [el(\"h2\", { text: \"Plans and allowances\" }),\n        table([\"Plan\", \"Monthly\", \"Annual\", \"Valuations a month\" + (r[0].shared ? \" (any tool)\" : \"\"), r[0].shared ? null : \"AI checks a month\", \"X-Rays a month\", \"Paying now\"].filter(Boolean), rows, { num: r[0].shared ? [1, 2, 3, 4, 5] : [1, 2, 3, 4, 5, 6] }),\n        el(\"p\", { cls: \"muted\", text: \"Prices include VAT. The free trial is 7 days on Starter. Allowances reset on the 1st of each month.\" + (r[0].shared ? \" One valuations allowance covers Instant Valuations and the HMO, commercial and renovation checks.\" : \"\") + \" Prices are charged by Stripe through GHL, so a price change is made there (and here, so the revenue estimate matches). To give one member more this month, use Extra allowance on their page in Members.\" })]));\n      sec.appendChild(trendsCard(\"Plans over time\", drawPlanTrends));\n    });\n  }\n\n  // ---------- Site content ----------\n  function loadContent(sec) {\n    return api(\"/admin/content\").then(function (d) {\n      var c = d.content || {};\n      var bn = c.banner || { show: true }, q = c.quick || {};\n      sec.textContent = \"\";\n      function inp(v, max, ph) { var e = el(\"input\", { maxlength: String(max), placeholder: ph || \"\", style: \"width:100%\" }); e.value = v || \"\"; return e; }\n      var show = el(\"input\", { type: \"checkbox\" }); show.checked = bn.show !== false;\n      var bTitle = inp(bn.title, 60, \"Free live training:\");\n      var bText = inp(bn.text, 160, \"Finding below-market-value deals in 2027 · Thu 7pm GMT\");\n      var bButton = inp(bn.button, 30, \"Save my seat\");\n      var bLink = inp(bn.link, 300, \"https://...\");\n      var qEyebrow = inp(q.eyebrow, 40, \"Quick valuation\");\n      var qHead = inp(q.headline, 80, \"What's it really worth?\");\n      var qIntro = el(\"textarea\", { maxlength: \"300\", placeholder: \"Enter a postcode and house number. You'll get an estimated value...\" }); qIntro.value = q.intro || \"\";\n      var msg = el(\"div\", { cls: \"msg\" });\n      var preview = el(\"div\", { style: \"display:flex;gap:12px;align-items:center;justify-content:space-between;flex-wrap:wrap;background:#eef3d6;border-radius:8px;padding:12px 14px;margin:12px 0\" });\n      function drawPreview() {\n        preview.textContent = \"\";\n        preview.style.opacity = show.checked ? \"1\" : \".35\";\n        preview.appendChild(el(\"span\", null, [el(\"b\", { text: bTitle.value || bTitle.placeholder }), \" \", el(\"span\", { cls: \"muted\", text: bText.value || bText.placeholder })]));\n        if (bButton.value || !bLink.value) preview.appendChild(el(\"span\", { cls: \"btn\", style: \"background:var(--deep);padding:6px 12px;font-size:13px\", text: bButton.value || bButton.placeholder }));\n      }\n      [show, bTitle, bText, bButton, bLink].forEach(function (x) { x.addEventListener(\"input\", drawPreview); });\n      drawPreview();\n      var save = el(\"button\", { cls: \"btn\", text: \"Save and publish\" });\n      save.addEventListener(\"click\", function () {\n        save.disabled = true; msg.textContent = \"\";\n        api(\"/admin/content\", { banner: { show: show.checked, title: bTitle.value, text: bText.value, button: bButton.value, link: bLink.value }, quick: { eyebrow: qEyebrow.value, headline: qHead.value, intro: qIntro.value } })\n          .then(function (r) { msg.className = \"msg ok\"; msg.textContent = \"Saved \" + when(r.content.updated) + \". The site shows it within a minute (refresh the page to see it).\"; })\n          .catch(function (e) { msg.className = \"msg err\"; msg.textContent = e.message; })\n          .then(function () { save.disabled = false; });\n      });\n      sec.appendChild(el(\"div\", { cls: \"card\" }, [\n        el(\"h2\", { text: \"Announcement banner (top of the members' dashboard)\" }),\n        el(\"label\", { style: \"color:inherit;margin-bottom:12px\" }, [show, \" Show the banner\"]),\n        el(\"div\", { cls: \"grid2\" }, [field(\"Bold start\", bTitle), field(\"Message\", bText), field(\"Button text\", bButton), field(\"Button link (optional)\", bLink)]),\n        el(\"p\", { cls: \"muted\", text: \"Preview:\" }), preview,\n        el(\"p\", { cls: \"muted\", text: \"With a link, the button opens it in a new tab. Without a link, the button keeps the page's own behaviour.\" }),\n      ]));\n      sec.appendChild(el(\"div\", { cls: \"card\" }, [\n        el(\"h2\", { text: \"Quick valuation box\" }),\n        el(\"div\", { cls: \"grid2\" }, [field(\"Small label above\", qEyebrow), field(\"Headline\", qHead)]),\n        el(\"div\", { style: \"margin-top:12px\" }, [field(\"Intro text\", qIntro)]),\n      ]));\n      sec.appendChild(el(\"div\", { cls: \"card\" }, [\n        el(\"p\", { cls: \"muted\", text: \"Leave a box empty to keep the site's own wording. Changes go live on the site within a minute, with no GHL editing.\" + (c.updated ? \" Last saved \" + when(c.updated) + \".\" : \"\") }),\n        el(\"div\", { cls: \"actions\" }, [save]), msg,\n      ]));\n    });\n  }\n\n  // ---------- Admin users ----------\n  function loadPromos(sec) {\n    return api(\"/admin/promos\").then(function (d) {\n      sec.textContent = \"\";\n      var msg = el(\"div\", { cls: \"msg err\" });\n      function save(body) { msg.textContent = \"\"; return api(\"/admin/promos\", body).then(function () { cache.promos = false; return loadPromos(sec); }).catch(function (e) { msg.textContent = e.message; }); }\n      var rows = d.promos.map(function (p) {\n        var toggle = el(\"button\", { cls: \"btn alt\", text: p.active ? \"Pause\" : \"Turn on\" });\n        toggle.addEventListener(\"click\", function () { save({ code: p.code, active: !p.active }); });\n        var who = el(\"details\", null, [el(\"summary\", { text: p.members.length + \" member\" + (p.members.length === 1 ? \"\" : \"s\") }),\n          el(\"div\", { style: \"font-size:13px;margin-top:6px\" }, p.members.map(function (m) { return el(\"div\", { text: (m.name ? m.name + \", \" : \"\") + m.email + (m.plan ? \" (\" + m.plan + \")\" : \" (free)\") }); }))]);\n        var state = !p.active ? \"Paused\" : p.live ? \"On\" : \"Ended\";\n        return el(\"tr\", null, [td(el(\"b\", { text: p.code })), td(p.label || \"\"), td(String(p.pd || 0)), td(String(p.xray || 0)),\n          td(p.until ? new Date(p.until + \"T00:00:00Z\").toLocaleDateString(\"en-GB\", { day: \"numeric\", month: \"short\", year: \"numeric\", timeZone: \"UTC\" }) : \"No end date\"),\n          td((p.n || 0) + (p.max ? \" of \" + p.max : \"\")), td(who), td(state), td(el(\"div\", { cls: \"bar\", style: \"margin:0\" }, [toggle]))]);\n      });\n      var code = el(\"input\", { placeholder: \"Code, e.g. FRANCHISE20\", maxlength: \"30\", style: \"text-transform:uppercase\" });\n      var label = el(\"input\", { placeholder: \"Who it's for, e.g. Franchise partners\", maxlength: \"80\", style: \"min-width:240px\" });\n      var pd = el(\"input\", { type: \"number\", min: \"0\", max: \"500\", placeholder: \"Valuations a month\", style: \"width:190px\" });\n      var xr = el(\"input\", { type: \"number\", min: \"0\", max: \"50\", placeholder: \"X-Rays a month\", style: \"width:160px\" });\n      var until = el(\"input\", { type: \"date\", title: \"Last day the code works (optional)\" });\n      var max = el(\"input\", { type: \"number\", min: \"0\", placeholder: \"Max members (optional)\", style: \"width:190px\" });\n      var add = el(\"button\", { cls: \"btn olive\", text: \"Save code\" });\n      add.addEventListener(\"click\", function () { save({ code: code.value, label: label.value, pd: pd.value, xray: xr.value, until: until.value, max: max.value, active: true }); });\n      var em = el(\"input\", { type: \"email\", placeholder: \"Member's email\", style: \"min-width:240px\" }), ac = el(\"input\", { placeholder: \"Code (blank to remove)\", maxlength: \"30\" });\n      var apply = el(\"button\", { cls: \"btn\", text: \"Apply to member\" }), amsg = el(\"div\", { cls: \"msg\" });\n      apply.addEventListener(\"click\", function () {\n        amsg.textContent = \"\"; amsg.className = \"msg\";\n        api(\"/admin/promos/apply\", { email: em.value, code: ac.value }).then(function () { amsg.textContent = ac.value ? \"Code added to \" + em.value + \".\" : \"Code removed from \" + em.value + \".\"; cache.promos = false; setTimeout(function () { loadPromos(sec); }, 1200); })\n          .catch(function (e) { amsg.className = \"msg err\"; amsg.textContent = e.message; });\n      });\n      sec.appendChild(el(\"div\", { cls: \"card\" }, [el(\"h2\", { text: \"Promo codes\" }),\n        el(\"p\", { cls: \"muted\", text: \"A code gives members extra valuations (and Equity X-Rays) every month, on top of their plan, for as long as the code is on. Free members get the extra on top of their 2 a month. Someone new can join with a code at valuationsecrets.co.uk/#promo (they get a free account and an email to set their password); a member can add a code from Choose your plan on the site.\" }),\n        el(\"div\", { cls: \"bar\" }, [code, label, pd, xr]), el(\"div\", { cls: \"bar\" }, [el(\"span\", { cls: \"muted\", text: \"Ends (optional)\" }), until, max, add]), msg,\n        table([\"Code\", \"For\", \"Valuations a month\", \"X-Rays a month\", \"Ends\", \"Used by\", \"Members\", \"Status\", \"\"], rows, { empty: \"No promo codes yet.\", num: [2, 3, 5] })]));\n      sec.appendChild(el(\"div\", { cls: \"card\" }, [el(\"h3\", { text: \"Add or remove a code for an existing member\" }), el(\"div\", { cls: \"bar\" }, [em, ac, apply]), amsg]));\n    });\n  }\n\n  // ---------- PAP members (franchise licence: Partner plan free until the licence end date) ----------\n  function loadEnquiries(sec) {\n    return api(\"/admin/enquiries\").then(function (d) {\n      sec.textContent = \"\";\n      var rows = (d.enquiries || []).map(function (e) {\n        return el(\"tr\", null, [\n          td(when(e.at), \"when\"),\n          td(el(\"div\", null, [el(\"div\", { text: e.name }), el(\"div\", { cls: \"muted\" }, [el(\"a\", { href: \"mailto:\" + e.email, text: e.email })]), e.phone ? el(\"div\", { cls: \"muted\", text: e.phone }) : null])),\n          td(e.company || \"\"), td(e.size || \"\"), td(e.call ? \"Yes\" : \"No\"),\n          td(e.member ? (PLAN_NAMES[e.plan] || \"Member\") : \"Visitor\"),\n          td(el(\"div\", { style: \"white-space:pre-wrap;max-width:420px\" , text: e.needs || \"\" })),\n        ]);\n      });\n      sec.appendChild(el(\"div\", { cls: \"card\" }, [el(\"h2\", { text: \"Enterprise enquiries\" }),\n        table([\"When\", \"Who\", \"Company\", \"Team size\", \"Call\", \"Now\", \"What they need\"], rows, { empty: \"No enquiries yet.\" })]));\n    });\n  }\n  function loadPap(sec) {\n    return api(\"/admin/pap\").then(function (d) {\n      sec.textContent = \"\";\n      function dmy(s) { return s ? new Date(s + \"T00:00:00Z\").toLocaleDateString(\"en-GB\", { day: \"numeric\", month: \"short\", year: \"numeric\", timeZone: \"UTC\" }) : \"\"; }\n      function daysLeft(s) { return Math.round((Date.parse(s + \"T00:00:00Z\") - Date.parse(d.today + \"T00:00:00Z\")) / 864e5); }\n      function reload() { cache.pap = false; return loadPap(sec); }\n      var rows = d.members.map(function (m) {\n        var msg = el(\"div\", { cls: \"msg\", style: \"font-size:12px\" });\n        function say(t, ok) { msg.className = \"msg\" + (ok ? \"\" : \" err\"); msg.textContent = t; }\n        var left = m.until ? daysLeft(m.until) : null;\n        var state = m.status !== \"pap\" && m.plan ? el(\"span\", { cls: \"pill on\", text: \"now paying (\" + (PLAN_NAMES[m.plan] || m.plan) + \")\" })\n          : m.on ? el(\"span\", { cls: \"pill \" + (left <= 30 ? \"trial\" : \"on\"), text: left <= 30 ? \"ends in \" + left + \" day\" + (left === 1 ? \"\" : \"s\") : \"active\" })\n          : el(\"span\", { cls: \"pill off\", text: \"ended\" });\n        var until = el(\"input\", { type: \"date\", value: m.until || \"\", min: d.today, style: \"width:150px\" });\n        var save = el(\"button\", { cls: \"btn\", text: m.on ? \"Save date\" : \"Renew\" });\n        save.addEventListener(\"click\", function () { save.disabled = true; api(\"/admin/pap/until\", { id: m.id, until: until.value }).then(reload).catch(function (e) { say(e.message); save.disabled = false; }); });\n        var email = el(\"input\", { type: \"email\", value: m.email, style: \"min-width:200px\" });\n        var saveEmail = el(\"button\", { cls: \"btn alt\", text: \"Change email\" });\n        saveEmail.addEventListener(\"click\", function () { saveEmail.disabled = true; api(\"/admin/pap/email\", { id: m.id, email: email.value }).then(function () { say(\"Email changed. Their login and GHL contact now use \" + email.value + \".\", true); setTimeout(reload, 1500); }).catch(function (e) { say(e.message); saveEmail.disabled = false; }); });\n        var link = el(\"button\", { cls: \"btn alt\", text: m.hasPassword ? \"Send password reset\" : \"Resend account email\" });\n        link.addEventListener(\"click\", function () { link.disabled = true; api(\"/admin/member/link\", { id: m.id }).then(function (r) { say(\"Sent the \\\"\" + r.sent + \"\\\" email.\", true); }).catch(function (e) { say(e.message); }).then(function () { link.disabled = false; }); });\n        var end = el(\"button\", { cls: \"btn alt\", text: \"End access now\" });\n        end.addEventListener(\"click\", function () {\n          if (end.getAttribute(\"data-sure\") !== \"1\") { end.setAttribute(\"data-sure\", \"1\"); end.textContent = \"Click again to end today\"; return; }\n          end.disabled = true; api(\"/admin/pap/end\", { id: m.id }).then(reload).catch(function (e) { say(e.message); end.disabled = false; });\n        });\n        var log = el(\"details\", null, [el(\"summary\", { text: \"History\" }), el(\"div\", { style: \"font-size:12px;margin-top:4px\" }, (m.log || []).slice().reverse().map(function (x) { return el(\"div\", { text: when(x.t) + \": \" + x.what + (x.until ? \" (until \" + dmy(x.until) + \")\" : \"\") + \", by \" + x.by }); }))]);\n        return el(\"tr\", null, [\n          td(el(\"div\", null, [el(\"b\", { text: m.name || \"(no name)\" }), el(\"div\", { cls: \"muted\", style: \"font-size:12px\", text: m.hasPassword ? \"Account set up\" : (m.setupSent ? \"Account email sent \" + when(m.setupSent) : \"No account yet\") }), m.via ? el(\"span\", { cls: \"pill test\", style: \"margin-top:4px\", text: \"Joined via invite link\" }) : null])),\n          td(el(\"div\", null, [el(\"div\", { cls: \"bar\", style: \"margin:0\" }, [email, saveEmail])])),\n          td(el(\"div\", null, [el(\"div\", { cls: \"bar\", style: \"margin:0\" }, [until, save]), el(\"div\", { cls: \"muted\", style: \"font-size:12px\", text: m.until ? \"Free Partner access to the end of \" + dmy(m.until) : \"\" })])),\n          td(state), td(el(\"div\", null, [el(\"div\", { cls: \"bar\", style: \"margin:0\" }, [link, m.on ? end : null]), msg, log]))]);\n      });\n      var name = el(\"input\", { placeholder: \"Full name\", maxlength: \"60\", style: \"min-width:200px\" });\n      var email = el(\"input\", { type: \"email\", placeholder: \"Email\", style: \"min-width:240px\" });\n      var until = el(\"input\", { type: \"date\", min: d.today, title: \"Franchise licence end date (last day of access)\" });\n      var paid = el(\"input\", { type: \"checkbox\", id: \"papPaid\" });\n      var add = el(\"button\", { cls: \"btn olive\", text: \"Add PAP member\" });\n      var msg = el(\"div\", { cls: \"msg\" });\n      add.addEventListener(\"click\", function () {\n        msg.className = \"msg\"; msg.textContent = \"\"; add.disabled = true;\n        api(\"/admin/pap\", { name: name.value, email: email.value, until: until.value, confirmPaid: paid.checked })\n          .then(function (r) { msg.className = \"msg\"; msg.textContent = r.member.email + \" added.\" + (r.sent ? \" We've emailed them a link to create their account.\" : \" They already have an account, so they can sign in now.\"); setTimeout(reload, 2000); })\n          .catch(function (e) { msg.className = \"msg err\"; msg.textContent = e.message; add.disabled = false; });\n      });\n      sec.appendChild(papInviteCard(d, reload));\n      sec.appendChild(el(\"div\", { cls: \"card\" }, [el(\"h2\", { text: \"PAP members\" }),\n        el(\"p\", { cls: \"muted\", text: \"PAP members get the Partner plan free, with no payment and no trial, until the end of their franchise licence end date. After that they keep their account and saved work, and are asked to choose a paid plan. Only admins can add them here. They're not counted as paying members or revenue.\" }),\n        el(\"div\", { cls: \"bar\" }, [name, email, el(\"span\", { cls: \"muted\", text: \"Licence ends\" }), until, add]),\n        el(\"div\", { cls: \"bar\" }, [paid, el(\"label\", { \"for\": \"papPaid\", cls: \"muted\", text: \"They're already paying for a plan and I've cancelled that subscription in GHL\" })]), msg,\n        table([\"Member\", \"Email\", \"Licence end date\", \"Status\", \"\"], rows, { empty: \"No PAP members yet.\", num: [] })]));\n    });\n  }\n\n  // PAP invite link: one shareable link for the PAP group (see worker.js \"PAP invite link\").\n  function papInviteCard(d, reload) {\n    function dmy(s) { return s ? new Date(s + \"T00:00:00Z\").toLocaleDateString(\"en-GB\", { day: \"numeric\", month: \"short\", year: \"numeric\", timeZone: \"UTC\" }) : \"\"; }\n    var REASON = { expired: \"expired\", off: \"turned off\", full: \"sign-up limit reached\", unknown: \"unknown\" };\n    var STATUS = { approved: [\"on\", \"Partner access\"], pending: [\"trial\", \"waiting for approval\"], rejected: [\"off\", \"rejected\"], paying: [\"off\", \"already paying\"] };\n    var msg = el(\"div\", { cls: \"msg\" });\n    function say(t, ok) { msg.className = \"msg\" + (ok ? \" ok\" : \" err\"); msg.textContent = t; }\n    var live = (d.invites || []).filter(function (i) { return i.open; })[0];\n    var kids = [el(\"h2\", { text: \"PAP invite link\" }),\n      el(\"p\", { cls: \"muted\", text: \"One link to share in the PAP group. People whose email is on the PAP list (a GHL contact with the PAP licence end date filled in) get the Partner plan free straight away, until that date. Anyone else waits here until an admin approves or rejects them. Everyone sets their password from an emailed link, so a forwarded link can't be used to take someone else's access. Making a new link turns the old one off.\" })];\n    var exp = el(\"input\", { type: \"date\", min: d.today, title: \"Last day the link works\" });\n    var max = el(\"input\", { type: \"number\", min: \"1\", max: \"5000\", placeholder: \"No limit\", style: \"width:120px\", title: \"Most sign-ups allowed (optional)\" });\n    var make = el(\"button\", { cls: \"btn olive\", text: live ? \"Create a new link\" : \"Create invite link\" });\n    make.addEventListener(\"click\", function () {\n      if (live && make.getAttribute(\"data-sure\") !== \"1\") { make.setAttribute(\"data-sure\", \"1\"); make.textContent = \"Click again: the current link stops working\"; return; }\n      make.disabled = true; api(\"/admin/pap/invite\", { expires: exp.value, max: max.value }).then(reload).catch(function (e) { say(e.message); make.disabled = false; });\n    });\n    kids.push(el(\"div\", { cls: \"bar\" }, [el(\"span\", { cls: \"muted\", text: \"Works until\" }), exp, el(\"span\", { cls: \"muted\", text: \"Max sign-ups (optional)\" }), max, make]));\n    kids.push(msg);\n    (d.invites || []).slice(0, 5).forEach(function (inv) {\n      var box = el(\"div\", { cls: \"card muted\", style: \"margin:14px 0 0;padding:16px 18px\" + (inv.open ? \";border-left:4px solid var(--olive)\" : \"\") });\n      var link = el(\"input\", { readonly: \"readonly\", style: \"flex:1 1 360px\" }); link.value = inv.link;\n      var copy = el(\"button\", { cls: \"btn\", text: \"Copy link\" });\n      copy.addEventListener(\"click\", function () { link.select(); (navigator.clipboard ? navigator.clipboard.writeText(inv.link) : Promise.reject()).catch(function () { document.execCommand(\"copy\"); }).then(function () { copy.textContent = \"Copied\"; setTimeout(function () { copy.textContent = \"Copy link\"; }, 1500); }); });\n      var toggle = el(\"button\", { cls: \"btn alt\", text: inv.off ? \"Turn back on\" : \"Turn off\" });\n      toggle.addEventListener(\"click\", function () { toggle.disabled = true; api(\"/admin/pap/invite/update\", { code: inv.code, off: !inv.off }).then(reload).catch(function (e) { say(e.message); toggle.disabled = false; }); });\n      var e2 = el(\"input\", { type: \"date\", value: inv.expires, style: \"width:150px\" });\n      var m2 = el(\"input\", { type: \"number\", min: \"1\", max: \"5000\", value: inv.max || \"\", placeholder: \"No limit\", style: \"width:110px\" });\n      var upd = el(\"button\", { cls: \"btn alt\", text: \"Save\" });\n      upd.addEventListener(\"click\", function () { upd.disabled = true; api(\"/admin/pap/invite/update\", { code: inv.code, expires: e2.value, max: m2.value }).then(reload).catch(function (e) { say(e.message); upd.disabled = false; }); });\n      var state = inv.open ? el(\"span\", { cls: \"pill on\", text: \"live\" }) : el(\"span\", { cls: \"pill off\", text: REASON[inv.reason] || \"closed\" });\n      var rows = (inv.signups || []).map(function (s) {\n        var st = STATUS[s.status] || [\"\", s.status];\n        var acts = [];\n        if (s.status === \"pending\" || s.status === \"rejected\") {\n          var u = el(\"input\", { type: \"date\", min: d.today, style: \"width:150px\", title: \"Licence end date\" });\n          var ap = el(\"button\", { cls: \"btn\", text: \"Approve\" });\n          var sm = el(\"div\", { cls: \"msg err\", style: \"font-size:12px\" });\n          ap.addEventListener(\"click\", function () { ap.disabled = true; api(\"/admin/pap/invite/approve\", { code: inv.code, email: s.email, until: u.value }).then(reload).catch(function (e) { sm.textContent = e.message; ap.disabled = false; }); });\n          acts.push(el(\"div\", { cls: \"bar\", style: \"margin:0\" }, [el(\"span\", { cls: \"muted\", text: \"Licence ends\" }), u, ap]));\n          if (s.status === \"pending\") {\n            var rj = el(\"button\", { cls: \"btn alt\", text: \"Reject\" });\n            rj.addEventListener(\"click\", function () { rj.disabled = true; api(\"/admin/pap/invite/reject\", { code: inv.code, email: s.email }).then(reload).catch(function (e) { sm.textContent = e.message; rj.disabled = false; }); });\n            acts[0].appendChild(rj);\n          }\n          acts.push(sm);\n        } else if (s.status === \"approved\") acts.push(el(\"span\", { cls: \"muted\", text: \"Manage them in the list below (End access now removes it).\" }));\n        return el(\"tr\", null, [td(el(\"div\", null, [el(\"b\", { text: s.name || \"(no name)\" }), el(\"div\", { cls: \"muted\", style: \"font-size:12px\", text: s.email })])),\n          td(when(s.t), \"when\"), td(el(\"div\", null, [el(\"span\", { cls: \"pill \" + st[0], text: st[1] }), el(\"div\", { cls: \"muted\", style: \"font-size:12px;margin-top:3px\", text: (s.note || \"\") + (s.until ? \", until \" + dmy(s.until) : \"\") })])), td(el(\"div\", null, acts))]);\n      });\n      box.appendChild(el(\"div\", { cls: \"bar\", style: \"margin-bottom:8px\" }, [state, el(\"span\", { cls: \"muted\", text: \"Made \" + when(inv.created) + \" by \" + inv.by + \". \" + inv.count + \" sign-up\" + (inv.count === 1 ? \"\" : \"s\") + (inv.max ? \" of \" + inv.max : \"\") + (inv.pending ? \", \" + inv.pending + \" waiting for approval\" : \"\") + \".\" })]));\n      box.appendChild(el(\"div\", { cls: \"bar\" }, [link, copy, toggle]));\n      box.appendChild(el(\"div\", { cls: \"bar\" }, [el(\"span\", { cls: \"muted\", text: \"Works until\" }), e2, el(\"span\", { cls: \"muted\", text: \"Max sign-ups\" }), m2, upd]));\n      box.appendChild(inv.signups.length ? table([\"Person\", \"Signed up\", \"Status\", \"\"], rows, { num: [] }) : el(\"p\", { cls: \"muted\", text: \"Nobody has signed up through this link yet.\" }));\n      kids.push(box);\n    });\n    return el(\"div\", { cls: \"card\" }, kids);\n  }\n\n  function loadAdmins(sec) {\n    return api(\"/admin/users\").then(function (d) {\n      sec.textContent = \"\";\n      var linkBox = el(\"div\");\n      function showLink(email, link) {\n        linkBox.textContent = \"\";\n        var inp = el(\"input\", { readonly: \"readonly\", style: \"width:100%\" }); inp.value = link;\n        var copy = el(\"button\", { cls: \"btn\", text: \"Copy link\" });\n        copy.addEventListener(\"click\", function () {\n          inp.select();\n          var done = function () { copy.textContent = \"Copied\"; };\n          if (navigator.clipboard) navigator.clipboard.writeText(link).then(done, function () { document.execCommand(\"copy\"); done(); }); else { document.execCommand(\"copy\"); done(); }\n        });\n        linkBox.appendChild(el(\"div\", { cls: \"card\", style: \"border-color:var(--olive)\" }, [\n          el(\"h3\", { text: \"Password link for \" + email }),\n          el(\"p\", { cls: \"muted\", text: \"Send this link to them yourself (or open it if it's for you). It works once and lasts 7 days. Anyone with the link can set the password, so only send it to that person.\" }),\n          inp, el(\"div\", { cls: \"actions\" }, [copy])]));\n      }\n      var rows = d.users.map(function (u) {\n        var again = el(\"button\", { cls: \"btn alt\", text: u.passwordSet ? \"Password reset link\" : \"New set-up link\" });\n        again.addEventListener(\"click\", function () { api(\"/admin/users/link\", { email: u.email }).then(function (r) { showLink(u.email, r.link); }).catch(function (e) { alert(e.message); }); });\n        var rm = el(\"button\", { cls: \"btn alt\", text: \"Remove\" });\n        if (u.email === d.me) rm.disabled = true;\n        rm.addEventListener(\"click\", function () {\n          if (!confirm(\"Remove \" + u.email + \"? They will be signed out and can't sign in again.\")) return;\n          api(\"/admin/users/remove\", { email: u.email }).then(function () { load(\"admins\", true); }).catch(function (e) { alert(e.message); });\n        });\n        return el(\"tr\", null, [td(u.name || \"\"), td(u.email + (u.email === d.me ? \" (you)\" : \"\")), td(u.passwordSet ? \"Set\" : \"Not yet\"), td(u.last ? when(u.last) : \"Never\"), td(el(\"div\", { cls: \"bar\", style: \"margin:0\" }, [again, rm]))]);\n      });\n      var nm = el(\"input\", { placeholder: \"Name\", maxlength: \"80\" }), em = el(\"input\", { type: \"email\", placeholder: \"Email address\", style: \"min-width:260px\" });\n      var add = el(\"button\", { cls: \"btn olive\", text: \"Add admin user\" }), msg = el(\"div\", { cls: \"msg err\" });\n      add.addEventListener(\"click\", function () {\n        msg.textContent = \"\";\n        api(\"/admin/users\", { email: em.value, name: nm.value }).then(function (r) {\n          cache.admins = false; return loadAdmins(sec).then(function () { var lb = sec.querySelector(\"[data-linkbox]\"); if (lb) lb.__show(r.user.email, r.link); });\n        }).catch(function (e) { msg.textContent = e.message; });\n      });\n      linkBox.setAttribute(\"data-linkbox\", \"1\"); linkBox.__show = showLink;\n      sec.appendChild(el(\"div\", { cls: \"card\" }, [el(\"h2\", { text: \"Admin users\" }),\n        el(\"p\", { cls: \"muted\", text: \"People who can sign in to this dashboard with their email and password. Add someone, then send them the link so they can choose a password. The admin passcode still works as a backup.\" }),\n        el(\"div\", { cls: \"bar\" }, [nm, em, add]), msg,\n        table([\"Name\", \"Email\", \"Password\", \"Last signed in\", \"\"], rows, { empty: \"No admin users yet. Add yourself first.\" })]));\n      sec.appendChild(linkBox);\n    });\n  }\n\n  // ---------- Start ----------\n  function start() {\n    $(\"login\").classList.add(\"hide\"); $(\"tabs\").classList.remove(\"hide\"); $(\"who\").classList.remove(\"hide\"); $(\"pageHead\").classList.remove(\"hide\");\n    $(\"meName\").textContent = meEmail ? meEmail + \"  \" : \"\";\n    var h = (location.hash || \"\").slice(1);\n    show(TABS.indexOf(h) >= 0 ? h : \"overview\");\n  }\n  function signedIn(r) {\n    key = r.token; meEmail = r.user.email;\n    try { localStorage.setItem(TOK, JSON.stringify({ token: r.token, email: r.user.email, exp: Date.now() + 11.5 * 3600 * 1000 })); } catch (e) {}\n    $(\"lpw\").value = \"\"; $(\"spw\").value = \"\"; $(\"spw2\").value = \"\";\n    try { history.replaceState(null, \"\", \"#overview\"); } catch (e) {}\n    start();\n  }\n  function post(path, body) {\n    return fetch(path, { method: \"POST\", headers: { \"Content-Type\": \"application/json\" }, body: JSON.stringify(body) }).then(function (r) {\n      return r.json().catch(function () { return {}; }).then(function (d) { if (!r.ok) throw new Error(d.error || (\"Error \" + r.status)); return d; });\n    });\n  }\n  function form(which) {\n    [\"emailForm\", \"loginForm\", \"setForm\", \"forgotForm\"].forEach(function (f) { $(f).classList.toggle(\"hide\", f !== which); });\n    $(\"loginMsg\").textContent = \"\"; $(\"loginMsg\").className = \"msg err\";\n    document.querySelectorAll(\"#login .pwshow\").forEach(function (b) { var i = b.previousSibling; if (i.type === \"text\") b.click(); });\n  }\n  $(\"usePass\").addEventListener(\"click\", function (e) { e.preventDefault(); form(\"loginForm\"); });\n  $(\"useEmail\").addEventListener(\"click\", function (e) { e.preventDefault(); form(\"emailForm\"); });\n  Array.prototype.forEach.call(document.querySelectorAll(\"#login .toForgot\"), function (a) { a.addEventListener(\"click\", function (e) { e.preventDefault(); if (!$(\"femail\").value) $(\"femail\").value = $(\"lemail\").value; form(\"forgotForm\"); $(\"femail\").focus(); }); });\n  Array.prototype.forEach.call(document.querySelectorAll(\"#login .toSignin\"), function (a) { a.addEventListener(\"click\", function (e) { e.preventDefault(); form(\"emailForm\"); }); });\n  $(\"forgotForm\").addEventListener(\"submit\", function (e) {\n    e.preventDefault();\n    var btn = $(\"forgotForm\").querySelector(\"button\"); btn.disabled = true;\n    $(\"loginMsg\").className = \"msg err\"; $(\"loginMsg\").textContent = \"\";\n    post(\"/admin/forgot\", { email: $(\"femail\").value }).then(function (r) {\n      $(\"loginMsg\").className = \"msg ok\"; $(\"loginMsg\").textContent = r.message + \" Check your spam folder if it hasn't arrived in a few minutes.\";\n    }).catch(function (err) { $(\"loginMsg\").textContent = err.message; }).then(function () { btn.disabled = false; });\n  });\n  $(\"emailForm\").addEventListener(\"submit\", function (e) {\n    e.preventDefault();\n    $(\"loginMsg\").textContent = \"\";\n    post(\"/admin/login\", { email: $(\"lemail\").value, password: $(\"lpw\").value }).then(signedIn).catch(function (err) { $(\"loginMsg\").textContent = err.message; });\n  });\n  $(\"loginForm\").addEventListener(\"submit\", function (e) {\n    e.preventDefault();\n    key = $(\"pass\").value.trim();\n    $(\"loginMsg\").textContent = \"\";\n    api(\"/admin/plans\").then(function () {\n      try { sessionStorage.setItem(KEY, key); } catch (e2) {}\n      $(\"pass\").value = \"\";\n      start();\n    }).catch(function (err) { if (key) $(\"loginMsg\").textContent = err.message; });\n  });\n  var setCode = ((location.hash || \"\").match(/^#set=([a-f0-9]{48})$/) || [])[1];\n  $(\"setForm\").addEventListener(\"submit\", function (e) {\n    e.preventDefault();\n    if ($(\"spw\").value !== $(\"spw2\").value) { $(\"loginMsg\").textContent = \"The two passwords don't match.\"; return; }\n    $(\"loginMsg\").textContent = \"\";\n    post(\"/admin/setpw\", { code: setCode, password: $(\"spw\").value }).then(signedIn).catch(function (err) { $(\"loginMsg\").textContent = err.message; });\n  });\n  if (setCode) {\n    key = \"\"; form(\"setForm\");\n    $(\"setIntro\").textContent = \"Checking your link...\";\n    post(\"/admin/setpw\", { code: setCode, check: true }).then(function (r) {\n      $(\"setIntro\").textContent = (r.setup ? \"Choose a password for \" : \"Choose a new password for \") + r.email + \".\";\n    }).catch(function (err) { form(\"emailForm\"); $(\"loginMsg\").textContent = err.message + \" Click Forgot password? to get a new link.\"; });\n  }\n  Array.prototype.forEach.call(document.querySelectorAll(\"#tabs button\"), function (b) { b.addEventListener(\"click\", function () { show(b.getAttribute(\"data-tab\")); }); });\n  $(\"refresh\").addEventListener(\"click\", function () { cache = {}; load(current, true); });\n  $(\"logout\").addEventListener(\"click\", function () { signOut(\"\"); });\n  if (key && !setCode) start();\n})();\n</script>\n</body>\n</html>\n";
+const ADMIN_HTML = "<!doctype html>\n<html lang=\"en-GB\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<meta name=\"robots\" content=\"noindex, nofollow\">\n<title>Valuation Secrets Admin</title>\n<style>\n/* Valuation Secrets admin: brand tokens (same palette as the member area). */\n:root {\n  --olive: #9FA725; --olive-dk: #868D1C; --olive-lt: #F1F3DA;\n  --teal: #074F6E; --teal-dk: #063F58; --deep: #063F58; --teal-lt: #E3EEF2; --teal-xl: #F2F7F9;\n  --bg: #EAF0F2; --card: #fff; --line: #D6E2E7; --line-2: #BFD0D7;\n  --ink: #0B2530; --muted: #4D6470; --faint: #7A8D96;\n  --red: #B3261E; --amber: #8A5A00; --green: #2F6B12;\n  --radius: 14px; --radius-sm: 10px;\n  --shadow: 0 1px 2px rgba(11,37,48,.06), 0 6px 18px rgba(11,37,48,.06);\n  --focus: 0 0 0 3px rgba(159,167,37,.55);\n}\n* { box-sizing: border-box; }\nhtml { -webkit-text-size-adjust: 100%; }\nbody { margin: 0; font-family: system-ui, -apple-system, BlinkMacSystemFont, \"Segoe UI\", Roboto, Helvetica, Arial, sans-serif; background: var(--bg); color: var(--ink); font-size: 15px; line-height: 1.45; }\na { color: var(--teal); text-underline-offset: 2px; }\na:hover { color: var(--teal-dk); }\na:focus-visible { outline: none; box-shadow: var(--focus); border-radius: 4px; }\n\n/* Header: brand bar with olive rule, logo, tabs */\nheader { position: sticky; top: 0; z-index: 20; background: var(--deep); color: #fff; padding: 0 24px; display: flex; align-items: center; gap: 6px 18px; flex-wrap: nowrap; border-bottom: 3px solid var(--olive); box-shadow: 0 2px 10px rgba(6,63,88,.18); }\nheader h1 { font-size: 18px; margin: 0; font-weight: 700; letter-spacing: -.01em; display: flex; align-items: center; gap: 10px; padding: 12px 0; white-space: nowrap; }\nheader h1 .wm > span { color: var(--olive); }\nheader h1 .mark { width: 32px; height: 32px; flex: none; }\nheader h1 .tag { font-size: 10.5px; font-weight: 700; letter-spacing: .12em; text-transform: uppercase; color: var(--deep); background: var(--olive); border-radius: 999px; padding: 3px 8px; }\nnav { display: flex; gap: 0; flex-wrap: nowrap; overflow-x: auto; flex: 1 1 auto; min-width: 0; scrollbar-width: none; align-self: stretch; }\nnav::-webkit-scrollbar { display: none; }\nnav button { position: relative; background: transparent; color: #C9DCE4; border: 0; padding: 0 11px; min-height: 56px; font: inherit; font-size: 14.5px; font-weight: 600; cursor: pointer; white-space: nowrap; border-radius: 0; transition: color .15s, background-color .15s; }\nnav button::after { content: \"\"; position: absolute; left: 10px; right: 10px; bottom: 0; height: 3px; border-radius: 3px 3px 0 0; background: transparent; transition: background-color .15s; }\nnav button:hover { color: #fff; background: rgba(255,255,255,.06); }\nnav button.on { color: #fff; }\nnav button.on::after { background: var(--olive); }\nnav button:focus-visible { outline: none; box-shadow: inset var(--focus); }\nheader .right { margin-left: auto; display: flex; gap: 10px; align-items: center; font-size: 13px; color: #C9DCE4; padding: 10px 0; flex: none; white-space: nowrap; }\nheader .right .btn { min-height: 34px; }\nheader .right #meName { color: #fff; font-weight: 600; }\nheader .btn.alt { background: transparent; color: #fff; border-color: rgba(255,255,255,.5); }\nheader .btn.alt:hover { background: rgba(255,255,255,.12); color: #fff; border-color: #fff; }\n\n/* Page */\nmain { max-width: 1240px; margin: 0 auto; padding: 26px 24px 64px; }\n#pageHead { margin: 0 0 18px; }\n#pageHead h2 { margin: 0; font-size: 26px; line-height: 1.2; font-weight: 700; letter-spacing: -.015em; color: var(--deep); }\n#pageHead p { margin: 4px 0 0; color: var(--muted); font-size: 14.5px; }\n.card { background: var(--card); border: 1px solid var(--line); border-radius: var(--radius); padding: 22px 24px; margin-bottom: 18px; box-shadow: var(--shadow); }\n.card h2 { font-size: 17px; line-height: 1.3; margin: 0 0 14px; color: var(--deep); font-weight: 700; display: flex; align-items: center; gap: 10px; }\n.card h2::before { content: \"\"; width: 4px; height: 18px; border-radius: 2px; background: var(--olive); flex: none; }\n.card.muted { box-shadow: none; }\n.card > p.muted:first-of-type { margin-top: -4px; }\n.muted { color: var(--muted); font-size: 13.5px; }\n.wrap + .muted, .wrap + p, .charts + .muted { margin-top: 12px; }\n\n/* KPI tiles */\n.tiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 14px; margin-bottom: 18px; }\n.tile { background: var(--card); border: 1px solid var(--line); border-top: 3px solid var(--teal); border-radius: var(--radius); padding: 16px 18px 18px; box-shadow: var(--shadow); display: flex; flex-direction: column-reverse; justify-content: flex-end; gap: 6px; min-height: 108px; }\n.tile .n { font-size: 30px; line-height: 1.1; font-weight: 750; color: var(--deep); font-variant-numeric: tabular-nums; letter-spacing: -.02em; }\n.tile .l { font-size: 11.5px; font-weight: 700; letter-spacing: .07em; text-transform: uppercase; color: var(--muted); line-height: 1.35; }\n.tiles.keys { grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); }\n.tile.key { border-top: 4px solid var(--olive); min-height: 124px; padding: 18px 22px 20px; }\n.tile.key .n { font-size: 38px; }\n.tile.key .l { font-size: 12px; color: var(--deep); }\n.tiles:not(.keys) { grid-template-columns: repeat(auto-fill, minmax(165px, 1fr)); }\n.tiles:not(.keys) .tile { min-height: 96px; padding: 14px 16px 16px; }\n.tiles:not(.keys) .tile .n { font-size: 26px; }\n\n/* Tables */\n.wrap { overflow-x: auto; border: 1px solid var(--line); border-radius: var(--radius-sm); -webkit-overflow-scrolling: touch; }\ntable { width: 100%; border-collapse: collapse; font-size: 14px; font-variant-numeric: tabular-nums; }\nth, td { text-align: left; padding: 11px 14px; border-bottom: 1px solid var(--line); vertical-align: top; }\nthead th { position: sticky; top: 0; background: var(--teal-xl); font-size: 11.5px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); font-weight: 700; white-space: nowrap; border-bottom: 1px solid var(--line-2); }\ntbody tr:last-child td { border-bottom: 0; }\ntbody tr:nth-child(even) td { background: #FAFCFD; }\ntd.num, th.num { text-align: right; white-space: nowrap; }\ntd.num { font-weight: 600; color: var(--deep); }\ntr.click { cursor: pointer; }\ntr.click:hover td { background: var(--teal-lt); }\ntr.click:focus-visible td { background: var(--teal-lt); }\ntr.click td:first-child { color: var(--teal); font-weight: 600; }\ntd b, td strong { color: var(--deep); }\ntd.when, .res b { white-space: nowrap; }\n.res b { font-size: 15.5px; margin-right: 8px; }\n.res .muted { font-size: 12.5px; margin-top: 2px; }\n.conf { display: inline-block; font-size: 11px; font-weight: 700; letter-spacing: .04em; text-transform: uppercase; padding: 1px 7px; border-radius: 999px; vertical-align: 1px; background: var(--teal-lt); color: var(--teal); }\n.conf.c-high { background: #E6F2DA; color: var(--green); }\n.conf.c-low { background: #FBEFD2; color: var(--amber); }\n\n/* Status pills */\n.pill { display: inline-flex; align-items: center; gap: 6px; padding: 3px 10px; border-radius: 999px; font-size: 12px; font-weight: 700; background: var(--teal-lt); color: var(--deep); white-space: nowrap; line-height: 1.4; }\n.pill::before { content: \"\"; width: 6px; height: 6px; border-radius: 50%; background: currentColor; opacity: .85; }\n.pill.on { background: #E6F2DA; color: var(--green); }\n.pill.trial { background: #FBEFD2; color: var(--amber); }\n.pill.off { background: #FBE4E2; color: var(--red); }\n.pill.test { background: #ECE7F6; color: #5B3E96; }\n\n/* Forms and filters */\n.bar { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; margin-bottom: 14px; }\ninput, select, textarea { font: inherit; font-size: 14.5px; padding: 9px 12px; min-height: 40px; border: 1px solid var(--line-2); border-radius: var(--radius-sm); background: #fff; color: var(--ink); max-width: 100%; transition: border-color .15s, box-shadow .15s; }\ninput::placeholder, textarea::placeholder { color: var(--faint); }\ninput:hover, select:hover, textarea:hover { border-color: #93AEB9; }\ninput:focus, select:focus, textarea:focus { outline: none; border-color: var(--teal); box-shadow: 0 0 0 3px rgba(7,79,110,.18); }\nselect { -webkit-appearance: none; appearance: none; padding-right: 34px; cursor: pointer; background-image: url(\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='8' viewBox='0 0 12 8'%3E%3Cpath d='M1 1.5l5 5 5-5' fill='none' stroke='%23074F6E' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E\"); background-repeat: no-repeat; background-position: right 12px center; }\ninput[type=checkbox], input[type=radio] { min-height: 0; width: 17px; height: 17px; accent-color: var(--teal); vertical-align: -3px; cursor: pointer; }\ninput[type=date] { cursor: pointer; }\ntextarea { width: 100%; min-height: 70px; }\ninput[type=number] { width: 90px; }\nlabel { display: block; font-size: 13px; font-weight: 600; color: var(--muted); margin-bottom: 5px; }\n.bar > label { margin: 0; }\n.bar > input[type=checkbox] + label { flex: 1 1 0; min-width: 0; cursor: pointer; }\n.grid2 { display: grid; grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); gap: 14px; }\n\n/* Buttons */\n.btn { display: inline-flex; align-items: center; justify-content: center; gap: 6px; background: var(--teal); color: #fff; border: 1px solid var(--teal); border-radius: 999px; padding: 9px 18px; min-height: 40px; font: inherit; font-size: 14px; font-weight: 700; line-height: 1.2; cursor: pointer; text-decoration: none; white-space: nowrap; box-shadow: 0 1px 2px rgba(6,63,88,.18); transition: background-color .15s, border-color .15s, color .15s, box-shadow .15s, transform .05s; }\n.btn:hover { background: var(--teal-dk); border-color: var(--teal-dk); box-shadow: 0 3px 10px rgba(6,63,88,.22); }\n.btn:active { transform: translateY(1px); box-shadow: none; }\n.btn:focus-visible { outline: none; box-shadow: var(--focus); }\n.btn.alt { background: #fff; color: var(--teal); border: 1.5px solid var(--teal); box-shadow: none; }\n.btn.alt:hover { background: var(--teal-lt); color: var(--teal-dk); border-color: var(--teal-dk); }\n.btn.olive { background: var(--olive); border-color: var(--olive); color: var(--ink); }\n.btn.olive:hover { background: var(--olive-dk); border-color: var(--olive-dk); color: #fff; }\n.btn:disabled, .btn:disabled:hover { opacity: .5; cursor: not-allowed; transform: none; box-shadow: none; }\n.btn:disabled:hover { background: inherit; }\n.btn.alt:disabled:hover { background: #fff; }\n\n.msg { margin-top: 10px; font-size: 14px; font-weight: 600; }\n.msg.err { color: var(--red); }\n.msg.ok { color: var(--green); }\n.card.msg.err { border-left: 4px solid var(--red); }\n.fp { margin: 6px 0 0; font-size: 14px; text-align: right; }\n.hide { display: none !important; }\n.detail { border-left: 4px solid var(--olive); }\n.kv { display: grid; grid-template-columns: 170px 1fr; gap: 8px 14px; font-size: 14px; margin-bottom: 16px; }\n.kv div:nth-child(odd) { color: var(--muted); }\n.kv div:nth-child(even) { color: var(--ink); font-weight: 600; }\n.actions { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 14px; }\ndetails > summary { cursor: pointer; color: var(--teal); font-weight: 600; border-radius: 6px; }\ndetails > summary:hover { color: var(--teal-dk); text-decoration: underline; text-underline-offset: 2px; }\ndetails > summary:focus-visible { outline: none; box-shadow: var(--focus); }\n\n/* Sign-in */\n#login { max-width: 420px; margin: 72px auto; padding: 30px 30px 24px; border-top: 4px solid var(--olive); }\n#login h2 { font-size: 22px; }\n#login label { margin-top: 12px; }\n#login .actions .btn { width: 100%; }\n\n/* Charts */\n.charts { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 470px), 1fr)); gap: 18px; }\n.charts .card { margin-bottom: 0; }\n.chart h3 { font-size: 16px; margin: 0 0 2px; color: var(--deep); font-weight: 700; }\n.chart .sub { font-size: 13px; color: var(--muted); margin-bottom: 10px; }\n.chart .plot { position: relative; }\n.chart svg { display: block; width: 100%; height: 230px; overflow: visible; }\n.chart svg text { font-size: 11px; fill: var(--muted); font-variant-numeric: tabular-nums; }\n.chart .legend { display: flex; gap: 6px 16px; flex-wrap: wrap; font-size: 13px; font-weight: 600; color: var(--ink); margin: 6px 0 6px; }\n.chart .legend span::before { content: \"\"; display: inline-block; width: 10px; height: 10px; border-radius: 3px; background: var(--c); margin-right: 7px; vertical-align: -1px; }\n.chart .tip { position: absolute; pointer-events: none; background: #fff; border: 1px solid var(--line); border-radius: 10px; box-shadow: 0 8px 24px rgba(6,63,88,.16); padding: 10px 12px; font-size: 13px; min-width: 160px; display: none; z-index: 2; }\n.chart .tip b { display: block; margin-bottom: 6px; color: var(--deep); }\n.chart .tip div { display: flex; justify-content: space-between; gap: 14px; font-variant-numeric: tabular-nums; }\n.chart .tip i { display: inline-block; width: 8px; height: 8px; border-radius: 2px; margin-right: 6px; }\n.chart details { margin-top: 8px; font-size: 13px; }\n.seg { display: inline-flex; flex-wrap: wrap; background: #fff; border: 1px solid var(--line-2); border-radius: 999px; padding: 3px; gap: 2px; }\n.seg button { border: 0; background: transparent; padding: 7px 14px; border-radius: 999px; font: inherit; font-size: 13.5px; font-weight: 600; cursor: pointer; color: var(--muted); transition: background-color .15s, color .15s; }\n.seg button:hover { color: var(--teal); background: var(--teal-lt); }\n.seg button.on { background: var(--teal); color: #fff; }\n.seg button:focus-visible { outline: none; box-shadow: var(--focus); }\n\n.pwwrap { position: relative; display: block; }\n.pwwrap input { padding-right: 64px; }\n.pwshow { position: absolute; right: 6px; top: 50%; transform: translateY(-50%); background: none; border: 0; color: var(--teal); font: inherit; font-size: 13px; font-weight: 700; cursor: pointer; padding: 4px 8px; border-radius: 6px; }\n.pwshow:hover { background: var(--teal-lt); }\n.pwshow:focus-visible { outline: none; box-shadow: var(--focus); }\n\n/* Tablet and phone */\n@media (max-width: 1360px) { header .right #meName { display: none; } }\n@media (max-width: 1100px) {\n  header { padding: 0 16px; flex-wrap: wrap; }\n  header h1 { order: 1; }\n  header .right { order: 2; }\n  nav { order: 3; flex-basis: 100%; margin: 0 -16px; padding: 0 8px; border-top: 1px solid rgba(255,255,255,.1); }\n  nav button { min-height: 46px; }\n}\n@media (max-width: 640px) {\n  main { padding: 18px 14px 48px; }\n  header h1 .tag { display: none; }\n  header .right #stamp, header .right #meName { display: none; }\n  #pageHead h2 { font-size: 22px; }\n  .card { padding: 18px 16px; }\n  .tiles { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }\n  .tile { min-height: 96px; padding: 14px; }\n  .tile .n, .tiles:not(.keys) .tile .n { font-size: 24px; }\n  .tiles.keys { grid-template-columns: 1fr; }\n  .tile.key { min-height: 0; }\n  .tile.key .n { font-size: 30px; }\n  .kv { grid-template-columns: 1fr; }\n  .kv div:nth-child(odd) { margin-top: 6px; }\n  .bar > input:not([type=checkbox]):not([type=radio]), .bar > select { flex: 1 1 100%; min-width: 0 !important; width: 100% !important; }\n  header { padding: 0 12px; gap: 6px 10px; }\n  header h1 { gap: 8px; padding: 10px 0; }\n  header h1 .mark { width: 28px; height: 28px; }\n  header h1 .wm { font-size: 15px; line-height: 1.15; max-width: 130px; white-space: normal; }\n  header .right { gap: 6px; padding: 8px 0; }\n  header .right .btn { padding: 6px 12px; min-height: 32px; font-size: 13px; }\n  nav { margin: 0 -12px; }\n  .bar > .btn { flex: 1 1 auto; }\n}\n@media (prefers-reduced-motion: reduce) { * { transition: none !important; } }\n</style>\n</head>\n<body>\n<header>\n  <h1><svg class=\"mark\" viewBox=\"0 0 32 32\" aria-hidden=\"true\"><path d=\"M4 15.5 16 5l12 10.5\" fill=\"none\" stroke=\"#fff\" stroke-width=\"2.6\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/><path d=\"M7.5 13.5V27h17V13.5\" fill=\"none\" stroke=\"#fff\" stroke-width=\"2.6\" stroke-linejoin=\"round\"/><rect x=\"11\" y=\"19\" width=\"2.8\" height=\"5.5\" rx=\".6\" fill=\"#9FA725\"/><rect x=\"14.6\" y=\"16.5\" width=\"2.8\" height=\"8\" rx=\".6\" fill=\"#9FA725\"/><rect x=\"18.2\" y=\"14\" width=\"2.8\" height=\"10.5\" rx=\".6\" fill=\"#9FA725\"/></svg><span class=\"wm\">Valuation <span>Secrets</span> Admin</span></h1>\n  <nav id=\"tabs\" class=\"hide\">\n    <button data-tab=\"overview\" class=\"on\">Overview</button>\n    <button data-tab=\"members\">Members</button>\n    <button data-tab=\"valuations\">Valuations</button>\n    <button data-tab=\"plans\">Plans</button>\n    <button data-tab=\"promos\">Promo codes</button>\n    <button data-tab=\"pap\">PAP members</button>\n    <button data-tab=\"enquiries\">Enterprise</button>\n    <button data-tab=\"valreports\">Valuation reports</button>\n    <button data-tab=\"content\">Site content</button>\n    <button data-tab=\"admins\">Admin users</button>\n  </nav>\n  <div class=\"right hide\" id=\"who\"><span id=\"meName\"></span><span id=\"stamp\"></span><button class=\"btn alt\" id=\"refresh\" style=\"padding:5px 10px\">Refresh</button><button class=\"btn alt\" id=\"logout\" style=\"padding:5px 10px\">Sign out</button></div>\n</header>\n\n<main>\n  <div id=\"pageHead\" class=\"hide\"><h2 id=\"pageTitle\"></h2><p id=\"pageSub\"></p></div>\n  <div id=\"login\" class=\"card\">\n    <h2>Admin sign-in</h2>\n    <form id=\"emailForm\">\n      <label for=\"lemail\">Email</label>\n      <input type=\"email\" id=\"lemail\" autocomplete=\"username\" style=\"width:100%\" required>\n      <label for=\"lpw\">Password</label>\n      <input type=\"password\" id=\"lpw\" autocomplete=\"current-password\" style=\"width:100%\" required>\n      <p class=\"fp\"><a href=\"#\" class=\"toForgot\">Forgot password?</a></p>\n      <div class=\"actions\"><button class=\"btn\" type=\"submit\">Sign in</button></div>\n      <p class=\"muted\">You stay signed in on this computer for 30 days, until you sign out. No password yet? Ask another admin to send you a link from Admin users.</p>\n      <p><a href=\"#\" id=\"usePass\">Use the admin passcode instead</a></p>\n    </form>\n    <form id=\"loginForm\" class=\"hide\">\n      <p class=\"muted\">Enter the admin passcode. It is kept in this browser tab only and forgotten when you close it.</p>\n      <input type=\"password\" id=\"pass\" autocomplete=\"off\" style=\"width:100%\" placeholder=\"Admin passcode\" required>\n      <p class=\"fp\"><a href=\"#\" class=\"toForgot\">Forgot the passcode? Reset your own password instead</a></p>\n      <div class=\"actions\"><button class=\"btn\" type=\"submit\">Sign in</button></div>\n      <p><a href=\"#\" id=\"useEmail\">Sign in with email instead</a></p>\n    </form>\n    <form id=\"setForm\" class=\"hide\">\n      <p id=\"setIntro\"></p>\n      <label for=\"spw\">New password (at least 8 characters)</label>\n      <input type=\"password\" id=\"spw\" autocomplete=\"new-password\" minlength=\"8\" style=\"width:100%\" required>\n      <label for=\"spw2\">Type it again</label>\n      <input type=\"password\" id=\"spw2\" autocomplete=\"new-password\" minlength=\"8\" style=\"width:100%\" required>\n      <div class=\"actions\"><button class=\"btn\" type=\"submit\">Save password and sign in</button></div>\n      <p class=\"fp\"><a href=\"#\" class=\"toForgot\">Link not working? Email me a new one</a></p>\n    </form>\n    <form id=\"forgotForm\" class=\"hide\">\n      <p class=\"muted\">Enter your admin email and we'll send you a link to set a new password. It works once, for 1 hour.</p>\n      <label for=\"femail\">Email</label>\n      <input type=\"email\" id=\"femail\" autocomplete=\"username\" style=\"width:100%\" required>\n      <div class=\"actions\"><button class=\"btn\" type=\"submit\">Email me a link</button></div>\n      <p><a href=\"#\" class=\"toSignin\">Back to sign in</a></p>\n    </form>\n    <div class=\"msg err\" id=\"loginMsg\"></div>\n  </div>\n\n  <section id=\"overview\" class=\"hide\"></section>\n  <section id=\"members\" class=\"hide\"></section>\n  <section id=\"valuations\" class=\"hide\"></section>\n  <section id=\"plans\" class=\"hide\"></section>\n  <section id=\"promos\" class=\"hide\"></section>\n  <section id=\"pap\" class=\"hide\"></section>\n  <section id=\"enquiries\" class=\"hide\"></section>\n  <section id=\"valreports\" class=\"hide\"></section>\n  <section id=\"content\" class=\"hide\"></section>\n  <section id=\"admins\" class=\"hide\"></section>\n</main>\n\n<script>\ndocument.querySelectorAll('#login input[type=password]').forEach(function(inp){\n  var w=document.createElement('span'); w.className='pwwrap'; inp.parentNode.insertBefore(w,inp); w.appendChild(inp);\n  var b=document.createElement('button'); b.type='button'; b.className='pwshow'; b.textContent='Show';\n  b.setAttribute('aria-label','Show password'); b.setAttribute('aria-pressed','false');\n  b.addEventListener('click',function(){ var on=inp.type==='password'; inp.type=on?'text':'password'; b.textContent=on?'Hide':'Show'; b.setAttribute('aria-label',on?'Hide password':'Show password'); b.setAttribute('aria-pressed',String(on)); inp.focus(); });\n  w.appendChild(b);\n});\n\n(function () {\n  var KEY = \"vsAdminKey\", TOK = \"vsAdminToken\";\n  var key = \"\", meEmail = \"\";\n  try { key = sessionStorage.getItem(KEY) || \"\"; } catch (e) {}\n  if (!key) try {\n    var saved = JSON.parse(localStorage.getItem(TOK) || \"null\");\n    if (saved && saved.token && saved.exp > Date.now()) { key = saved.token; meEmail = saved.email || \"\"; }\n  } catch (e) {}\n  var PAGE_SUB = {\n    overview: \"How Valuation Secrets is doing: members, revenue and valuations at a glance.\",\n    members: \"Everyone with a Valuation Secrets account. Click a member to see or change their details.\",\n    valuations: \"Every Instant Valuation and check members have run.\",\n    plans: \"Plans, prices and monthly allowances, with paying members over time.\",\n    promos: \"Codes that give members extra valuations each month.\",\n    pap: \"Franchise licence holders on the free Partner plan until their licence ends.\",\n    valreports: \"Lender and surveyor valuation reports members have uploaded for free valuations, and how our figures compare.\",\n    enquiries: \"Enterprise enquiries from the plans section. Each one is also saved in GHL with the tag vs-enterprise-enquiry.\",\n    content: \"The announcement banner and quick valuation text members see on their dashboard.\",\n    admins: \"People who can sign in to this admin dashboard.\"\n  };\n  var TABS = [\"overview\", \"members\", \"valuations\", \"plans\", \"promos\", \"pap\", \"enquiries\", \"valreports\", \"content\", \"admins\"];\n  var cache = {};\n  var STATUSES = [\"active\", \"trialing\", \"past_due\", \"paused\", \"cancelled\"];\n  var PLAN_NAMES = { trial: \"Free trial\", starter: \"Starter\", pro: \"Pro\", investor: \"Investor\", partner: \"Partner\" };\n  var TOOL_NAMES = { commercial: \"Commercial valuation\", hmo: \"HMO Valuation\", reno: \"Renovation estimate\" };\n\n  function $(id) { return document.getElementById(id); }\n  function el(tag, attrs, kids) {\n    var e = document.createElement(tag);\n    if (attrs) Object.keys(attrs).forEach(function (k) {\n      if (k === \"text\") e.textContent = attrs[k];\n      else if (k === \"cls\") e.className = attrs[k];\n      else if (k.slice(0, 2) === \"on\") e.addEventListener(k.slice(2), attrs[k]);\n      else e.setAttribute(k, attrs[k]);\n    });\n    (kids || []).forEach(function (c) { if (c != null) e.appendChild(typeof c === \"string\" ? document.createTextNode(c) : c); });\n    return e;\n  }\n  function gbp(n, dp) { if (n == null || n === \"\") return \"\"; return \"£\" + Number(n).toLocaleString(\"en-GB\", { minimumFractionDigits: dp || 0, maximumFractionDigits: dp || 0 }); }\n  function day(t) { if (!t) return \"\"; var d = new Date(t); return isNaN(d) ? String(t) : d.toLocaleDateString(\"en-GB\", { day: \"numeric\", month: \"short\", year: \"numeric\" }); }\n  function when(t) { if (!t) return \"\"; var d = new Date(t); return isNaN(d) ? String(t) : d.toLocaleString(\"en-GB\", { day: \"numeric\", month: \"short\", hour: \"2-digit\", minute: \"2-digit\", timeZone: \"Europe/London\" }); }\n  function statusPill(m) {\n    if (!m.active) return el(\"span\", { cls: \"pill off\", text: (m.status || \"off\").replace(/_/g, \" \") });\n    if (/^trial/.test(m.status)) return el(\"span\", { cls: \"pill trial\", text: \"trial\" });\n    return el(\"span\", { cls: \"pill on\", text: \"active\" });\n  }\n  function table(head, rows, opts) {\n    opts = opts || {};\n    var thead = el(\"tr\", null, head.map(function (h, i) { var num = opts.num ? opts.num.indexOf(i) >= 0 : /^(Value|Used|Price|Monthly|Annual|Cost|Count|Range)/.test(h); return el(\"th\", { cls: num ? \"num\" : \"\", text: h }); }));\n    var body = rows.length ? rows : [el(\"tr\", null, [el(\"td\", { colspan: String(head.length), cls: \"muted\", text: opts.empty || \"Nothing yet.\" })])];\n    return el(\"div\", { cls: \"wrap\" }, [el(\"table\", null, [el(\"thead\", null, [thead]), el(\"tbody\", null, body)])]);\n  }\n  function td(v, cls) { return el(\"td\", { cls: cls || \"\" }, [typeof v === \"string\" || typeof v === \"number\" ? String(v) : v]); }\n\n  function api(path, body) {\n    var init = { headers: { Authorization: \"Bearer \" + key } };\n    if (body) { init.method = \"POST\"; init.headers[\"Content-Type\"] = \"application/json\"; init.body = JSON.stringify(body); }\n    return fetch(path, init).then(function (r) {\n      return r.json().catch(function () { return {}; }).then(function (d) {\n        if (r.status === 401) { signOut(d.error || \"Please sign in again.\"); throw new Error(d.error || \"Please sign in again.\"); }\n        if (!r.ok) throw new Error(d.error || (\"Error \" + r.status));\n        return d;\n      });\n    });\n  }\n\n  function signOut(msg) {\n    key = \"\"; meEmail = \"\"; cache = {};\n    try { sessionStorage.removeItem(KEY); } catch (e) {}\n    try { localStorage.removeItem(TOK); } catch (e) {}\n    $(\"login\").classList.remove(\"hide\"); $(\"tabs\").classList.add(\"hide\"); $(\"who\").classList.add(\"hide\"); $(\"pageHead\").classList.add(\"hide\");\n    TABS.forEach(function (t) { $(t).classList.add(\"hide\"); });\n    form(\"emailForm\");\n    $(\"loginMsg\").textContent = msg || \"\";\n  }\n\n  var current = \"overview\";\n  function show(tab) {\n    current = tab;\n    Array.prototype.forEach.call(document.querySelectorAll(\"#tabs button\"), function (b) { b.classList.toggle(\"on\", b.getAttribute(\"data-tab\") === tab); });\n    TABS.forEach(function (t) { $(t).classList.toggle(\"hide\", t !== tab); });\n    var tb = document.querySelector('#tabs button[data-tab=\"' + tab + '\"]');\n    $(\"pageTitle\").textContent = tb ? tb.textContent : \"\";\n    $(\"pageSub\").textContent = PAGE_SUB[tab] || \"\";\n    try { history.replaceState(null, \"\", \"#\" + tab); } catch (e) {}\n    load(tab);\n  }\n  function loading(sec) { sec.textContent = \"\"; sec.appendChild(el(\"div\", { cls: \"card muted\", text: \"Loading...\" })); }\n  function failed(sec, e) { sec.textContent = \"\"; sec.appendChild(el(\"div\", { cls: \"card msg err\", text: e.message })); }\n  function stamp() { $(\"stamp\").textContent = \"Updated \" + new Date().toLocaleTimeString(\"en-GB\", { hour: \"2-digit\", minute: \"2-digit\" }); }\n\n  function load(tab, force) {\n    var sec = $(tab);\n    if (cache[tab] && !force) return;\n    cache[tab] = true;\n    loading(sec);\n    var p = tab === \"overview\" ? loadOverview(sec) : tab === \"members\" ? loadMembers(sec) : tab === \"valuations\" ? loadValuations(sec) : tab === \"content\" ? loadContent(sec) : tab === \"admins\" ? loadAdmins(sec) : tab === \"promos\" ? loadPromos(sec) : tab === \"pap\" ? loadPap(sec) : tab === \"enquiries\" ? loadEnquiries(sec) : tab === \"valreports\" ? loadValreports(sec) : loadPlans(sec);\n    p.then(stamp).catch(function (e) { cache[tab] = false; failed(sec, e); });\n  }\n\n\n  // ---------- Graphs (Overview) ----------\n  var SERIES = [\"#074F6E\", \"#9FA725\", \"#3E9CC2\", \"#C77B1E\"]; // brand order: teal, olive, sky, amber (adjacent pairs distinct)\n  var ONE = \"#074F6E\"; // brand teal for single-series charts\n  var trendRange = \"30d\", trendFrom = \"\", trendTo = \"\";\n  function trendQuery() { return \"/admin/trends?range=\" + trendRange + (trendRange === \"custom\" ? \"&from=\" + trendFrom + \"&to=\" + trendTo : \"\"); }\n  function periodNote(d) {\n    if (d.range !== \"custom\") return null;\n    var f = function (x) { return new Date(x + \"T00:00:00Z\").toLocaleDateString(\"en-GB\", { day: \"numeric\", month: \"short\", year: \"numeric\", timeZone: \"UTC\" }); };\n    return el(\"p\", { cls: \"muted\", style: \"margin:0 0 8px\", text: \"Showing \" + f(d.from) + \" to \" + f(d.to) + \", by \" + (d.unit === \"12m\" ? \"month\" : d.unit === \"12w\" ? \"week\" : \"day\") + \".\" });\n  }\n  var SVGNS = \"http://www.w3.org/2000/svg\";\n  function sv(tag, attrs) { var e = document.createElementNS(SVGNS, tag); Object.keys(attrs || {}).forEach(function (k) { e.setAttribute(k, attrs[k]); }); return e; }\n  function niceMax(v) { if (v <= 0) return 1; var p = Math.pow(10, Math.floor(Math.log10(v))), n = v / p; return (n <= 1 ? 1 : n <= 2 ? 2 : n <= 5 ? 5 : 10) * p; }\n  function bucketLabel(label, range, short) {\n    if (range === \"12m\") return new Date(label + \"-01T00:00:00Z\").toLocaleDateString(\"en-GB\", { month: \"short\", year: short ? undefined : \"numeric\", timeZone: \"UTC\" });\n    var d = new Date(label + \"T00:00:00Z\").toLocaleDateString(\"en-GB\", { day: \"numeric\", month: \"short\", timeZone: \"UTC\" });\n    return range === \"12w\" && !short ? \"Week of \" + d : d;\n  }\n  // opts: { title, sub, kind: \"line\" | \"bars\" | \"stack\", series: [{ key, name, color }], fmt }\n  function chart(rows, range, opts) {\n    var fmt = opts.fmt || function (v) { return String(v); };\n    var box = el(\"div\", { cls: \"card chart\" }, [el(\"h3\", { text: opts.title }), el(\"div\", { cls: \"sub\", text: opts.sub || \"\" })]);\n    if (opts.series.length > 1) box.appendChild(el(\"div\", { cls: \"legend\" }, opts.series.map(function (s) { return el(\"span\", { style: \"--c:\" + s.color, text: s.name }); })));\n    var plot = el(\"div\", { cls: \"plot\" }); box.appendChild(plot);\n    var W = 560, H = 230, L = 44, R = 12, T = 10, B = 26, iw = W - L - R, ih = H - T - B;\n    var svg = sv(\"svg\", { viewBox: \"0 0 \" + W + \" \" + H, preserveAspectRatio: \"none\", role: \"img\", \"aria-label\": opts.title });\n    var n = rows.length;\n    var totals = rows.map(function (r) { return opts.kind === \"stack\" ? opts.series.reduce(function (a, s) { return a + (r[s.key] || 0); }, 0) : Math.max.apply(null, opts.series.map(function (s) { return r[s.key] || 0; })); });\n    var max = niceMax(Math.max.apply(null, totals.concat([0])) * 1.1 / 4) * 4;\n    if (opts.integer && max < 4) max = 4;\n    var y = function (v) { return T + ih - (v / max) * ih; };\n    var step = iw / n, x = function (i) { return L + step * (i + 0.5); };\n    for (var g = 0; g <= 4; g++) {\n      var v = (max / 4) * g;\n      svg.appendChild(sv(\"line\", { x1: L, x2: W - R, y1: y(v), y2: y(v), stroke: g ? \"#e6ecef\" : \"#b8c4ca\", \"stroke-width\": 1 }));\n      var tl = sv(\"text\", { x: L - 6, y: y(v) + 4, \"text-anchor\": \"end\" }); tl.textContent = opts.integer && v % 1 ? \"\" : fmt(v); svg.appendChild(tl);\n    }\n    var every = Math.ceil(n / 6);\n    rows.forEach(function (r, i) {\n      if ((n - 1 - i) % every) return;\n      var t = sv(\"text\", { x: x(i), y: H - 8, \"text-anchor\": \"middle\" }); t.textContent = bucketLabel(r.label, range, true); svg.appendChild(t);\n    });\n    if (opts.kind === \"line\") {\n      opts.series.forEach(function (s) {\n        var d = rows.map(function (r, i) { return (i ? \"L\" : \"M\") + x(i).toFixed(1) + \" \" + y(r[s.key] || 0).toFixed(1); }).join(\" \");\n        if (opts.series.length === 1) svg.appendChild(sv(\"path\", { d: d + \" L\" + x(n - 1) + \" \" + y(0) + \" L\" + x(0) + \" \" + y(0) + \" Z\", fill: s.color, opacity: 0.08 }));\n        svg.appendChild(sv(\"path\", { d: d, fill: \"none\", stroke: s.color, \"stroke-width\": 2, \"stroke-linejoin\": \"round\", \"vector-effect\": \"non-scaling-stroke\" }));\n        var lastV = rows[n - 1][s.key] || 0;\n        svg.appendChild(sv(\"circle\", { cx: x(n - 1), cy: y(lastV), r: 4, fill: s.color, stroke: \"#fff\", \"stroke-width\": 2 }));\n      });\n    } else {\n      var gap = 2, bw = Math.max(2, Math.min(28, step * 0.7));\n      rows.forEach(function (r, i) {\n        if (opts.kind === \"stack\") {\n          var acc = 0;\n          opts.series.forEach(function (s, k) {\n            var v = r[s.key] || 0; if (!v) return;\n            var y0 = y(acc), y1 = y(acc + v); acc += v;\n            var top = opts.series.slice(k + 1).every(function (z) { return !(r[z.key] || 0); });\n            svg.appendChild(sv(\"rect\", { x: x(i) - bw / 2, y: y1, width: bw, height: Math.max(0, y0 - y1 - (acc > v ? gap : 0)), fill: s.color, rx: top ? 3 : 0 }));\n          });\n        } else {\n          var w = (bw - gap * (opts.series.length - 1)) / opts.series.length;\n          opts.series.forEach(function (s, k) {\n            var v = r[s.key] || 0; if (!v) return;\n            svg.appendChild(sv(\"rect\", { x: x(i) - bw / 2 + k * (w + gap), y: y(v), width: w, height: y(0) - y(v), fill: s.color, rx: Math.min(3, w / 2) }));\n          });\n        }\n      });\n    }\n    var hair = sv(\"line\", { y1: T, y2: T + ih, stroke: \"#5d6f78\", \"stroke-width\": 1, \"stroke-dasharray\": \"3 3\", opacity: 0 });\n    svg.appendChild(hair);\n    var tip = el(\"div\", { cls: \"tip\" });\n    var hit = sv(\"rect\", { x: L, y: T, width: iw, height: ih, fill: \"transparent\" });\n    function show(evt) {\n      var rect = svg.getBoundingClientRect(), px = (evt.clientX - rect.left) * (W / rect.width);\n      var i = Math.max(0, Math.min(n - 1, Math.floor((px - L) / step))), r = rows[i];\n      hair.setAttribute(\"x1\", x(i)); hair.setAttribute(\"x2\", x(i)); hair.setAttribute(\"opacity\", 1);\n      tip.textContent = \"\";\n      tip.appendChild(el(\"b\", { text: bucketLabel(r.label, range) }));\n      opts.series.forEach(function (s) { tip.appendChild(el(\"div\", null, [el(\"span\", null, [el(\"i\", { style: \"background:\" + s.color }), s.name]), el(\"span\", { text: fmt(r[s.key] || 0) })])); });\n      if (opts.kind === \"stack\") tip.appendChild(el(\"div\", { style: \"border-top:1px solid var(--line);margin-top:4px;padding-top:4px\" }, [el(\"span\", { text: \"Total\" }), el(\"span\", { text: fmt(totals[i]) })]));\n      tip.style.display = \"block\";\n      var left = (x(i) / W) * rect.width + 12;\n      if (left + 190 > rect.width) left = (x(i) / W) * rect.width - 200;\n      tip.style.left = Math.max(0, left) + \"px\"; tip.style.top = \"8px\";\n    }\n    hit.addEventListener(\"pointermove\", show);\n    hit.addEventListener(\"pointerleave\", function () { tip.style.display = \"none\"; hair.setAttribute(\"opacity\", 0); });\n    svg.appendChild(hit);\n    plot.appendChild(svg); plot.appendChild(tip);\n    var trs = rows.slice().reverse().map(function (r) { return el(\"tr\", null, [td(bucketLabel(r.label, range))].concat(opts.series.map(function (s) { return td(fmt(r[s.key] || 0), \"num\"); }))); });\n    box.appendChild(el(\"details\", null, [el(\"summary\", { text: \"Show as a table\" }), table([range === \"12m\" ? \"Month\" : range === \"12w\" ? \"Week\" : \"Day\"].concat(opts.series.map(function (s) { return s.name; })), trs, { num: opts.series.map(function (s, k) { return k + 1; }) })]));\n    return box;\n  }\n  function drawTrends(holder) {\n    holder.textContent = \"\";\n    holder.appendChild(el(\"div\", { cls: \"card muted\", text: \"Loading graphs...\" }));\n    return api(trendQuery()).then(function (d) {\n      var rows = d.buckets, u = d.unit || trendRange, per = u === \"12m\" ? \"month\" : u === \"12w\" ? \"week\" : \"day\";\n      var int = function (v) { return String(Math.round(v)); };\n      holder.textContent = \"\";\n      var pn = periodNote(d); if (pn) holder.appendChild(pn);\n      holder.appendChild(el(\"div\", { cls: \"charts\" }, [\n        chart(rows, u, { title: \"Members\", sub: \"Paying and on free trial, at the end of each \" + per, kind: \"line\", integer: true, fmt: int,\n          series: [{ key: \"paying\", name: \"Paying\", color: SERIES[0] }, { key: \"trialing\", name: \"On free trial\", color: SERIES[1] }] }),\n        chart(rows, u, { title: \"Estimated monthly revenue\", sub: \"From paying members' plans, at the end of each \" + per, kind: \"line\", fmt: function (v) { return gbp(v); },\n          series: [{ key: \"revenue\", name: \"Monthly revenue\", color: ONE }] }),\n        chart(rows, u, { title: \"Sign-ups and cancellations\", sub: \"New members and members who cancelled or lapsed, each \" + per, kind: \"bars\", integer: true, fmt: int,\n          series: [{ key: \"signups\", name: \"Sign-ups\", color: SERIES[0] }, { key: \"cancels\", name: \"Cancellations\", color: SERIES[1] }] }),\n        chart(rows, u, { title: \"Valuations and checks run\", sub: \"By members, each \" + per + \" (tests left out)\", kind: \"stack\", integer: true, fmt: int,\n          series: [{ key: \"valuations\", name: \"Instant Valuations\", color: SERIES[0] }, { key: \"checks\", name: \"HMO, commercial and renovation checks\", color: SERIES[1] }, { key: \"xrays\", name: \"Equity X-Ray requests\", color: SERIES[2] }] }),\n        chart(rows, u, { title: \"AI check cost\", sub: \"What the HMO, commercial and renovation checks cost us, each \" + per, kind: \"bars\", fmt: function (v) { return gbp(v, 2); },\n          series: [{ key: \"aiCost\", name: \"Cost\", color: ONE }] }),\n      ]));\n      holder.appendChild(el(\"p\", { cls: \"muted\", text: \"Test accounts are left out. Plan and status changes are recorded from 4 December 2026; before that, the graphs work them out from each member's join date and, for cancelled members, the date of their last change. Revenue uses today's plan prices.\" }));\n    });\n  }\n  function trendsCard(title, draw) {\n    title = title || \"How the business is going\"; draw = draw || drawTrends;\n    var holder = el(\"div\");\n    function redraw() { draw(holder).catch(function (e) { holder.textContent = \"\"; holder.appendChild(el(\"div\", { cls: \"card msg err\", text: e.message })); }); }\n    var today = new Date().toISOString().slice(0, 10);\n    var fromIn = el(\"input\", { type: \"date\", max: today, \"aria-label\": \"From\" }), toIn = el(\"input\", { type: \"date\", max: today, \"aria-label\": \"To\" });\n    if (!trendFrom) { trendFrom = new Date(Date.now() - 89 * 86400000).toISOString().slice(0, 10); trendTo = today; }\n    fromIn.value = trendFrom; toIn.value = trendTo;\n    var apply = el(\"button\", { cls: \"btn\", text: \"Show\" });\n    var customBox = el(\"div\", { cls: \"bar\", style: \"margin:0;display:\" + (trendRange === \"custom\" ? \"flex\" : \"none\") }, [el(\"label\", { style: \"margin:0\", text: \"From\" }), fromIn, el(\"label\", { style: \"margin:0\", text: \"to\" }), toIn, apply]);\n    apply.addEventListener(\"click\", function () {\n      if (!fromIn.value || !toIn.value) return;\n      trendFrom = fromIn.value; trendTo = toIn.value; trendRange = \"custom\"; redraw();\n    });\n    var seg = el(\"div\", { cls: \"seg\" }, [[\"30d\", \"Last 30 days\"], [\"12w\", \"Last 12 weeks\"], [\"12m\", \"Last 12 months\"], [\"custom\", \"Custom\"]].map(function (o) {\n      var b = el(\"button\", { cls: o[0] === trendRange ? \"on\" : \"\", text: o[1] });\n      b.addEventListener(\"click\", function () {\n        Array.prototype.forEach.call(seg.children, function (c) { c.classList.toggle(\"on\", c === b); });\n        customBox.style.display = o[0] === \"custom\" ? \"flex\" : \"none\";\n        trendRange = o[0];\n        redraw();\n      });\n      return b;\n    }));\n    var wrap = el(\"div\", null, [el(\"div\", { cls: \"bar\", style: \"margin:8px 0 12px\" }, [el(\"h2\", { text: title, style: \"margin:0;font-size:16px;color:var(--deep)\" }), seg, customBox]), holder]);\n    draw(holder).catch(function (e) { holder.textContent = \"\"; holder.appendChild(el(\"div\", { cls: \"card msg err\", text: e.message })); });\n    return wrap;\n  }\n\n  // ---------- Overview ----------\n  function loadOverview(sec) {\n    return api(\"/admin/overview\").then(function (d) {\n      sec.textContent = \"\";\n      var m = d.members, t = d.thisMonth, pr = d.photoReads;\n      var monthName = new Date(d.month + \"-01T00:00:00Z\").toLocaleDateString(\"en-GB\", { month: \"long\", year: \"numeric\", timeZone: \"UTC\" });\n      function tile(n, l, key) { return el(\"div\", { cls: \"tile\" + (key ? \" key\" : \"\") }, [el(\"div\", { cls: \"n\", text: String(n) }), el(\"div\", { cls: \"l\", text: l })]); }\n      var T = {\n        paying: [m.paying, \"Paying members\"], revenue: [gbp(d.revenue.monthly), \"Estimated monthly revenue\"], valuations: [t.valuations, \"Instant Valuations in \" + monthName],\n        trial: [m.trialing, \"On free trial\"], newm: [m.newThisMonth, \"New in \" + monthName], off: [m.offThisMonth, \"Cancelled or lapsed in \" + monthName],\n        checks: [t.aiChecks, \"HMO, commercial and renovation checks in \" + monthName], cost: [gbp(t.aiCostGbp, 2), \"AI check cost in \" + monthName], xrays: [t.xrays, \"Equity X-Ray requests in \" + monthName],\n        reads: [pr ? pr.day.total + \" / \" + pr.day.failed + \" failed\" : \"-\", \"Photo reads in the last 24 hours\" + (pr && pr.week.total ? \" (7 days: \" + pr.week.failed + \" of \" + pr.week.total + \" failed, \" + pr.week.failRate + \"%)\" : \"\")]\n      };\n      var KEY = [\"paying\", \"revenue\", \"valuations\"]; // the three headline figures\n      sec.appendChild(el(\"div\", { cls: \"tiles keys\" }, KEY.map(function (k) { return tile(T[k][0], T[k][1], true); })));\n      sec.appendChild(el(\"div\", { cls: \"tiles\" }, [\"trial\", \"newm\", \"off\", \"checks\", \"cost\", \"xrays\", \"reads\"].filter(function (k) { return KEY.indexOf(k) < 0; }).map(function (k) { return tile(T[k][0], T[k][1]); })));\n      sec.appendChild(trendsCard());\n      var rows = Object.keys(m.byPlan).map(function (k) {\n        var b = m.byPlan[k];\n        return el(\"tr\", null, [td(PLAN_NAMES[k] || k), td(String(b.active), \"num\"), td(String(b.trialing), \"num\"), td(String(b.off), \"num\")]);\n      });\n      sec.appendChild(el(\"div\", { cls: \"card\" }, [el(\"h2\", { text: \"Members by plan\" }), table([\"Plan\", \"Active\", \"On trial\", \"Cancelled\"], rows, { num: [1, 2, 3] }),\n        el(\"p\", { cls: \"muted\", text: \"Test accounts (\" + m.test + \") are left out of these numbers and the revenue. Revenue is an estimate from each member's plan and billing period; Stripe in GHL Payments has the real figures.\" })]));\n      var vrows = d.recentValuations.map(function (v) {\n        return el(\"tr\", null, [td(when(v.t)), td([v.address, v.postcode].filter(Boolean).join(\", \")), td(gbp(v.saleValue), \"num\"), td(v.memberName || v.member)]);\n      });\n      sec.appendChild(el(\"div\", { cls: \"card\" }, [el(\"h2\", { text: \"Latest Instant Valuations\" }), table([\"When\", \"Property\", \"Value\", \"Member\"], vrows, { empty: \"No valuations yet.\" })]));\n    });\n  }\n\n  // ---------- Members ----------\n  var members = [];\n  // Filters and sort are kept while you work, so they survive saving a member.\n  var mState = { q: \"\", plan: \"\", status: \"\", billing: \"\", pw: \"\", from: \"\", to: \"\", hideTest: false, sort: \"joined\", dir: -1 };\n  function usedVals(m) { var a = m.allowances || {}; return a.valuations ? (m.used.pd + m.used.ai) : m.used.pd; }\n  function statusKey(m) { return !m.active ? \"3 \" + m.status : /^trial/.test(m.status) ? \"2 trial\" : \"1 active\"; }\n  var SORTS = {\n    name: function (m) { return (m.name || m.email || \"\").toLowerCase(); },\n    plan: function (m) { return [\"starter\", \"pro\", \"investor\", \"partner\"].indexOf(m.plan); },\n    status: statusKey,\n    used: usedVals,\n    checks: function (m) { return m.used.ai; },\n    monthly: function (m) { return m.monthly || 0; },\n    joined: function (m) { return m.joined || \"\"; },\n  };\n  function filtered() {\n    var s = mState.q.trim().toLowerCase();\n    var rows = members.filter(function (m) {\n      if (s && (m.name + \" \" + m.email + \" \" + m.id + \" \" + (m.note || \"\")).toLowerCase().indexOf(s) < 0) return false;\n      if (mState.plan && m.plan !== mState.plan) return false;\n      var st = mState.status;\n      if (st === \"on\" && !(m.active && !/^trial/.test(m.status))) return false;\n      if (st === \"trial\" && !(m.active && /^trial/.test(m.status))) return false;\n      if (st === \"off\" && m.active) return false;\n      if (st === \"test\" && !m.test) return false;\n      if (mState.hideTest && m.test) return false;\n      if (mState.billing && (m.billing || \"monthly\") !== mState.billing) return false;\n      if (mState.pw === \"yes\" && !m.passwordSet) return false;\n      if (mState.pw === \"no\" && m.passwordSet) return false;\n      var j = String(m.joined || \"\").slice(0, 10);\n      if (mState.from && j < mState.from) return false;\n      if (mState.to && j > mState.to) return false;\n      return true;\n    });\n    var key = SORTS[mState.sort] || SORTS.joined, dir = mState.dir;\n    return rows.sort(function (a, b) { var x = key(a), y = key(b); return (x < y ? -1 : x > y ? 1 : 0) * dir || String(a.name).localeCompare(String(b.name)); });\n  }\n  function csvCell(v) {\n    var t = v == null ? \"\" : String(v);\n    if (/^[=+\\-@\\t\\r]/.test(t)) t = \"'\" + t; // stops spreadsheets running a cell as a formula\n    return /[\",\\n]/.test(t) ? '\"' + t.replace(/\"/g, '\"\"') + '\"' : t;\n  }\n  function exportMembers(rows) {\n    var head = [\"Member id\", \"Name\", \"Email\", \"Plan\", \"Status\", \"Test account\", \"Billing\", \"Monthly value (GBP)\", \"Joined\", \"Last change\", \"Password set\", \"Valuations used this month\", \"Valuation allowance\", \"HMO, commercial or renovation checks used\", \"Extra valuations this month\", \"Extra checks this month\", \"Extra X-Rays this month\", \"Note\"];\n    var lines = [head.map(csvCell).join(\",\")].concat(rows.map(function (m) {\n      var a = m.allowances || {}, b = m.bonus || {};\n      return [m.id, m.name, m.email, PLAN_NAMES[m.plan] || m.plan, m.active ? (/^trial/.test(m.status) ? \"trial\" : \"active\") : m.status, m.test ? \"yes\" : \"no\", m.billing || \"monthly\", m.monthly, String(m.joined || \"\").slice(0, 10), String(m.updated || \"\").slice(0, 10), m.passwordSet ? \"yes\" : \"no\", usedVals(m), a.pd != null ? a.pd : \"\", m.used.ai, b.pd || 0, b.ai || 0, b.xray || 0, m.note || \"\"].map(csvCell).join(\",\");\n    }));\n    var blob = new Blob([\"\\ufeff\" + lines.join(\"\\r\\n\")], { type: \"text/csv;charset=utf-8\" });\n    var a = el(\"a\", { href: URL.createObjectURL(blob), download: \"vs-members-\" + new Date().toISOString().slice(0, 10) + \".csv\" });\n    document.body.appendChild(a); a.click(); setTimeout(function () { URL.revokeObjectURL(a.href); a.remove(); }, 1000);\n  }\n\n  function loadMembers(sec) {\n    return api(\"/admin/members\").then(function (d) {\n      members = d.members;\n      sec.textContent = \"\";\n      function bind(e, k, evt) { e.value = mState[k]; e.addEventListener(evt || \"input\", function () { mState[k] = e.value; draw(); }); return e; }\n      function opts(list) { return list.map(function (o) { return el(\"option\", { value: o[0], text: o[1] }); }); }\n      var q = bind(el(\"input\", { type: \"search\", placeholder: \"Search name, email, id or note\", style: \"min-width:240px\" }), \"q\");\n      var planSel = bind(el(\"select\", null, opts([[\"\", \"All plans\"], [\"starter\", \"Starter\"], [\"pro\", \"Pro\"], [\"investor\", \"Investor\"], [\"partner\", \"Partner\"]])), \"plan\");\n      var stSel = bind(el(\"select\", null, opts([[\"\", \"Any status\"], [\"on\", \"Active (paying)\"], [\"trial\", \"On trial\"], [\"off\", \"Cancelled or off\"], [\"test\", \"Test accounts only\"]])), \"status\");\n      var billSel = bind(el(\"select\", null, opts([[\"\", \"Any billing\"], [\"monthly\", \"Monthly\"], [\"annual\", \"Annual\"]])), \"billing\");\n      var pwSel = bind(el(\"select\", null, opts([[\"\", \"Password: any\"], [\"yes\", \"Password set\"], [\"no\", \"No password yet\"]])), \"pw\");\n      var from = bind(el(\"input\", { type: \"date\", title: \"Joined from\" }), \"from\");\n      var to = bind(el(\"input\", { type: \"date\", title: \"Joined to\" }), \"to\");\n      var hide = el(\"input\", { type: \"checkbox\" }); hide.checked = mState.hideTest; hide.addEventListener(\"input\", function () { mState.hideTest = hide.checked; draw(); });\n      var sortSel = el(\"select\", null, opts([[\"joined:-1\", \"Sort: newest first\"], [\"joined:1\", \"Sort: oldest first\"], [\"name:1\", \"Sort: name A to Z\"], [\"name:-1\", \"Sort: name Z to A\"], [\"plan:-1\", \"Sort: plan, highest first\"], [\"status:1\", \"Sort: status\"], [\"used:-1\", \"Sort: most valuations used\"], [\"monthly:-1\", \"Sort: highest monthly value\"]]));\n      function syncSort() { sortSel.value = mState.sort + \":\" + mState.dir; if (sortSel.selectedIndex < 0) sortSel.value = \"\"; }\n      sortSel.addEventListener(\"input\", function () { var p = sortSel.value.split(\":\"); mState.sort = p[0]; mState.dir = Number(p[1]); draw(); });\n      var clear = el(\"button\", { cls: \"btn alt\", text: \"Clear filters\", onclick: function () {\n        [\"q\", \"plan\", \"status\", \"billing\", \"pw\", \"from\", \"to\"].forEach(function (k) { mState[k] = \"\"; });\n        mState.hideTest = false; reopenList();\n      } });\n      var exportBtn = el(\"button\", { cls: \"btn alt\", text: \"Export CSV\" });\n      var addBtn = el(\"button\", { cls: \"btn olive\", text: \"Add a member\", onclick: function () { openMember(null); } });\n      var count = el(\"span\", { cls: \"muted\" });\n      var list = el(\"div\");\n      var detail = el(\"div\", { id: \"memberDetail\" });\n      var cols = [[\"Member\", \"name\"], [\"Plan\", \"plan\"], [\"Status\", \"status\"], [\"Used valuations\", \"used\", \"num\"], [\"Used HMO, commercial or renovation checks\", \"checks\", \"num\"], [\"Monthly value\", \"monthly\", \"num\"], [\"Joined\", \"joined\"]];\n      function draw() {\n        var rows = filtered();\n        syncSort();\n        count.textContent = \"Showing \" + rows.length + \" of \" + members.length;\n        exportBtn.onclick = function () { exportMembers(rows); };\n        var thead = el(\"tr\", null, cols.map(function (c) {\n          var on = mState.sort === c[1];\n          return el(\"th\", { cls: (c[2] || \"\") + \" sortable\", title: \"Sort by \" + c[0].toLowerCase(), style: \"cursor:pointer;user-select:none\", onclick: function () {\n            if (mState.sort === c[1]) mState.dir = -mState.dir; else { mState.sort = c[1]; mState.dir = c[1] === \"name\" || c[1] === \"status\" ? 1 : -1; }\n            draw();\n          } }, [c[0] + (on ? (mState.dir > 0 ? \" ▲\" : \" ▼\") : \"\")]);\n        }));\n        var body = rows.map(function (m) {\n          var a = m.allowances || { pd: 0, ai: 0 };\n          return el(\"tr\", { cls: \"click\", onclick: function () { openMember(m); } }, [\n            td(el(\"div\", null, [el(\"div\", { text: m.name || \"(no name)\" }), el(\"div\", { cls: \"muted\", text: m.email })])),\n            m.seatOf ? td(el(\"div\", null, [el(\"div\", { text: \"Team seat\" }), el(\"div\", { cls: \"muted\", text: \"on \" + (m.seatOfEmail || \"another account\") })]))\n              : td((PLAN_NAMES[m.plan] || m.plan) + (m.seats ? \" + \" + m.seats + (m.seats === 1 ? \" seat\" : \" seats\") : \"\")), td(el(\"span\", null, [statusPill(m), m.test ? \" \" : null, m.test ? el(\"span\", { cls: \"pill test\", text: \"test\" }) : null])),\n            a.valuations ? td(usedVals(m) + \" of \" + a.pd, \"num\") : td(m.used.pd + \" of \" + a.pd, \"num\"), a.valuations ? td(String(m.used.ai), \"num\") : td(m.used.ai + \" of \" + a.ai, \"num\"),\n            td(m.monthly ? gbp(m.monthly, 2) : \"\", \"num\"), td(day(m.joined)),\n          ]);\n        });\n        if (!body.length) body = [el(\"tr\", null, [el(\"td\", { colspan: String(cols.length), cls: \"muted\", text: members.length ? \"No members match.\" : \"No members yet.\" })])];\n        list.textContent = \"\";\n        list.appendChild(el(\"div\", { cls: \"wrap\" }, [el(\"table\", null, [el(\"thead\", null, [thead]), el(\"tbody\", null, body)])]));\n      }\n      function reopenList() { loadMembers(sec); }\n      sec.appendChild(detail);\n      sec.appendChild(el(\"div\", { cls: \"card\" }, [el(\"h2\", { text: \"Members (\" + members.length + \")\" }),\n        el(\"div\", { cls: \"bar\" }, [q, planSel, stSel, billSel, pwSel]),\n        el(\"div\", { cls: \"bar\" }, [el(\"label\", { style: \"margin:0\" }, [\"Joined from\"]), from, el(\"label\", { style: \"margin:0\" }, [\"to\"]), to, el(\"label\", { style: \"margin:0;color:inherit\" }, [hide, \" Hide test accounts\"]), clear]),\n        el(\"div\", { cls: \"bar\" }, [sortSel, exportBtn, addBtn, count]), list,\n        el(\"p\", { cls: \"muted\", text: \"Click a column heading to sort by it, click again to reverse. Export CSV downloads the members shown, with your filters applied. Use this month counts reset on the 1st.\" })]));\n      draw();\n      return null;\n    });\n  }\n\n  function field(lbl, input) { return el(\"div\", null, [el(\"label\", { text: lbl }), input]); }\n  function sel(opts, val) { return el(\"select\", null, opts.map(function (o) { var e = el(\"option\", { value: o[0], text: o[1] }); if (o[0] === val) e.selected = true; return e; })); }\n\n  function reopen(id, text) {\n    cache.overview = false; cache.valuations = false; cache.members = true;\n    return loadMembers($(\"members\")).then(function () {\n      stamp();\n      var m = members.filter(function (x) { return x.id === id; })[0];\n      if (m) openMember(m, text);\n    });\n  }\n\n  function openMember(m, note) {\n    var box = $(\"memberDetail\");\n    box.textContent = \"\";\n    var isNew = !m;\n    m = m || { id: \"\", name: \"\", email: \"\", plan: \"starter\", status: \"active\", billing: \"monthly\", test: false, note: \"\", bonus: { pd: 0, ai: 0, xray: 0 }, used: { pd: 0, ai: 0 } };\n    var msg = el(\"div\", { cls: \"msg\" });\n    function say(text, ok) { msg.className = \"msg \" + (ok ? \"ok\" : \"err\"); msg.textContent = text; }\n    if (note) say(note, true);\n    var idIn = el(\"input\", { value: m.id, placeholder: \"GHL contact id\", style: \"width:100%\" });\n    var nameIn = el(\"input\", { value: m.name, style: \"width:100%\" });\n    var emailIn = el(\"input\", { type: \"email\", value: m.email, style: \"width:100%\" });\n    var planIn = sel([[\"starter\", \"Starter\"], [\"pro\", \"Pro\"], [\"investor\", \"Investor\"], [\"partner\", \"Partner\"]], m.plan);\n    var statusIn = sel(STATUSES.map(function (s) { return [s, s.replace(/_/g, \" \")]; }).concat(STATUSES.indexOf(m.status) < 0 && m.status ? [[m.status, m.status.replace(/_/g, \" \")]] : []), m.status);\n    var billIn = sel([[\"monthly\", \"Monthly\"], [\"annual\", \"Annual\"]], m.billing || \"monthly\");\n    var testIn = el(\"input\", { type: \"checkbox\" }); testIn.checked = !!m.test;\n    var noteIn = el(\"textarea\", { placeholder: \"Private note (only shown here)\" }); noteIn.value = m.note || \"\";\n    var save = el(\"button\", { cls: \"btn\", text: isNew ? \"Add member\" : \"Save changes\" });\n    save.addEventListener(\"click\", function () {\n      save.disabled = true;\n      var body = { id: idIn.value.trim(), name: nameIn.value.trim(), email: emailIn.value.trim(), plan: planIn.value, status: statusIn.value, billing: billIn.value, test: testIn.checked, note: noteIn.value };\n      api(\"/admin/member\", body).then(function () {\n        return reopen(body.id, isNew ? \"Member added.\" : \"Saved. Access follows the status straight away.\");\n      }).catch(function (e) { say(e.message); save.disabled = false; });\n    });\n\n    var kids = [el(\"h2\", { text: isNew ? \"Add a member\" : (m.name || m.email || m.id) })];\n    if (isNew) kids.push(el(\"p\", { cls: \"muted\", text: \"Normally members are added by GHL after checkout. Add one by hand only for a comp or a fix. The id must be their GHL contact id, so sign-in emails reach them.\" }));\n    else kids.push(el(\"div\", { cls: \"kv\" }, [\n      el(\"div\", { text: \"Member id\" }), el(\"div\", { text: m.id }),\n      el(\"div\", { text: \"Joined\" }), el(\"div\", { text: when(m.joined) }),\n      el(\"div\", { text: \"Last change\" }), el(\"div\", { text: when(m.updated) }),\n      el(\"div\", { text: \"Password\" }), el(\"div\", { text: m.passwordSet ? \"Set \" + day(m.passwordSet) : (m.setupSent ? \"Not set yet (account email sent \" + day(m.setupSent) + \")\" : \"Not set yet\") }),\n      el(\"div\", { text: \"This month\" }), el(\"div\", { text: m.used.pd + \" Instant Valuations, \" + m.used.ai + \" HMO, commercial or renovation checks\" }),\n      el(\"div\", { text: \"Allowance\" }), el(\"div\", { text: m.allowances ? (m.allowances.valuations ? m.allowances.pd + \" valuations (any tool) and \" : m.allowances.pd + \" valuations, \" + m.allowances.ai + \" AI checks, \") + m.allowances.xray + \" X-Rays a month\" : \"None (not active)\" }),\n      el(\"div\", { text: \"Monthly value\" }), el(\"div\", { text: gbp(m.monthly, 2) }),\n    ].concat(m.brand ? [\n      el(\"div\", { text: \"Own branding\" + (m.brand.on ? \"\" : \" (off)\") }),\n      el(\"div\", null, [\n        m.brand.name, [m.brand.phone, m.brand.email, m.brand.web].filter(Boolean).length ? el(\"div\", { cls: \"muted\", text: [m.brand.phone, m.brand.email, m.brand.web].filter(Boolean).join(\" · \") }) : null,\n        el(\"div\", { cls: \"muted\", text: \"Colours \" + m.brand.colour + (m.brand.accent && m.brand.accent !== m.brand.colour ? \" and \" + m.brand.accent : \"\") }),\n        m.brand.hasLogo ? el(\"a\", { href: \"#\", text: \"Download logo\", onclick: function (ev) {\n          ev.preventDefault();\n          fetch(\"/admin/brand-logo?id=\" + encodeURIComponent(m.id), { headers: { Authorization: \"Bearer \" + key } }).then(function (r) { if (!r.ok) throw new Error(\"No logo\"); return r.blob(); }).then(function (b) {\n            var a = document.createElement(\"a\"); a.href = URL.createObjectURL(b); a.download = \"logo-\" + m.id + \".jpg\"; document.body.appendChild(a); a.click(); a.remove();\n          }).catch(function (e) { alert(e.message); });\n        } }) : el(\"div\", { cls: \"muted\", text: \"No logo uploaded\" }),\n      ]),\n    ] : [])));\n    kids.push(el(\"div\", { cls: \"grid2\" }, [\n      isNew ? field(\"GHL contact id\", idIn) : null, field(\"Name\", nameIn), field(\"Email\", emailIn), field(\"Plan\", planIn), field(\"Status\", statusIn), field(\"Billing\", billIn),\n      el(\"div\", null, [el(\"label\", { text: \"Test account\" }), el(\"label\", { style: \"color:inherit\" }, [testIn, \" Leave out of numbers and revenue\"])]),\n    ]));\n    kids.push(el(\"div\", { style: \"margin-top:12px\" }, [field(\"Note\", noteIn)]));\n    kids.push(el(\"p\", { cls: \"muted\", text: \"Changing the plan or status here changes access on the site straight away. It does not change billing: cancel, refund or change a subscription in GHL Payments, which then updates this record.\" }));\n    var acts = [save];\n    if (!isNew) {\n      var linkBtn = el(\"button\", { cls: \"btn alt\", text: m.passwordSet ? \"Email a password reset link\" : \"Resend the Create your account email\" });\n      linkBtn.addEventListener(\"click\", function () {\n        linkBtn.disabled = true;\n        api(\"/admin/member/link\", { id: m.id }).then(function (d) { say(\"Sent the \\\"\" + d.sent + \"\\\" email.\", true); }).catch(function (e) { say(e.message); }).then(function () { linkBtn.disabled = false; });\n      });\n      acts.push(linkBtn);\n    }\n    acts.push(el(\"button\", { cls: \"btn alt\", text: \"Close\", onclick: function () { box.textContent = \"\"; } }));\n    kids.push(el(\"div\", { cls: \"actions\" }, acts));\n    if (!isNew) {\n      var b = m.bonus || { pd: 0, ai: 0, xray: 0 };\n      var pd = el(\"input\", { type: \"number\", min: \"0\", max: \"100\", value: String(b.pd) });\n      var shared = !!(m.allowances && m.allowances.valuations);\n      var ai = el(\"input\", { type: shared ? \"hidden\" : \"number\", min: \"0\", max: \"100\", value: String(b.ai) });\n      var xr = el(\"input\", { type: \"number\", min: \"0\", max: \"100\", value: String(b.xray) });\n      var give = el(\"button\", { cls: \"btn alt\", text: \"Save extra allowance\" });\n      give.addEventListener(\"click\", function () {\n        give.disabled = true;\n        api(\"/admin/member/bonus\", { id: m.id, pd: pd.value, ai: ai.value, xray: xr.value }).then(function () {\n          return reopen(m.id, \"Extra allowance saved for this month.\");\n        }).catch(function (e) { say(e.message); give.disabled = false; });\n      });\n      kids.push(el(\"h2\", { text: \"Extra allowance this month\", style: \"margin-top:20px\" }));\n      kids.push(el(\"p\", { cls: \"muted\", text: \"On top of the plan, until the end of this month. Use it for goodwill or a top-up paid outside the site.\" }));\n      kids.push(el(\"div\", { cls: \"bar\" }, [field(shared ? \"Valuations (any tool)\" : \"Instant Valuations\", pd), shared ? ai : field(\"AI checks\", ai), field(\"Equity X-Rays\", xr), el(\"div\", { style: \"align-self:flex-end\" }, [give])]));\n    }\n    kids.push(msg);\n    box.appendChild(el(\"div\", { cls: \"card detail\" }, kids));\n    box.scrollIntoView({ behavior: \"smooth\", block: \"start\" });\n  }\n\n  // ---------- Valuations ----------\n  var vState = { q: \"\", month: \"\", kind: \"\", member: \"\", from: \"\", to: \"\", tests: false, sort: \"t\", dir: -1 };\n  function loadValuations(sec) {\n    return Promise.all([api(\"/admin/valuations\"), api(\"/admin/history\"), api(\"/admin/xray\"), members.length ? Promise.resolve({ members: members }) : api(\"/admin/members\")]).then(function (r) {\n      var vals = r[0].items, checks = r[1].items, xrays = r[2].items;\n      members = r[3].members;\n      var names = {}, testIds = {};\n      members.forEach(function (m) { names[m.id] = m.name || m.email || m.id; if (m.test) testIds[m.id] = 1; });\n      var all = vals.map(function (v) {\n        return { t: v.t, kind: \"Instant Valuation\", member: v.member, place: [v.address, v.postcode].filter(Boolean).join(\", \"), postcode: v.postcode || \"\",\n          detail: [v.type ? v.type.replace(/_/g, \" \") : \"\", v.beds != null ? v.beds + \" bed\" : \"\", v.sqft ? Number(v.sqft).toLocaleString(\"en-GB\") + \" sq ft\" : \"\"].filter(Boolean).join(\", \"),\n          result: gbp(v.saleValue) + (v.low && v.high ? \" (\" + gbp(v.low) + \" to \" + gbp(v.high) + \")\" : \"\") + (v.refinanceValue ? \", refinance \" + gbp(v.refinanceValue) : \"\") + (v.resaleValue ? \", resale \" + gbp(v.resaleValue) : \"\"),\n          value: v.saleValue || null, low: v.low, high: v.high, refinance: v.refinanceValue, resale: v.resaleValue, confidence: v.confidence || \"\",\n          test: !!testIds[v.member] };\n      }).concat(checks.map(function (c) {\n        return { t: c.t, kind: TOOL_NAMES[c.tool] || c.tool, check: true, member: c.member || \"\", place: c.place, detail: c.detail, result: c.result, cost: c.cost && c.cost.gbp, confidence: c.confidence || \"\", test: !!c.test || !!testIds[c.member] };\n      })).concat(xrays.map(function (x) {\n        return { t: x.t, kind: \"Equity X-Ray request\", member: x.member || \"\", place: [(x.property || {}).address, (x.property || {}).postcode].filter(Boolean).join(\", \") || x.ref, detail: x.ref || \"\", result: \"Request received\" + (x.brand && x.brand.name ? \". White-label: make it in \" + x.brand.name + \"'s branding (see the member's details)\" : \"\"), test: !!x.test || !!testIds[x.member] };\n      }));\n\n      sec.textContent = \"\";\n      function bind(e, k) { if (e.type === \"checkbox\") e.checked = vState[k]; else e.value = vState[k]; e.addEventListener(\"input\", function () { vState[k] = e.type === \"checkbox\" ? e.checked : e.value; draw(); }); return e; }\n      function opts(list) { return list.map(function (o) { return el(\"option\", { value: o[0], text: o[1] }); }); }\n      var months = {};\n      all.forEach(function (x) { months[String(x.t).slice(0, 7)] = 1; });\n      var q = bind(el(\"input\", { type: \"search\", placeholder: \"Search property, postcode, details or result\", style: \"min-width:280px\" }), \"q\");\n      var monthSel = bind(el(\"select\", null, opts([[\"\", \"All months\"]].concat(Object.keys(months).sort().reverse().map(function (k) {\n        return [k, new Date(k + \"-01T00:00:00Z\").toLocaleDateString(\"en-GB\", { month: \"long\", year: \"numeric\", timeZone: \"UTC\" })];\n      })))), \"month\");\n      var kindSel = bind(el(\"select\", null, opts([[\"\", \"Everything\"], [\"Instant Valuation\", \"Instant Valuations\"], [\"checks\", \"HMO, commercial and renovation checks\"], [\"Equity X-Ray request\", \"Equity X-Ray requests\"]])), \"kind\");\n      var memSel = bind(el(\"select\", null, opts([[\"\", \"All members\"]].concat(Object.keys(names).sort(function (a, b) { return names[a].localeCompare(names[b]); }).map(function (id) { return [id, names[id]]; })))), \"member\");\n      var from = bind(el(\"input\", { type: \"date\", title: \"From\" }), \"from\");\n      var to = bind(el(\"input\", { type: \"date\", title: \"To\" }), \"to\");\n      var testIn = bind(el(\"input\", { type: \"checkbox\" }), \"tests\");\n      var sortSel = el(\"select\", null, opts([[\"t:-1\", \"Sort: newest first\"], [\"t:1\", \"Sort: oldest first\"], [\"value:-1\", \"Sort: highest value\"], [\"value:1\", \"Sort: lowest value\"], [\"cost:-1\", \"Sort: highest cost\"], [\"member:1\", \"Sort: member A to Z\"], [\"kind:1\", \"Sort: type\"]]));\n      sortSel.addEventListener(\"input\", function () { var p = sortSel.value.split(\":\"); vState.sort = p[0]; vState.dir = Number(p[1]); draw(); });\n      var clear = el(\"button\", { cls: \"btn alt\", text: \"Clear filters\", onclick: function () {\n        [\"q\", \"month\", \"kind\", \"member\", \"from\", \"to\"].forEach(function (k) { vState[k] = \"\"; }); vState.tests = false; loadValuations(sec);\n      } });\n      var exportBtn = el(\"button\", { cls: \"btn alt\", text: \"Export CSV\" });\n      var count = el(\"span\", { cls: \"muted\" });\n      var list = el(\"div\");\n      var KEYS = {\n        t: function (x) { return x.t || \"\"; }, kind: function (x) { return x.kind; }, member: function (x) { return String(names[x.member] || x.member || \"\").toLowerCase(); },\n        place: function (x) { return String(x.place || \"\").toLowerCase(); }, value: function (x) { return x.value == null ? -1 : x.value; }, cost: function (x) { return x.cost == null ? -1 : x.cost; },\n      };\n      var cols = [[\"When\", \"t\"], [\"Type\", \"kind\"], [\"Member\", \"member\"], [\"Property\", \"place\"], [\"Details\"], [\"Result\", \"value\"], [\"Cost\", \"cost\", \"num\"]];\n      function filtered() {\n        var s = vState.q.trim().toLowerCase();\n        var rows = all.filter(function (x) {\n          if (s && [x.place, x.detail, x.result, x.postcode].join(\" \").toLowerCase().indexOf(s) < 0) return false;\n          if (vState.month && String(x.t).slice(0, 7) !== vState.month) return false;\n          if (vState.kind === \"checks\" ? !x.check : vState.kind && x.kind !== vState.kind) return false;\n          if (vState.member && x.member !== vState.member) return false;\n          var d = String(x.t).slice(0, 10);\n          if (vState.from && d < vState.from) return false;\n          if (vState.to && d > vState.to) return false;\n          if (!vState.tests && x.test) return false;\n          return true;\n        });\n        var key = KEYS[vState.sort] || KEYS.t, dir = vState.dir;\n        return rows.sort(function (a, b) { var p = key(a), q2 = key(b); return (p < q2 ? -1 : p > q2 ? 1 : 0) * dir || String(b.t).localeCompare(String(a.t)); });\n      }\n      function exportRows(rows) {\n        var head = [\"Date and time (UK)\", \"Type\", \"Member\", \"Member id\", \"Property\", \"Details\", \"Value (GBP)\", \"Low (GBP)\", \"High (GBP)\", \"Refinance (GBP)\", \"Resale (GBP)\", \"Confidence\", \"Result\", \"AI cost (GBP)\", \"Test\"];\n        var lines = [head.map(csvCell).join(\",\")].concat(rows.map(function (x) {\n          var t = new Date(x.t).toLocaleString(\"en-GB\", { timeZone: \"Europe/London\", day: \"2-digit\", month: \"2-digit\", year: \"numeric\", hour: \"2-digit\", minute: \"2-digit\" }).replace(\",\", \"\");\n          return [t, x.kind, names[x.member] || \"\", x.member, x.place, x.detail, x.value, x.low, x.high, x.refinance, x.resale, x.confidence, x.result, x.cost, x.test ? \"yes\" : \"no\"].map(csvCell).join(\",\");\n        }));\n        var blob = new Blob([\"﻿\" + lines.join(\"\\r\\n\")], { type: \"text/csv;charset=utf-8\" });\n        var a = el(\"a\", { href: URL.createObjectURL(blob), download: \"vs-valuations-\" + new Date().toISOString().slice(0, 10) + \".csv\" });\n        document.body.appendChild(a); a.click(); setTimeout(function () { URL.revokeObjectURL(a.href); a.remove(); }, 1000);\n      }\n      function resultCell(x) {\n        // Display only: the headline value stands out, the rest sits underneath.\n        if (x.value == null) return x.result || \"\";\n        var sub = [x.low && x.high ? gbp(x.low) + \" to \" + gbp(x.high) : \"\", x.refinance ? \"refinance \" + gbp(x.refinance) : \"\", x.resale ? \"resale \" + gbp(x.resale) : \"\"].filter(Boolean).join(\" · \");\n        return el(\"div\", { cls: \"res\" }, [el(\"b\", { text: gbp(x.value) }), x.confidence ? el(\"span\", { cls: \"conf c-\" + String(x.confidence).toLowerCase(), text: x.confidence }) : null, sub ? el(\"div\", { cls: \"muted\", text: sub }) : null]);\n      }\n      function draw() {\n        var rows = filtered();\n        sortSel.value = vState.sort + \":\" + vState.dir; if (sortSel.selectedIndex < 0) sortSel.value = \"\";\n        count.textContent = \"Showing \" + rows.length + \" of \" + all.length + (rows.length > 500 ? \" (first 500 on screen, all in the export)\" : \"\");\n        exportBtn.onclick = function () { exportRows(rows); };\n        var thead = el(\"tr\", null, cols.map(function (c) {\n          if (!c[1]) return el(\"th\", { text: c[0] });\n          var on = vState.sort === c[1];\n          return el(\"th\", { cls: c[2] || \"\", title: \"Sort by \" + c[0].toLowerCase(), style: \"cursor:pointer;user-select:none\", onclick: function () {\n            if (vState.sort === c[1]) vState.dir = -vState.dir; else { vState.sort = c[1]; vState.dir = c[1] === \"member\" || c[1] === \"kind\" || c[1] === \"place\" ? 1 : -1; }\n            draw();\n          } }, [c[0] + (on ? (vState.dir > 0 ? \" ▲\" : \" ▼\") : \"\")]);\n        }));\n        var body = rows.slice(0, 500).map(function (x) {\n          return el(\"tr\", null, [td(when(x.t), \"when\"), td(el(\"span\", null, [x.kind, x.test ? \" \" : null, x.test ? el(\"span\", { cls: \"pill test\", text: \"test\" }) : null])), td(names[x.member] || x.member || \"\"), td(x.place || \"\"), td(x.detail || \"\"), td(resultCell(x)), td(x.cost != null ? gbp(x.cost, 2) : \"\", \"num\")]);\n        });\n        if (!body.length) body = [el(\"tr\", null, [el(\"td\", { colspan: String(cols.length), cls: \"muted\", text: \"Nothing matches.\" })])];\n        list.textContent = \"\";\n        list.appendChild(el(\"div\", { cls: \"wrap\" }, [el(\"table\", null, [el(\"thead\", null, [thead]), el(\"tbody\", null, body)])]));\n      }\n      sec.appendChild(el(\"div\", { cls: \"card\" }, [el(\"h2\", { text: \"Valuations and checks run\" }),\n        el(\"div\", { cls: \"bar\" }, [q, kindSel, memSel, monthSel]),\n        el(\"div\", { cls: \"bar\" }, [el(\"label\", { style: \"margin:0\" }, [\"From\"]), from, el(\"label\", { style: \"margin:0\" }, [\"to\"]), to, el(\"label\", { style: \"margin:0;color:inherit\" }, [testIn, \" Show tests\"]), clear]),\n        el(\"div\", { cls: \"bar\" }, [sortSel, exportBtn, count]), list,\n        el(\"p\", { cls: \"muted\", text: \"Click a column heading to sort by it, click again to reverse. Export CSV downloads everything shown, with your filters applied. Instant Valuations are listed in full from 3 December; earlier ones come from each member's last 50. Cost is the AI cost of each check. Valuations by test accounts are marked test.\" })]));\n      draw();\n    });\n  }\n\n  function drawPlanTrends(holder) {\n    holder.textContent = \"\";\n    holder.appendChild(el(\"div\", { cls: \"card muted\", text: \"Loading graphs...\" }));\n    return api(trendQuery()).then(function (d) {\n      var rows = d.buckets, u = d.unit || trendRange, per = u === \"12m\" ? \"month\" : u === \"12w\" ? \"week\" : \"day\";\n      var int = function (v) { return String(Math.round(v)); };\n      var keys = [\"starter\", \"pro\", \"investor\", \"partner\"];\n      function ser(prefix) { return keys.map(function (k, i) { return { key: prefix + k, name: PLAN_NAMES[k], color: SERIES[i] }; }); }\n      holder.textContent = \"\";\n      var pn = periodNote(d); if (pn) holder.appendChild(pn);\n      holder.appendChild(el(\"div\", { cls: \"charts\" }, [\n        chart(rows, u, { title: \"Paying members by plan\", sub: \"At the end of each \" + per, kind: \"stack\", integer: true, fmt: int, series: ser(\"plan_\") }),\n        chart(rows, u, { title: \"Estimated monthly revenue by plan\", sub: \"At the end of each \" + per + \", annual plans counted as a twelfth\", kind: \"stack\", fmt: function (v) { return gbp(v); }, series: ser(\"rev_\") }),\n        chart(rows, u, { title: \"Free trials by plan\", sub: \"Members on a free trial at the end of each \" + per, kind: \"stack\", integer: true, fmt: int, series: ser(\"trial_\") }),\n      ]));\n      holder.appendChild(el(\"p\", { cls: \"muted\", text: \"Test accounts are left out. Plan changes are recorded from 4 December 2026; before that, each member is counted on the plan they are on now. Revenue uses today's plan prices.\" }));\n    });\n  }\n\n  // ---------- Plans ----------\n  function loadPlans(sec) {\n    return Promise.all([api(\"/admin/plans\"), members.length ? Promise.resolve({ members: members }) : api(\"/admin/members\")]).then(function (r) {\n      members = r[1].members;\n      sec.textContent = \"\";\n      var rows = r[0].plans.map(function (p) {\n        var n = members.filter(function (m) { return m.plan === p.id && m.active && !m.test && !/^trial/.test(m.status); }).length;\n        return el(\"tr\", null, [td(p.name), td(p.monthly ? gbp(p.monthly) : \"Free\", \"num\"), td(p.annual ? gbp(p.annual) : \"\", \"num\"), td(String(p.pd), \"num\"), r[0].shared ? null : td(String(p.ai), \"num\"), td(String(p.xray), \"num\"), td(p.id === \"trial\" ? \"\" : String(n), \"num\")]);\n      });\n      sec.appendChild(el(\"div\", { cls: \"card\" }, [el(\"h2\", { text: \"Plans and allowances\" }),\n        table([\"Plan\", \"Monthly\", \"Annual\", \"Valuations a month\" + (r[0].shared ? \" (any tool)\" : \"\"), r[0].shared ? null : \"AI checks a month\", \"X-Rays a month\", \"Paying now\"].filter(Boolean), rows, { num: r[0].shared ? [1, 2, 3, 4, 5] : [1, 2, 3, 4, 5, 6] }),\n        el(\"p\", { cls: \"muted\", text: \"Prices include VAT. The free trial is 7 days on Starter. Allowances reset on the 1st of each month.\" + (r[0].shared ? \" One valuations allowance covers Instant Valuations and the HMO, commercial and renovation checks.\" : \"\") + \" Prices are charged by Stripe through GHL, so a price change is made there (and here, so the revenue estimate matches). To give one member more this month, use Extra allowance on their page in Members.\" })]));\n      sec.appendChild(trendsCard(\"Plans over time\", drawPlanTrends));\n    });\n  }\n\n  // ---------- Site content ----------\n  function loadContent(sec) {\n    return api(\"/admin/content\").then(function (d) {\n      var c = d.content || {};\n      var bn = c.banner || { show: true }, q = c.quick || {};\n      sec.textContent = \"\";\n      function inp(v, max, ph) { var e = el(\"input\", { maxlength: String(max), placeholder: ph || \"\", style: \"width:100%\" }); e.value = v || \"\"; return e; }\n      var show = el(\"input\", { type: \"checkbox\" }); show.checked = bn.show !== false;\n      var bTitle = inp(bn.title, 60, \"Free live training:\");\n      var bText = inp(bn.text, 160, \"Finding below-market-value deals in 2027 · Thu 7pm GMT\");\n      var bButton = inp(bn.button, 30, \"Save my seat\");\n      var bLink = inp(bn.link, 300, \"https://...\");\n      var qEyebrow = inp(q.eyebrow, 40, \"Quick valuation\");\n      var qHead = inp(q.headline, 80, \"What's it really worth?\");\n      var qIntro = el(\"textarea\", { maxlength: \"300\", placeholder: \"Enter a postcode and house number. You'll get an estimated value...\" }); qIntro.value = q.intro || \"\";\n      var msg = el(\"div\", { cls: \"msg\" });\n      var preview = el(\"div\", { style: \"display:flex;gap:12px;align-items:center;justify-content:space-between;flex-wrap:wrap;background:#eef3d6;border-radius:8px;padding:12px 14px;margin:12px 0\" });\n      function drawPreview() {\n        preview.textContent = \"\";\n        preview.style.opacity = show.checked ? \"1\" : \".35\";\n        preview.appendChild(el(\"span\", null, [el(\"b\", { text: bTitle.value || bTitle.placeholder }), \" \", el(\"span\", { cls: \"muted\", text: bText.value || bText.placeholder })]));\n        if (bButton.value || !bLink.value) preview.appendChild(el(\"span\", { cls: \"btn\", style: \"background:var(--deep);padding:6px 12px;font-size:13px\", text: bButton.value || bButton.placeholder }));\n      }\n      [show, bTitle, bText, bButton, bLink].forEach(function (x) { x.addEventListener(\"input\", drawPreview); });\n      drawPreview();\n      var save = el(\"button\", { cls: \"btn\", text: \"Save and publish\" });\n      save.addEventListener(\"click\", function () {\n        save.disabled = true; msg.textContent = \"\";\n        api(\"/admin/content\", { banner: { show: show.checked, title: bTitle.value, text: bText.value, button: bButton.value, link: bLink.value }, quick: { eyebrow: qEyebrow.value, headline: qHead.value, intro: qIntro.value } })\n          .then(function (r) { msg.className = \"msg ok\"; msg.textContent = \"Saved \" + when(r.content.updated) + \". The site shows it within a minute (refresh the page to see it).\"; })\n          .catch(function (e) { msg.className = \"msg err\"; msg.textContent = e.message; })\n          .then(function () { save.disabled = false; });\n      });\n      sec.appendChild(el(\"div\", { cls: \"card\" }, [\n        el(\"h2\", { text: \"Announcement banner (top of the members' dashboard)\" }),\n        el(\"label\", { style: \"color:inherit;margin-bottom:12px\" }, [show, \" Show the banner\"]),\n        el(\"div\", { cls: \"grid2\" }, [field(\"Bold start\", bTitle), field(\"Message\", bText), field(\"Button text\", bButton), field(\"Button link (optional)\", bLink)]),\n        el(\"p\", { cls: \"muted\", text: \"Preview:\" }), preview,\n        el(\"p\", { cls: \"muted\", text: \"With a link, the button opens it in a new tab. Without a link, the button keeps the page's own behaviour.\" }),\n      ]));\n      sec.appendChild(el(\"div\", { cls: \"card\" }, [\n        el(\"h2\", { text: \"Quick valuation box\" }),\n        el(\"div\", { cls: \"grid2\" }, [field(\"Small label above\", qEyebrow), field(\"Headline\", qHead)]),\n        el(\"div\", { style: \"margin-top:12px\" }, [field(\"Intro text\", qIntro)]),\n      ]));\n      sec.appendChild(el(\"div\", { cls: \"card\" }, [\n        el(\"p\", { cls: \"muted\", text: \"Leave a box empty to keep the site's own wording. Changes go live on the site within a minute, with no GHL editing.\" + (c.updated ? \" Last saved \" + when(c.updated) + \".\" : \"\") }),\n        el(\"div\", { cls: \"actions\" }, [save]), msg,\n      ]));\n    });\n  }\n\n  // ---------- Admin users ----------\n  function loadPromos(sec) {\n    return api(\"/admin/promos\").then(function (d) {\n      sec.textContent = \"\";\n      var msg = el(\"div\", { cls: \"msg err\" });\n      function save(body) { msg.textContent = \"\"; return api(\"/admin/promos\", body).then(function () { cache.promos = false; return loadPromos(sec); }).catch(function (e) { msg.textContent = e.message; }); }\n      var rows = d.promos.map(function (p) {\n        var toggle = el(\"button\", { cls: \"btn alt\", text: p.active ? \"Pause\" : \"Turn on\" });\n        toggle.addEventListener(\"click\", function () { save({ code: p.code, active: !p.active }); });\n        var who = el(\"details\", null, [el(\"summary\", { text: p.members.length + \" member\" + (p.members.length === 1 ? \"\" : \"s\") }),\n          el(\"div\", { style: \"font-size:13px;margin-top:6px\" }, p.members.map(function (m) { return el(\"div\", { text: (m.name ? m.name + \", \" : \"\") + m.email + (m.plan ? \" (\" + m.plan + \")\" : \" (free)\") }); }))]);\n        var state = !p.active ? \"Paused\" : p.live ? \"On\" : \"Ended\";\n        return el(\"tr\", null, [td(el(\"b\", { text: p.code })), td(p.label || \"\"), td(String(p.pd || 0)), td(String(p.xray || 0)),\n          td(p.until ? new Date(p.until + \"T00:00:00Z\").toLocaleDateString(\"en-GB\", { day: \"numeric\", month: \"short\", year: \"numeric\", timeZone: \"UTC\" }) : \"No end date\"),\n          td((p.n || 0) + (p.max ? \" of \" + p.max : \"\")), td(who), td(state), td(el(\"div\", { cls: \"bar\", style: \"margin:0\" }, [toggle]))]);\n      });\n      var code = el(\"input\", { placeholder: \"Code, e.g. FRANCHISE20\", maxlength: \"30\", style: \"text-transform:uppercase\" });\n      var label = el(\"input\", { placeholder: \"Who it's for, e.g. Franchise partners\", maxlength: \"80\", style: \"min-width:240px\" });\n      var pd = el(\"input\", { type: \"number\", min: \"0\", max: \"500\", placeholder: \"Valuations a month\", style: \"width:190px\" });\n      var xr = el(\"input\", { type: \"number\", min: \"0\", max: \"50\", placeholder: \"X-Rays a month\", style: \"width:160px\" });\n      var until = el(\"input\", { type: \"date\", title: \"Last day the code works (optional)\" });\n      var max = el(\"input\", { type: \"number\", min: \"0\", placeholder: \"Max members (optional)\", style: \"width:190px\" });\n      var add = el(\"button\", { cls: \"btn olive\", text: \"Save code\" });\n      add.addEventListener(\"click\", function () { save({ code: code.value, label: label.value, pd: pd.value, xray: xr.value, until: until.value, max: max.value, active: true }); });\n      var em = el(\"input\", { type: \"email\", placeholder: \"Member's email\", style: \"min-width:240px\" }), ac = el(\"input\", { placeholder: \"Code (blank to remove)\", maxlength: \"30\" });\n      var apply = el(\"button\", { cls: \"btn\", text: \"Apply to member\" }), amsg = el(\"div\", { cls: \"msg\" });\n      apply.addEventListener(\"click\", function () {\n        amsg.textContent = \"\"; amsg.className = \"msg\";\n        api(\"/admin/promos/apply\", { email: em.value, code: ac.value }).then(function () { amsg.textContent = ac.value ? \"Code added to \" + em.value + \".\" : \"Code removed from \" + em.value + \".\"; cache.promos = false; setTimeout(function () { loadPromos(sec); }, 1200); })\n          .catch(function (e) { amsg.className = \"msg err\"; amsg.textContent = e.message; });\n      });\n      sec.appendChild(el(\"div\", { cls: \"card\" }, [el(\"h2\", { text: \"Promo codes\" }),\n        el(\"p\", { cls: \"muted\", text: \"A code gives members extra valuations (and Equity X-Rays) every month, on top of their plan, for as long as the code is on. Free members get the extra on top of their 2 a month. Someone new can join with a code at valuationsecrets.co.uk/#promo (they get a free account and an email to set their password); a member can add a code from Choose your plan on the site.\" }),\n        el(\"div\", { cls: \"bar\" }, [code, label, pd, xr]), el(\"div\", { cls: \"bar\" }, [el(\"span\", { cls: \"muted\", text: \"Ends (optional)\" }), until, max, add]), msg,\n        table([\"Code\", \"For\", \"Valuations a month\", \"X-Rays a month\", \"Ends\", \"Used by\", \"Members\", \"Status\", \"\"], rows, { empty: \"No promo codes yet.\", num: [2, 3, 5] })]));\n      sec.appendChild(el(\"div\", { cls: \"card\" }, [el(\"h3\", { text: \"Add or remove a code for an existing member\" }), el(\"div\", { cls: \"bar\" }, [em, ac, apply]), amsg]));\n    });\n  }\n\n\n  // ---------- Valuation reports members uploaded (5 Dec 2026) ----------\n  var VR_STATUS = { approved: [\"on\", \"Rewarded\"], pending: [\"trial\", \"To review\"], rejected: [\"off\", \"Turned down\"], revoked: [\"off\", \"Taken back\"], duplicate: [\"\", \"Already rewarded\"], no_reward: [\"\", \"Over monthly limit\"] };\n  var VR_DOC = { lender_valuation: \"Lender valuation\", rics_survey: \"RICS survey\", mortgage_offer: \"Mortgage offer\", other: \"Other\" };\n  function pct(x) { return x == null ? \"\" : (x > 0 ? \"+\" : \"\") + (x * 100).toFixed(1) + \"%\"; }\n  function loadValreports(sec) {\n    return api(\"/admin/valreports\").then(function (d) {\n      sec.textContent = \"\";\n      var bm = d.benchmark || {};\n      sec.appendChild(el(\"div\", { cls: \"tiles\" }, [\n        el(\"div\", { cls: \"tile\" }, [el(\"div\", { cls: \"n\", text: String((d.reports || []).length) }), el(\"div\", { cls: \"l\", text: \"Reports uploaded\" })]),\n        el(\"div\", { cls: \"tile\" }, [el(\"div\", { cls: \"n\", text: String((d.reports || []).filter(function (r) { return r.status === \"pending\"; }).length) }), el(\"div\", { cls: \"l\", text: \"Waiting for review\" })]),\n        el(\"div\", { cls: \"tile\" }, [el(\"div\", { cls: \"n\", text: bm.n ? pct(bm.medianAbs).replace(\"+\", \"\") : \"-\" }), el(\"div\", { cls: \"l\", text: \"Our typical gap to the valuer\" })]),\n        el(\"div\", { cls: \"tile\" }, [el(\"div\", { cls: \"n\", text: bm.n ? pct(bm.medianBias) : \"-\" }), el(\"div\", { cls: \"l\", text: \"Ours above (+) or below the valuer\" })]),\n        el(\"div\", { cls: \"tile\" }, [el(\"div\", { cls: \"n\", text: bm.within10 == null ? \"-\" : Math.round(bm.within10 * 100) + \"%\" }), el(\"div\", { cls: \"l\", text: \"Within 10% of the valuer\" })]),\n      ]));\n      var r0 = d.rules || {};\n      sec.appendChild(el(\"p\", { cls: \"muted\", text: (d.on ? \"Uploads are switched on. \" : \"Uploads are switched off for members. \") + \"Rewards: \" + r0.full + \" valuations for a full report, \" + r0.figure + \" for a figure only, up to \" + r0.cap + \" a month. \" + (r0.auto ? \"Paid automatically when every check passes.\" : \"Every report waits for review.\") }));\n      var rows = (d.reports || []).map(function (r) {\n        var rd = r.read || {}, st = VR_STATUS[r.status] || [\"\", r.status];\n        var msg = el(\"div\", { cls: \"msg\" });\n        function decide(action) {\n          var reason = action === \"approve\" ? \"\" : (prompt(\"Reason the member will see (optional)\") || \"\");\n          api(\"/admin/valreports/decide\", { rid: r.rid, action: action, reason: reason }).then(function () { delete cache.valreports; load(\"valreports\", true); }).catch(function (e) { msg.className = \"msg err\"; msg.textContent = e.message; });\n        }\n        var files = (r.files || []).map(function (f) {\n          return el(\"a\", { href: \"#\", text: f.name, onclick: function (ev) {\n            ev.preventDefault();\n            fetch(\"/admin/valreports/file?rid=\" + r.rid + \"&n=\" + f.n, { headers: { Authorization: \"Bearer \" + key } }).then(function (x) { if (!x.ok) throw new Error(\"This file has been deleted.\"); return x.blob(); })\n              .then(function (b) { window.open(URL.createObjectURL(b), \"_blank\"); }).catch(function (e) { msg.className = \"msg err\"; msg.textContent = e.message; });\n          } });\n        });\n        var acts = [];\n        if (r.status === \"pending\" || r.status === \"rejected\") acts.push(el(\"button\", { cls: \"btn\", text: \"Approve\", onclick: function () { decide(\"approve\"); } }));\n        if (r.status === \"pending\") acts.push(el(\"button\", { cls: \"btn alt\", text: \"Turn down\", onclick: function () { decide(\"reject\"); } }));\n        if (r.status === \"approved\") acts.push(el(\"button\", { cls: \"btn alt\", text: \"Take back\", onclick: function () { decide(\"revoke\"); } }));\n        var fails = (r.checks || []).filter(function (c) { return !c.ok; }).map(function (c) { return el(\"div\", { cls: \"muted\", text: c.why }); });\n        return el(\"tr\", null, [\n          td(when(r.at), \"when\"),\n          td(el(\"div\", null, [el(\"div\", { text: r.address || \"\" }), el(\"div\", { cls: \"muted\", text: (r.postcode || \"\") + \" · \" + r.member })])),\n          td(el(\"div\", null, [el(\"div\", { text: VR_DOC[rd.documentType] || \"\" }), el(\"div\", { cls: \"muted\", text: [rd.valuerFirm, rd.lender, rd.valuationDate].filter(Boolean).join(\" · \") }), el(\"div\", { cls: \"muted\", text: (rd.comparables || []).length + \" comparables\" })])),\n          td(gbp(rd.marketValue), \"num\"), td(gbp(r.ours && r.ours.saleValue), \"num\"), td(pct(r.gap), \"num\"),\n          td(el(\"div\", null, [el(\"span\", { cls: \"pill \" + st[0], text: st[1] }), r.reward ? el(\"div\", { cls: \"muted\", text: r.reward + \" valuations\" }) : null].concat(fails))),\n          td(el(\"div\", null, files.map(function (a) { return el(\"div\", null, [a]); }))),\n          td(el(\"div\", null, [el(\"div\", { cls: \"actions\", style: \"margin-top:0\" }, acts), msg])),\n        ]);\n      });\n      sec.appendChild(el(\"div\", { cls: \"card\" }, [el(\"h2\", { text: \"Uploaded reports\" }),\n        table([\"When\", \"Home\", \"Report\", \"Valuer's figure\", \"Ours\", \"Gap\", \"Status\", \"Files\", \"\"], rows, { empty: \"No reports uploaded yet.\", num: [3, 4, 5] }),\n        el(\"p\", { cls: \"muted\", text: \"Files are deleted 30 days after review; the figures and property details are kept, without names.\" })]));\n    });\n  }\n  // ---------- PAP members (franchise licence: Partner plan free until the licence end date) ----------\n  function loadEnquiries(sec) {\n    return api(\"/admin/enquiries\").then(function (d) {\n      sec.textContent = \"\";\n      var rows = (d.enquiries || []).map(function (e) {\n        return el(\"tr\", null, [\n          td(when(e.at), \"when\"),\n          td(el(\"div\", null, [el(\"div\", { text: e.name }), el(\"div\", { cls: \"muted\" }, [el(\"a\", { href: \"mailto:\" + e.email, text: e.email })]), e.phone ? el(\"div\", { cls: \"muted\", text: e.phone }) : null])),\n          td(e.company || \"\"), td(e.size || \"\"), td(e.call ? \"Yes\" : \"No\"),\n          td(e.member ? (PLAN_NAMES[e.plan] || \"Member\") : \"Visitor\"),\n          td(el(\"div\", { style: \"white-space:pre-wrap;max-width:420px\" , text: e.needs || \"\" })),\n        ]);\n      });\n      sec.appendChild(el(\"div\", { cls: \"card\" }, [el(\"h2\", { text: \"Enterprise enquiries\" }),\n        table([\"When\", \"Who\", \"Company\", \"Team size\", \"Call\", \"Now\", \"What they need\"], rows, { empty: \"No enquiries yet.\" })]));\n    });\n  }\n  function loadPap(sec) {\n    return api(\"/admin/pap\").then(function (d) {\n      sec.textContent = \"\";\n      function dmy(s) { return s ? new Date(s + \"T00:00:00Z\").toLocaleDateString(\"en-GB\", { day: \"numeric\", month: \"short\", year: \"numeric\", timeZone: \"UTC\" }) : \"\"; }\n      function daysLeft(s) { return Math.round((Date.parse(s + \"T00:00:00Z\") - Date.parse(d.today + \"T00:00:00Z\")) / 864e5); }\n      function reload() { cache.pap = false; return loadPap(sec); }\n      var rows = d.members.map(function (m) {\n        var msg = el(\"div\", { cls: \"msg\", style: \"font-size:12px\" });\n        function say(t, ok) { msg.className = \"msg\" + (ok ? \"\" : \" err\"); msg.textContent = t; }\n        var left = m.until ? daysLeft(m.until) : null;\n        var state = m.status !== \"pap\" && m.plan ? el(\"span\", { cls: \"pill on\", text: \"now paying (\" + (PLAN_NAMES[m.plan] || m.plan) + \")\" })\n          : m.on ? el(\"span\", { cls: \"pill \" + (left <= 30 ? \"trial\" : \"on\"), text: left <= 30 ? \"ends in \" + left + \" day\" + (left === 1 ? \"\" : \"s\") : \"active\" })\n          : el(\"span\", { cls: \"pill off\", text: \"ended\" });\n        var until = el(\"input\", { type: \"date\", value: m.until || \"\", min: d.today, style: \"width:150px\" });\n        var save = el(\"button\", { cls: \"btn\", text: m.on ? \"Save date\" : \"Renew\" });\n        save.addEventListener(\"click\", function () { save.disabled = true; api(\"/admin/pap/until\", { id: m.id, until: until.value }).then(reload).catch(function (e) { say(e.message); save.disabled = false; }); });\n        var email = el(\"input\", { type: \"email\", value: m.email, style: \"min-width:200px\" });\n        var saveEmail = el(\"button\", { cls: \"btn alt\", text: \"Change email\" });\n        saveEmail.addEventListener(\"click\", function () { saveEmail.disabled = true; api(\"/admin/pap/email\", { id: m.id, email: email.value }).then(function () { say(\"Email changed. Their login and GHL contact now use \" + email.value + \".\", true); setTimeout(reload, 1500); }).catch(function (e) { say(e.message); saveEmail.disabled = false; }); });\n        var link = el(\"button\", { cls: \"btn alt\", text: m.hasPassword ? \"Send password reset\" : \"Resend account email\" });\n        link.addEventListener(\"click\", function () { link.disabled = true; api(\"/admin/member/link\", { id: m.id }).then(function (r) { say(\"Sent the \\\"\" + r.sent + \"\\\" email.\", true); }).catch(function (e) { say(e.message); }).then(function () { link.disabled = false; }); });\n        var end = el(\"button\", { cls: \"btn alt\", text: \"End access now\" });\n        end.addEventListener(\"click\", function () {\n          if (end.getAttribute(\"data-sure\") !== \"1\") { end.setAttribute(\"data-sure\", \"1\"); end.textContent = \"Click again to end today\"; return; }\n          end.disabled = true; api(\"/admin/pap/end\", { id: m.id }).then(reload).catch(function (e) { say(e.message); end.disabled = false; });\n        });\n        var log = el(\"details\", null, [el(\"summary\", { text: \"History\" }), el(\"div\", { style: \"font-size:12px;margin-top:4px\" }, (m.log || []).slice().reverse().map(function (x) { return el(\"div\", { text: when(x.t) + \": \" + x.what + (x.until ? \" (until \" + dmy(x.until) + \")\" : \"\") + \", by \" + x.by }); }))]);\n        return el(\"tr\", null, [\n          td(el(\"div\", null, [el(\"b\", { text: m.name || \"(no name)\" }), el(\"div\", { cls: \"muted\", style: \"font-size:12px\", text: m.hasPassword ? \"Account set up\" : (m.setupSent ? \"Account email sent \" + when(m.setupSent) : \"No account yet\") }), m.via ? el(\"span\", { cls: \"pill test\", style: \"margin-top:4px\", text: \"Joined via invite link\" }) : null])),\n          td(el(\"div\", null, [el(\"div\", { cls: \"bar\", style: \"margin:0\" }, [email, saveEmail])])),\n          td(el(\"div\", null, [el(\"div\", { cls: \"bar\", style: \"margin:0\" }, [until, save]), el(\"div\", { cls: \"muted\", style: \"font-size:12px\", text: m.until ? \"Free Partner access to the end of \" + dmy(m.until) : \"\" })])),\n          td(state), td(el(\"div\", null, [el(\"div\", { cls: \"bar\", style: \"margin:0\" }, [link, m.on ? end : null]), msg, log]))]);\n      });\n      var name = el(\"input\", { placeholder: \"Full name\", maxlength: \"60\", style: \"min-width:200px\" });\n      var email = el(\"input\", { type: \"email\", placeholder: \"Email\", style: \"min-width:240px\" });\n      var until = el(\"input\", { type: \"date\", min: d.today, title: \"Franchise licence end date (last day of access)\" });\n      var paid = el(\"input\", { type: \"checkbox\", id: \"papPaid\" });\n      var add = el(\"button\", { cls: \"btn olive\", text: \"Add PAP member\" });\n      var msg = el(\"div\", { cls: \"msg\" });\n      add.addEventListener(\"click\", function () {\n        msg.className = \"msg\"; msg.textContent = \"\"; add.disabled = true;\n        api(\"/admin/pap\", { name: name.value, email: email.value, until: until.value, confirmPaid: paid.checked })\n          .then(function (r) { msg.className = \"msg\"; msg.textContent = r.member.email + \" added.\" + (r.sent ? \" We've emailed them a link to create their account.\" : \" They already have an account, so they can sign in now.\"); setTimeout(reload, 2000); })\n          .catch(function (e) { msg.className = \"msg err\"; msg.textContent = e.message; add.disabled = false; });\n      });\n      sec.appendChild(papInviteCard(d, reload));\n      sec.appendChild(el(\"div\", { cls: \"card\" }, [el(\"h2\", { text: \"PAP members\" }),\n        el(\"p\", { cls: \"muted\", text: \"PAP members get the Partner plan free, with no payment and no trial, until the end of their franchise licence end date. After that they keep their account and saved work, and are asked to choose a paid plan. Only admins can add them here. They're not counted as paying members or revenue.\" }),\n        el(\"div\", { cls: \"bar\" }, [name, email, el(\"span\", { cls: \"muted\", text: \"Licence ends\" }), until, add]),\n        el(\"div\", { cls: \"bar\" }, [paid, el(\"label\", { \"for\": \"papPaid\", cls: \"muted\", text: \"They're already paying for a plan and I've cancelled that subscription in GHL\" })]), msg,\n        table([\"Member\", \"Email\", \"Licence end date\", \"Status\", \"\"], rows, { empty: \"No PAP members yet.\", num: [] })]));\n    });\n  }\n\n  // PAP invite link: one shareable link for the PAP group (see worker.js \"PAP invite link\").\n  function papInviteCard(d, reload) {\n    function dmy(s) { return s ? new Date(s + \"T00:00:00Z\").toLocaleDateString(\"en-GB\", { day: \"numeric\", month: \"short\", year: \"numeric\", timeZone: \"UTC\" }) : \"\"; }\n    var REASON = { expired: \"expired\", off: \"turned off\", full: \"sign-up limit reached\", unknown: \"unknown\" };\n    var STATUS = { approved: [\"on\", \"Partner access\"], pending: [\"trial\", \"waiting for approval\"], rejected: [\"off\", \"rejected\"], paying: [\"off\", \"already paying\"] };\n    var msg = el(\"div\", { cls: \"msg\" });\n    function say(t, ok) { msg.className = \"msg\" + (ok ? \" ok\" : \" err\"); msg.textContent = t; }\n    var live = (d.invites || []).filter(function (i) { return i.open; })[0];\n    var kids = [el(\"h2\", { text: \"PAP invite link\" }),\n      el(\"p\", { cls: \"muted\", text: \"One link to share in the PAP group. People whose email is on the PAP list (a GHL contact with the PAP licence end date filled in) get the Partner plan free straight away, until that date. Anyone else waits here until an admin approves or rejects them. Everyone sets their password from an emailed link, so a forwarded link can't be used to take someone else's access. Making a new link turns the old one off.\" })];\n    var exp = el(\"input\", { type: \"date\", min: d.today, title: \"Last day the link works\" });\n    var max = el(\"input\", { type: \"number\", min: \"1\", max: \"5000\", placeholder: \"No limit\", style: \"width:120px\", title: \"Most sign-ups allowed (optional)\" });\n    var make = el(\"button\", { cls: \"btn olive\", text: live ? \"Create a new link\" : \"Create invite link\" });\n    make.addEventListener(\"click\", function () {\n      if (live && make.getAttribute(\"data-sure\") !== \"1\") { make.setAttribute(\"data-sure\", \"1\"); make.textContent = \"Click again: the current link stops working\"; return; }\n      make.disabled = true; api(\"/admin/pap/invite\", { expires: exp.value, max: max.value }).then(reload).catch(function (e) { say(e.message); make.disabled = false; });\n    });\n    kids.push(el(\"div\", { cls: \"bar\" }, [el(\"span\", { cls: \"muted\", text: \"Works until\" }), exp, el(\"span\", { cls: \"muted\", text: \"Max sign-ups (optional)\" }), max, make]));\n    kids.push(msg);\n    (d.invites || []).slice(0, 5).forEach(function (inv) {\n      var box = el(\"div\", { cls: \"card muted\", style: \"margin:14px 0 0;padding:16px 18px\" + (inv.open ? \";border-left:4px solid var(--olive)\" : \"\") });\n      var link = el(\"input\", { readonly: \"readonly\", style: \"flex:1 1 360px\" }); link.value = inv.link;\n      var copy = el(\"button\", { cls: \"btn\", text: \"Copy link\" });\n      copy.addEventListener(\"click\", function () { link.select(); (navigator.clipboard ? navigator.clipboard.writeText(inv.link) : Promise.reject()).catch(function () { document.execCommand(\"copy\"); }).then(function () { copy.textContent = \"Copied\"; setTimeout(function () { copy.textContent = \"Copy link\"; }, 1500); }); });\n      var toggle = el(\"button\", { cls: \"btn alt\", text: inv.off ? \"Turn back on\" : \"Turn off\" });\n      toggle.addEventListener(\"click\", function () { toggle.disabled = true; api(\"/admin/pap/invite/update\", { code: inv.code, off: !inv.off }).then(reload).catch(function (e) { say(e.message); toggle.disabled = false; }); });\n      var e2 = el(\"input\", { type: \"date\", value: inv.expires, style: \"width:150px\" });\n      var m2 = el(\"input\", { type: \"number\", min: \"1\", max: \"5000\", value: inv.max || \"\", placeholder: \"No limit\", style: \"width:110px\" });\n      var upd = el(\"button\", { cls: \"btn alt\", text: \"Save\" });\n      upd.addEventListener(\"click\", function () { upd.disabled = true; api(\"/admin/pap/invite/update\", { code: inv.code, expires: e2.value, max: m2.value }).then(reload).catch(function (e) { say(e.message); upd.disabled = false; }); });\n      var state = inv.open ? el(\"span\", { cls: \"pill on\", text: \"live\" }) : el(\"span\", { cls: \"pill off\", text: REASON[inv.reason] || \"closed\" });\n      var rows = (inv.signups || []).map(function (s) {\n        var st = STATUS[s.status] || [\"\", s.status];\n        var acts = [];\n        if (s.status === \"pending\" || s.status === \"rejected\") {\n          var u = el(\"input\", { type: \"date\", min: d.today, style: \"width:150px\", title: \"Licence end date\" });\n          var ap = el(\"button\", { cls: \"btn\", text: \"Approve\" });\n          var sm = el(\"div\", { cls: \"msg err\", style: \"font-size:12px\" });\n          ap.addEventListener(\"click\", function () { ap.disabled = true; api(\"/admin/pap/invite/approve\", { code: inv.code, email: s.email, until: u.value }).then(reload).catch(function (e) { sm.textContent = e.message; ap.disabled = false; }); });\n          acts.push(el(\"div\", { cls: \"bar\", style: \"margin:0\" }, [el(\"span\", { cls: \"muted\", text: \"Licence ends\" }), u, ap]));\n          if (s.status === \"pending\") {\n            var rj = el(\"button\", { cls: \"btn alt\", text: \"Reject\" });\n            rj.addEventListener(\"click\", function () { rj.disabled = true; api(\"/admin/pap/invite/reject\", { code: inv.code, email: s.email }).then(reload).catch(function (e) { sm.textContent = e.message; rj.disabled = false; }); });\n            acts[0].appendChild(rj);\n          }\n          acts.push(sm);\n        } else if (s.status === \"approved\") acts.push(el(\"span\", { cls: \"muted\", text: \"Manage them in the list below (End access now removes it).\" }));\n        return el(\"tr\", null, [td(el(\"div\", null, [el(\"b\", { text: s.name || \"(no name)\" }), el(\"div\", { cls: \"muted\", style: \"font-size:12px\", text: s.email })])),\n          td(when(s.t), \"when\"), td(el(\"div\", null, [el(\"span\", { cls: \"pill \" + st[0], text: st[1] }), el(\"div\", { cls: \"muted\", style: \"font-size:12px;margin-top:3px\", text: (s.note || \"\") + (s.until ? \", until \" + dmy(s.until) : \"\") })])), td(el(\"div\", null, acts))]);\n      });\n      box.appendChild(el(\"div\", { cls: \"bar\", style: \"margin-bottom:8px\" }, [state, el(\"span\", { cls: \"muted\", text: \"Made \" + when(inv.created) + \" by \" + inv.by + \". \" + inv.count + \" sign-up\" + (inv.count === 1 ? \"\" : \"s\") + (inv.max ? \" of \" + inv.max : \"\") + (inv.pending ? \", \" + inv.pending + \" waiting for approval\" : \"\") + \".\" })]));\n      box.appendChild(el(\"div\", { cls: \"bar\" }, [link, copy, toggle]));\n      box.appendChild(el(\"div\", { cls: \"bar\" }, [el(\"span\", { cls: \"muted\", text: \"Works until\" }), e2, el(\"span\", { cls: \"muted\", text: \"Max sign-ups\" }), m2, upd]));\n      box.appendChild(inv.signups.length ? table([\"Person\", \"Signed up\", \"Status\", \"\"], rows, { num: [] }) : el(\"p\", { cls: \"muted\", text: \"Nobody has signed up through this link yet.\" }));\n      kids.push(box);\n    });\n    return el(\"div\", { cls: \"card\" }, kids);\n  }\n\n  function loadAdmins(sec) {\n    return api(\"/admin/users\").then(function (d) {\n      sec.textContent = \"\";\n      var linkBox = el(\"div\");\n      function showLink(email, link) {\n        linkBox.textContent = \"\";\n        var inp = el(\"input\", { readonly: \"readonly\", style: \"width:100%\" }); inp.value = link;\n        var copy = el(\"button\", { cls: \"btn\", text: \"Copy link\" });\n        copy.addEventListener(\"click\", function () {\n          inp.select();\n          var done = function () { copy.textContent = \"Copied\"; };\n          if (navigator.clipboard) navigator.clipboard.writeText(link).then(done, function () { document.execCommand(\"copy\"); done(); }); else { document.execCommand(\"copy\"); done(); }\n        });\n        linkBox.appendChild(el(\"div\", { cls: \"card\", style: \"border-color:var(--olive)\" }, [\n          el(\"h3\", { text: \"Password link for \" + email }),\n          el(\"p\", { cls: \"muted\", text: \"Send this link to them yourself (or open it if it's for you). It works once and lasts 7 days. Anyone with the link can set the password, so only send it to that person.\" }),\n          inp, el(\"div\", { cls: \"actions\" }, [copy])]));\n      }\n      var rows = d.users.map(function (u) {\n        var again = el(\"button\", { cls: \"btn alt\", text: u.passwordSet ? \"Password reset link\" : \"New set-up link\" });\n        again.addEventListener(\"click\", function () { api(\"/admin/users/link\", { email: u.email }).then(function (r) { showLink(u.email, r.link); }).catch(function (e) { alert(e.message); }); });\n        var rm = el(\"button\", { cls: \"btn alt\", text: \"Remove\" });\n        if (u.email === d.me) rm.disabled = true;\n        rm.addEventListener(\"click\", function () {\n          if (!confirm(\"Remove \" + u.email + \"? They will be signed out and can't sign in again.\")) return;\n          api(\"/admin/users/remove\", { email: u.email }).then(function () { load(\"admins\", true); }).catch(function (e) { alert(e.message); });\n        });\n        return el(\"tr\", null, [td(u.name || \"\"), td(u.email + (u.email === d.me ? \" (you)\" : \"\")), td(u.passwordSet ? \"Set\" : \"Not yet\"), td(u.last ? when(u.last) : \"Never\"), td(el(\"div\", { cls: \"bar\", style: \"margin:0\" }, [again, rm]))]);\n      });\n      var nm = el(\"input\", { placeholder: \"Name\", maxlength: \"80\" }), em = el(\"input\", { type: \"email\", placeholder: \"Email address\", style: \"min-width:260px\" });\n      var add = el(\"button\", { cls: \"btn olive\", text: \"Add admin user\" }), msg = el(\"div\", { cls: \"msg err\" });\n      add.addEventListener(\"click\", function () {\n        msg.textContent = \"\";\n        api(\"/admin/users\", { email: em.value, name: nm.value }).then(function (r) {\n          cache.admins = false; return loadAdmins(sec).then(function () { var lb = sec.querySelector(\"[data-linkbox]\"); if (lb) lb.__show(r.user.email, r.link); });\n        }).catch(function (e) { msg.textContent = e.message; });\n      });\n      linkBox.setAttribute(\"data-linkbox\", \"1\"); linkBox.__show = showLink;\n      sec.appendChild(el(\"div\", { cls: \"card\" }, [el(\"h2\", { text: \"Admin users\" }),\n        el(\"p\", { cls: \"muted\", text: \"People who can sign in to this dashboard with their email and password. Add someone, then send them the link so they can choose a password. The admin passcode still works as a backup.\" }),\n        el(\"div\", { cls: \"bar\" }, [nm, em, add]), msg,\n        table([\"Name\", \"Email\", \"Password\", \"Last signed in\", \"\"], rows, { empty: \"No admin users yet. Add yourself first.\" })]));\n      sec.appendChild(linkBox);\n    });\n  }\n\n  // ---------- Start ----------\n  function start() {\n    $(\"login\").classList.add(\"hide\"); $(\"tabs\").classList.remove(\"hide\"); $(\"who\").classList.remove(\"hide\"); $(\"pageHead\").classList.remove(\"hide\");\n    $(\"meName\").textContent = meEmail ? meEmail + \"  \" : \"\";\n    var h = (location.hash || \"\").slice(1);\n    show(TABS.indexOf(h) >= 0 ? h : \"overview\");\n  }\n  function signedIn(r) {\n    key = r.token; meEmail = r.user.email;\n    try { localStorage.setItem(TOK, JSON.stringify({ token: r.token, email: r.user.email, exp: Date.now() + 11.5 * 3600 * 1000 })); } catch (e) {}\n    $(\"lpw\").value = \"\"; $(\"spw\").value = \"\"; $(\"spw2\").value = \"\";\n    try { history.replaceState(null, \"\", \"#overview\"); } catch (e) {}\n    start();\n  }\n  function post(path, body) {\n    return fetch(path, { method: \"POST\", headers: { \"Content-Type\": \"application/json\" }, body: JSON.stringify(body) }).then(function (r) {\n      return r.json().catch(function () { return {}; }).then(function (d) { if (!r.ok) throw new Error(d.error || (\"Error \" + r.status)); return d; });\n    });\n  }\n  function form(which) {\n    [\"emailForm\", \"loginForm\", \"setForm\", \"forgotForm\"].forEach(function (f) { $(f).classList.toggle(\"hide\", f !== which); });\n    $(\"loginMsg\").textContent = \"\"; $(\"loginMsg\").className = \"msg err\";\n    document.querySelectorAll(\"#login .pwshow\").forEach(function (b) { var i = b.previousSibling; if (i.type === \"text\") b.click(); });\n  }\n  $(\"usePass\").addEventListener(\"click\", function (e) { e.preventDefault(); form(\"loginForm\"); });\n  $(\"useEmail\").addEventListener(\"click\", function (e) { e.preventDefault(); form(\"emailForm\"); });\n  Array.prototype.forEach.call(document.querySelectorAll(\"#login .toForgot\"), function (a) { a.addEventListener(\"click\", function (e) { e.preventDefault(); if (!$(\"femail\").value) $(\"femail\").value = $(\"lemail\").value; form(\"forgotForm\"); $(\"femail\").focus(); }); });\n  Array.prototype.forEach.call(document.querySelectorAll(\"#login .toSignin\"), function (a) { a.addEventListener(\"click\", function (e) { e.preventDefault(); form(\"emailForm\"); }); });\n  $(\"forgotForm\").addEventListener(\"submit\", function (e) {\n    e.preventDefault();\n    var btn = $(\"forgotForm\").querySelector(\"button\"); btn.disabled = true;\n    $(\"loginMsg\").className = \"msg err\"; $(\"loginMsg\").textContent = \"\";\n    post(\"/admin/forgot\", { email: $(\"femail\").value }).then(function (r) {\n      $(\"loginMsg\").className = \"msg ok\"; $(\"loginMsg\").textContent = r.message + \" Check your spam folder if it hasn't arrived in a few minutes.\";\n    }).catch(function (err) { $(\"loginMsg\").textContent = err.message; }).then(function () { btn.disabled = false; });\n  });\n  $(\"emailForm\").addEventListener(\"submit\", function (e) {\n    e.preventDefault();\n    $(\"loginMsg\").textContent = \"\";\n    post(\"/admin/login\", { email: $(\"lemail\").value, password: $(\"lpw\").value }).then(signedIn).catch(function (err) { $(\"loginMsg\").textContent = err.message; });\n  });\n  $(\"loginForm\").addEventListener(\"submit\", function (e) {\n    e.preventDefault();\n    key = $(\"pass\").value.trim();\n    $(\"loginMsg\").textContent = \"\";\n    api(\"/admin/plans\").then(function () {\n      try { sessionStorage.setItem(KEY, key); } catch (e2) {}\n      $(\"pass\").value = \"\";\n      start();\n    }).catch(function (err) { if (key) $(\"loginMsg\").textContent = err.message; });\n  });\n  var setCode = ((location.hash || \"\").match(/^#set=([a-f0-9]{48})$/) || [])[1];\n  $(\"setForm\").addEventListener(\"submit\", function (e) {\n    e.preventDefault();\n    if ($(\"spw\").value !== $(\"spw2\").value) { $(\"loginMsg\").textContent = \"The two passwords don't match.\"; return; }\n    $(\"loginMsg\").textContent = \"\";\n    post(\"/admin/setpw\", { code: setCode, password: $(\"spw\").value }).then(signedIn).catch(function (err) { $(\"loginMsg\").textContent = err.message; });\n  });\n  if (setCode) {\n    key = \"\"; form(\"setForm\");\n    $(\"setIntro\").textContent = \"Checking your link...\";\n    post(\"/admin/setpw\", { code: setCode, check: true }).then(function (r) {\n      $(\"setIntro\").textContent = (r.setup ? \"Choose a password for \" : \"Choose a new password for \") + r.email + \".\";\n    }).catch(function (err) { form(\"emailForm\"); $(\"loginMsg\").textContent = err.message + \" Click Forgot password? to get a new link.\"; });\n  }\n  Array.prototype.forEach.call(document.querySelectorAll(\"#tabs button\"), function (b) { b.addEventListener(\"click\", function () { show(b.getAttribute(\"data-tab\")); }); });\n  $(\"refresh\").addEventListener(\"click\", function () { cache = {}; load(current, true); });\n  $(\"logout\").addEventListener(\"click\", function () { signOut(\"\"); });\n  if (key && !setCode) start();\n})();\n</script>\n</body>\n</html>\n";
 // ADMIN_HTML end
 
 // ---------------------------------------------------------------------------
@@ -7280,11 +8526,28 @@ async function reportSig(env, rid) {
 export function reportRecord(out, rid, member, at) {
   const a = out.avm && out.avm.ok ? out.avm : null;
   const ev = (a && a.evidence) || {};
-  const comps = (out.sales || (a && a.comparables) || out.comparables || []).slice(0, 12).map((c) => ({
+  // One row per sale (Vincent, 5 Dec 2026: every MK5 sale showed twice). The same sale can come from PropertyData and
+  // from Land Registry with different address forms ("2, Daubeney Gate, Shenley Church End, MK5 6EH" and "2, Daubeney
+  // Gate, MK5 6EH") and dates a few days apart: same postcode, house numbers and price within 45 days = one sale.
+  // The copy listed first is kept, taking bedrooms, type or floor area from the other copy when it has none.
+  const rpSeen = [], rpSales = [];
+  for (const c of out.sales || (a && a.comparables) || out.comparables || []) {
+    if (!c) continue;
+    const k = avmSameSaleKey(c).split("|")[0], t = new Date(c.date).getTime(), pr = Math.round(Number(c.price) || 0);
+    const o = rpSeen.find((x) => x.k === k && x.pr === pr && (isNaN(t) || isNaN(x.t) || Math.abs(x.t - t) <= 45 * 864e5));
+    if (o) { for (const f of ["bedrooms", "type", "sqft", "psf", "band"]) if (o.c[f] == null && c[f] != null) o.c[f] = c[f]; if (c.sameStreet) o.c.sameStreet = true; continue; }
+    const cc = { ...c };
+    rpSeen.push({ k, t, pr, c: cc });
+    rpSales.push(cc);
+  }
+  const comps = rpSales.slice(0, 12).map((c) => ({
     address: c.address ? String(c.address).slice(0, 120) : null, date: c.date || null, price: c.price || null,
     sqft: c.sqft || null, psf: c.psf || (c.price && c.sqft ? Math.round(c.price / c.sqft) : null),
     band: c.band || null, miles: c.miles === null || c.miles === undefined ? null : Number(c.miles),
+    type: c.type || null, bedrooms: Number(c.bedrooms) > 0 ? Number(c.bedrooms) : null, sameStreet: c.sameStreet ? true : undefined,
   }));
+  const rm = ev.resaleMarket || null;
+  const mk = a && a.market ? a.market : null;
   const asking = ev.asking && ev.asking.price ? { price: ev.asking.price, source: ev.asking.source || null, used: ev.asking.used !== false } : null;
   return {
     v: 1, id: rid, at: at || new Date().toISOString(), member,
@@ -7294,9 +8557,26 @@ export function reportRecord(out, rid, member, at) {
     resaleValue: out.resaleValue || null, resaleConfidence: out.resaleConfidence || null,
     comps, asking,
     reasons: (out.confidenceReasons || (a && a.reasons) || []).filter((x) => typeof x === "string").slice(0, 6).map((x) => x.slice(0, 1200)),
-    explain: out.explain && Array.isArray(out.explain.lines) ? { title: String(out.explain.title || "").slice(0, 80), lines: out.explain.lines.filter((x) => typeof x === "string").slice(0, 10).map((x) => x.slice(0, 1200)) } : null,
+    explain: out.explain && Array.isArray(out.explain.lines) ? { title: String(out.explain.title || "").slice(0, 80), lines: out.explain.lines.filter((x) => typeof x === "string" && !((out.rent && out.rent.explain) || []).includes(x) && !((out.issues && out.issues.notes) || []).includes(x)).slice(0, 10).map((x) => x.slice(0, 1200)) } : null,
     psfQuartiles: ev.psfQuartiles || null, sales: ev.comparables || comps.length,
     growth12m: ev.resaleMarket && ev.resaleMarket.growth12m !== undefined ? ev.resaleMarket.growth12m : null,
+    // Local market (5 Dec 2026): trend, similar sales by year, demand from similar homes for sale now, last sale.
+    market: mk ? { ...mk, typeYears: (mk.typeYears || []).slice(-6), areaPoints: (mk.areaPoints || []).slice(-6) } : null,
+    demand: rm ? { listings: rm.listings || 0, underOffer: rm.underOffer ?? null, daysOnMarket: rm.daysOnMarket ?? null, reducedShare: rm.reducedShare ?? null, typicalCutPct: rm.typicalCutPct ?? null } : null,
+    tenure: out.tenure && out.tenure.tenure ? out.tenure.tenure : null,
+    issues: out.issues && out.issues.items && out.issues.items.length ? {
+      items: out.issues.items.slice(0, 20).map((x) => ({ label: x.label, sevLabel: x.sevLabel, cost: x.cost, costSource: x.costSource, inValueToday: x.inValueToday, why: String(x.why || "").slice(0, 400) })),
+      worksCost: out.issues.worksCost, leaseCost: out.issues.leaseCost || 0, costToPutRight: out.issues.costToPutRight, valueBeforeIssues: out.valueBeforeIssues || null,
+      notes: out.issues.notes.filter((n) => !out.issues.items.some((x) => x.why === n)).slice(0, 3), disclaimer: out.issues.disclaimer,
+    } : null,
+    receptions: Number.isFinite(out.receptions) ? out.receptions : null,
+    rent: out.rent && out.rent.monthly ? {
+      monthly: out.rent.monthly, refreshedMonthly: out.rent.refreshedMonthly || null, confidence: out.rent.confidence || null,
+      yieldToday: out.rent.yieldToday ?? null, yieldRefinance: out.rent.yieldRefinance ?? null, asking: out.rent.asking || null,
+      reasons: (out.rent.reasons || []).filter((x) => typeof x === "string").slice(0, 3).map((x) => x.slice(0, 400)),
+      listings: (out.rent.listings || []).slice(0, 8),
+      explain: (out.rent.explain || []).filter((x) => typeof x === "string").slice(0, 7).map((x) => x.slice(0, 600)),
+    } : null,
   };
 }
 
@@ -7514,173 +8794,413 @@ export function rpPalette(B) {
   const acc = ok(B.accent) ? B.accent : main;
   return { ...RP_C, deep: main, teal: main, olive: acc };
 }
+// The recommended comparables (Vincent, 5 Dec 2026): when value today has Medium or Low confidence, the sales most like
+// the home. Same rule as the result card's compare add-on (addon5m-compare.html, recScore/recPick): over the first 8
+// sales, score = size gap % (25 if unknown) + miles x 40 (0.5 if unknown, 0 same street) + months ago x 0.6 (12 if
+// unknown) + 8 per bedroom apart + 20 for another type - 5 same street; sort by score; take the best and the next ones
+// only if within 15 points of the best, up to 3. The first is the "Best match". estimate = average price per sq ft of
+// the picks as sold x the home's floor area, rounded to £1,000.
+export function rpRecommend(r) {
+  const conf = String(r.confidence || "").toLowerCase();
+  if (conf !== "medium" && conf !== "low") return null;
+  const det = r.details || {}, sqft = det.internal_area, beds = det.bedrooms ?? null, type = det.property_type;
+  const now = new Date(r.at || Date.now()).getTime();
+  const monthsAgo = (d) => { const t = new Date(d).getTime(); return isNaN(t) ? null : Math.max(0, Math.round((now - t) / 2629800000)); };
+  const score = (x) => {
+    const ago = monthsAgo(x.date), mi = x.miles !== null && x.miles !== undefined && x.miles !== "" ? Number(x.miles) : x.sameStreet ? 0 : 0.5;
+    return (x.sqft && sqft ? Math.abs(x.sqft / sqft - 1) * 100 : 25) + mi * 40 + (ago !== null ? ago * 0.6 : 12) + (x.bedrooms && beds !== null && x.bedrooms !== beds ? 8 * Math.abs(x.bedrooms - beds) : 0) + (type && x.type && x.type !== type ? 20 : 0) - (x.sameStreet ? 5 : 0);
+  };
+  const why = (x) => {
+    const bits = [], ago = monthsAgo(x.date);
+    if (x.sameStreet) bits.push("on your street");
+    else if (x.miles !== null && x.miles !== undefined && x.miles !== "") bits.push(Number(x.miles) < 0.1 ? "under 0.1 miles away" : Number(x.miles).toFixed(1) + " miles away");
+    if (x.sqft && sqft) { const dp = Math.round((x.sqft / sqft - 1) * 100); bits.push(Math.abs(dp) < 5 ? "about the same size" : Math.abs(dp) + "% " + (dp > 0 ? "bigger" : "smaller")); }
+    if (x.bedrooms && beds !== null && x.bedrooms === beds) bits.push("same bedrooms");
+    if (ago !== null) bits.push("sold " + (ago < 1 ? "this month" : ago + " month" + (ago === 1 ? "" : "s") + " ago"));
+    return bits.join(", ");
+  };
+  const all = (r.comps || []).slice(0, 8).filter((x) => x && x.price > 0).map((x) => ({ x, sc: score(x) })).sort((a, b) => a.sc - b.sc);
+  const picks = [];
+  for (const o of all) { if (picks.length >= 3) break; if (!picks.length || o.sc <= all[0].sc + 15) picks.push({ sale: o.x, why: why(o.x) }); }
+  if (!picks.length) return null;
+  const ps = picks.map((p) => p.sale.psf || (p.sale.sqft ? Math.round(p.sale.price / p.sale.sqft) : 0)).filter((v) => v > 0);
+  const avg = ps.length ? ps.reduce((t, v) => t + v, 0) / ps.length : null;
+  return { picks, sale: picks[0].sale, why: picks[0].why, psf: avg ? Math.round(avg) : null, estimate: avg && sqft > 0 ? Math.round((avg * sqft) / 1000) * 1000 : null };
+}
+
+// Layout (5 Dec 2026, Vincent): Valuation Secrets' own report design. A teal cover with the three figures at a glance,
+// numbered sections (getting the most from it, the home, the local market, the three values with our recommendation
+// on Medium or Low confidence, the sales behind the figures, how we got them), plain help in each section.
 export function reportPdf(r) {
   const B = r.brand && r.brand.name ? r.brand : null;
   const C = rpPalette(B);
   const d = new RpDoc();
   const L = 40, R = 555, W = R - L;
   const made = rpDate(r.at, true);
-  const header = (first) => {
-    if (B) return brandHeader(first);
-    d.fill(0, 0, 595, first ? 92 : 46, C.deep);
-    d.fill(0, first ? 92 : 46, 595, 4, C.olive);
-    if (first) {
-      d.text("VALUATION SECRETS", L, 34, { font: "F2", size: 10, col: C.olive });
-      d.text("Instant Valuation report", L, 64, { font: "F2", size: 22, col: C.white });
-      d.text(made, R, 34, { size: 9.5, col: C.white, align: "right" });
-      d.text("Ref " + String(r.id || "").slice(0, 8).toUpperCase(), R, 64, { size: 9, col: "#C9D6DB", align: "right" });
-      d.y = 124;
-    } else {
-      d.text("VALUATION SECRETS", L, 28, { font: "F2", size: 9, col: C.olive });
-      d.text("Instant Valuation report · " + rpFit(rpTitle(r), "F1", 9, 300), R, 28, { size: 9, col: C.white, align: "right" });
-      d.y = 74;
-    }
-  };
-  // The Partner's own header: white band with their logo (or company name), their colour as the rule.
-  const brandHeader = (first) => {
-    const top = first ? 92 : 46;
-    d.fill(0, top, 595, 4, C.olive);
-    if (first) {
-      const lg = B.logo;
-      let drawn = false;
-      if (lg && lg.w > 0 && lg.h > 0) {
-        const sc = Math.min(200 / lg.w, 56 / lg.h);
-        drawn = d.image(lg.b64, L, 18 + (56 - lg.h * sc) / 2, lg.w * sc, lg.h * sc);
-      }
-      if (!drawn) d.text(rpFit(B.name, "F2", 18, 300), L, 54, { font: "F2", size: 18, col: C.deep });
-      d.text("Property valuation report", R, 40, { font: "F2", size: 16, col: C.deep, align: "right" });
-      d.text(made, R, 58, { size: 9.5, col: C.grey, align: "right" });
-      d.text("Ref " + String(r.id || "").slice(0, 8).toUpperCase(), R, 72, { size: 9, col: C.light, align: "right" });
-      d.y = 124;
-    } else {
+  const header = () => {
+    if (B) {
+      d.fill(0, 46, 595, 3, C.olive);
       d.text(rpFit(B.name, "F2", 9, 220), L, 28, { font: "F2", size: 9, col: C.deep });
-      d.text("Property valuation report · " + rpFit(rpTitle(r), "F1", 9, 280), R, 28, { size: 9, col: C.grey, align: "right" });
-      d.y = 74;
+      d.text(rpFit(rpTitle(r), "F1", 9, 300), R, 28, { size: 9, col: C.grey, align: "right" });
+    } else {
+      d.fill(0, 0, 595, 46, C.deep);
+      d.fill(0, 46, 595, 3, C.olive);
+      d.text("VALUATION SECRETS", L, 28, { font: "F2", size: 9, col: C.olive });
+      d.text(rpFit(rpTitle(r), "F1", 9, 320), R, 28, { size: 9, col: C.white, align: "right" });
     }
+    d.y = 76;
   };
-  const need = (h) => { if (d.y + h > 770) { d.page(); header(false); } };
-  const heading = (s) => { need(40); d.text(s, L, d.y + 12, { font: "F2", size: 13, col: C.deep }); d.line(L, d.y + 19, R, d.y + 19, C.line); d.y += 32; };
-
-  header(true);
-  // Property
-  d.y = d.para(r.address || r.postcode, L, d.y + 4, W, { font: "F2", size: 16, col: C.teal, lh: 20 });
-  if (r.address) { d.text(r.postcode, L, d.y + 2, { size: 11, col: C.grey }); d.y += 16; }
-  d.y += 8;
+  const newPage = () => { d.page(); header(); };
+  const need = (h) => { if (d.y + h > 770) newPage(); };
+  // Numbered section title: olive number, teal title, short olive rule over a thin full-width line.
+  let secN = 0;
+  const heading = (s) => {
+    need(48);
+    secN++;
+    d.text(String(secN).padStart(2, "0"), L, d.y + 16, { font: "F2", size: 17, col: C.olive });
+    d.text(s, L + 32, d.y + 16, { font: "F2", size: 15, col: C.deep });
+    d.line(L, d.y + 26, R, d.y + 26, C.line, 0.6);
+    d.fill(L, d.y + 25, 70, 2.5, C.olive);
+    d.y += 40;
+  };
+  const sub = (s) => { need(26); d.text(s, L, d.y + 11, { font: "F2", size: 10.5, col: C.teal }); d.y += 20; };
+  // Plain help for members (Vincent, 5 Dec 2026: "add an explanation for users ... so it's intuitive").
+  const tip = (s, label = "In plain English", strong) => {
+    const lines = rpWrap(s, "F1", 8.8, W - 32);
+    const h = 26 + lines.length * 12;
+    need(h + 10);
+    d.fill(L, d.y, W, h, strong ? "#F6F7E8" : C.tint);
+    if (strong) d.stroke(L, d.y, W, h, C.olive, 1.2);
+    d.fill(L, d.y, 4, h, strong ? C.olive : C.teal);
+    d.text(label, L + 16, d.y + 15, { font: "F2", size: 8.8, col: strong ? C.deep : C.teal });
+    lines.forEach((l, i) => d.text(l, L + 16, d.y + 29 + i * 12, { size: 8.8, col: C.ink }));
+    d.y += h + 12;
+  };
   const det = r.details || {};
-  const facts = [
-    ["Property type", RP_TYPE[det.property_type] || "-"], ["Floor area", det.internal_area ? det.internal_area.toLocaleString("en-GB") + " sq ft" : "-"],
-    ["Bedrooms", det.bedrooms ?? "-"], ["Bathrooms", det.bathrooms ?? "-"],
-    ["Built", RP_AGE[det.construction_date] || "-"], ["Condition today", RP_FINISH[det.finish_quality] || "-"],
-    ["Outdoor space", RP_OUTDOOR[det.outdoor_space] || "-"], ["Off-street parking", det.off_street_parking === undefined ? "-" : det.off_street_parking ? det.off_street_parking + (det.off_street_parking === 1 ? " space" : " spaces") : "None"],
-  ];
-  if (r.asking && r.asking.used) facts.push(["Asking price", rpMoney(r.asking.price) + (r.asking.source === "listing" ? " (on the market now)" : " (seller's price)")]);
-  const colW = W / 2;
-  facts.forEach((f, i) => {
-    const x = L + (i % 2) * colW, y = d.y + Math.floor(i / 2) * 17;
-    d.text(f[0], x, y + 10, { size: 9, col: C.grey });
-    d.text(rpFit(String(f[1]), "F2", 9.5, colW - 110), x + 100, y + 10, { font: "F2", size: 9.5, col: C.ink });
-  });
-  d.y += Math.ceil(facts.length / 2) * 17 + 14;
-
-  // The three values
-  heading("The three values");
+  const mk = r.market || null;
+  const dm = r.demand || null;
+  const pct = (x, signed) => (x === null || x === undefined || !isFinite(x) ? null : (signed && x > 0 ? "+" : "") + (Math.round(x * 1000) / 10).toFixed(1).replace(/\.0$/, "") + "%");
+  const typeName = (t, beds) => { const n = (RP_TYPE[avmType(t)] || RP_TYPE[t] || "home").toLowerCase().replace("flat or maisonette", "flat"); return beds ? `${beds} bedroom ${n}` : n.charAt(0).toUpperCase() + n.slice(1); };
+  const confCol = (c) => (c === "high" ? C.olive : c === "medium" ? "#C99A1E" : "#B5533C");
   const vals = [
     ["Value today", r.saleValue, r.confidence, "What the home is worth now, in its current condition."],
-    ["Refinance value (GDV)", r.refinanceValue, r.refinanceConfidence, "What it should be worth after a cosmetic refresh. The figure to use when planning a refinance."],
-    ["Resale value", r.resaleValue, r.resaleConfidence, "The realistic price once refreshed and back on the market, allowing for local trends and demand."],
+    ["Refinance value (GDV)", r.refinanceValue, r.refinanceConfidence, "Worth after a cosmetic refresh. The figure to plan a refinance on."],
+    ["Resale value", r.resaleValue, r.resaleConfidence, "The realistic price once refreshed and back on the market."],
   ].filter((v) => v[1] > 0);
-  const gap = 12, bw = (W - gap * (vals.length - 1)) / vals.length, bh = 112;
-  vals.forEach((v, i) => {
-    const x = L + i * (bw + gap), y = d.y;
-    d.fill(x, y, bw, bh, C.tint);
-    d.fill(x, y, bw, 4, C.olive);
-    d.text(v[0], x + 12, y + 22, { font: "F2", size: 9.5, col: C.teal });
-    d.text(rpMoney(v[1]), x + 12, y + 48, { font: "F2", size: 20, col: C.deep });
-    if (v[2]) {
-      const c = v[2] === "high" ? C.olive : v[2] === "medium" ? "#C99A1E" : "#B5533C";
-      d.fill(x + 12, y + 57, 7, 7, c);
-      d.text(RP_CONF[v[2]] || "", x + 24, y + 64, { font: "F2", size: 8.5, col: C.ink });
-    }
-    d.para(v[3], x + 12, y + 80, bw - 24, { size: 7.8, col: C.grey, lh: 10 });
-  });
-  d.y += bh + 12;
-  d.y = d.para("Use these figures in your deal unless you have stronger evidence, such as a recent sale of a similar refurbished home nearby. Your refinance value (GDV) is deliberately cautious: it is based on the lower end of what similar refreshed homes nearby have sold for.", L, d.y + 8, W, { size: 9, col: C.grey, lh: 12.5 }) + 14;
 
-  // How we got this figure (Vincent, 4 Dec 2026)
-  if (r.explain && r.explain.lines && r.explain.lines.length) {
-    heading(r.explain.title || "How we got this figure");
-    for (const t of r.explain.lines) {
-      const lines = rpWrap(t, "F1", 9, W - 14);
-      need(lines.length * 12.5 + 4);
-      d.fill(L + 2, d.y + 4, 4, 4, C.teal);
-      d.y = d.para(t, L + 14, d.y + 9, W - 14, { size: 9, lh: 12.5 }) + 4;
-    }
-    d.y += 10;
-  }
-
-  // Why this confidence (plain sentences from the model)
-  if (r.reasons && r.reasons.length) {
-    heading("Why this confidence");
-    for (const t of r.reasons) {
-      const lines = rpWrap(t, "F1", 9, W - 14);
-      need(lines.length * 12.5 + 4);
-      d.fill(L + 2, d.y + 4, 4, 4, C.olive);
-      d.y = d.para(t, L + 14, d.y + 9, W - 14, { size: 9, lh: 12.5 }) + 4;
-    }
-    d.y += 10;
-  }
-
-  // Comparable sales
-  heading("Comparable sales used");
-  d.y = d.para("Completed sales from HM Land Registry, matched to floor areas from energy certificates. The sales that count most are listed first: similar homes, nearby and recent. The condition band shows where each sale sits among local sales by price per sq ft. Click an address to see the home on Google Maps.", L, d.y, W, { size: 8.8, col: C.grey, lh: 12 }) + 8;
-  const cols = [
-    { t: "Address", w: 158 }, { t: "Floor area", w: 58, r: 1 }, { t: "£ per sq ft", w: 56, r: 1 }, { t: "Distance", w: 54, r: 1 },
-    { t: "Price", w: 64, r: 1 }, { t: "Sold", w: 50, l: 10 }, { t: "Condition band", w: 69, l: 4 },
-  ];
-  const tableHead = () => {
-    d.fill(L, d.y, W, 18, C.teal);
-    let x = L + 6;
-    for (const c of cols) { d.text(c.t, c.r ? x + c.w - 6 : x + (c.l || 0), d.y + 12.5, { font: "F2", size: 8, col: C.white, align: c.r ? "right" : "left" }); x += c.w; }
-    d.y += 18;
-  };
-  const comps = r.comps || [];
-  if (!comps.length) {
-    d.y = d.para("No comparable sales were kept with this valuation.", L, d.y + 10, W, { size: 9.5 }) + 6;
+  // ---- Cover: teal panel with the address, the three figures at a glance below.
+  d.fill(0, 0, 595, 440, C.deep);
+  d.fill(0, 440, 595, 6, C.olive);
+  if (B) {
+    d.fill(L - 10, 40, 250, 76, C.white);
+    let drawn = false;
+    if (B.logo && B.logo.w > 0 && B.logo.h > 0) { const sc = Math.min(220 / B.logo.w, 56 / B.logo.h); drawn = d.image(B.logo.b64, L, 50 + (56 - B.logo.h * sc) / 2, B.logo.w * sc, B.logo.h * sc); }
+    if (!drawn) d.text(rpFit(B.name, "F2", 16, 220), L, 84, { font: "F2", size: 16, col: C.deep });
   } else {
-    tableHead();
-    comps.forEach((c, i) => {
-      if (d.y + 17 > 770) { d.page(); header(false); tableHead(); }
-      if (i % 2) d.fill(L, d.y, W, 17, C.tint);
-      const cells = [
-        c.address || "Nearby sale", c.sqft ? Math.round(c.sqft).toLocaleString("en-GB") + " sq ft" : "-", c.psf ? rpMoney(c.psf) : "-",
-        c.miles === null || !isFinite(c.miles) ? "-" : (c.miles < 0.1 ? "<0.1" : c.miles.toFixed(1)) + " miles", rpMoney(c.price), rpDate(c.date), RP_BAND[c.band] || "-",
-      ];
-      let x = L + 6;
-      cells.forEach((v, j) => {
-        const c2 = cols[j];
-        const s = j === 0 ? rpFit(v, "F1", 8.3, c2.w - 8) : String(v);
-        d.text(s, c2.r ? x + c2.w - 6 : x + (c2.l || 0), d.y + 11.8, { size: 8.3, col: j === 0 && c.address ? C.teal : C.ink, align: c2.r ? "right" : "left" });
-        if (j === 0 && c.address) d.link(x - 4, d.y, c2.w, 17, rpMapUrl(c.address, r.postcode));
-        x += c2.w;
-      });
-      d.y += 17;
-    });
-    d.line(L, d.y, R, d.y, C.line);
-    d.y += 12;
+    d.text("VALUATION SECRETS", L, 70, { font: "F2", size: 12, col: C.olive });
   }
+  d.text(B ? "Property valuation" : "Instant Valuation", L, 210, { font: "F2", size: 34, col: C.white });
+  d.text("Property report", L, 240, { size: 18, col: "#C9D6DB" });
+  d.fill(L, 268, 48, 3, C.olive);
+  let cy = 304;
+  for (const l of rpWrap(r.address || r.postcode || "", "F2", 15, W).slice(0, 2)) { d.text(l, L, cy, { font: "F2", size: 15, col: C.white }); cy += 20; }
+  if (r.address) d.text(r.postcode || "", L, cy, { size: 13, col: C.white });
+  d.text("Prepared " + made + "   ·   Ref " + String(r.id || "").slice(0, 8).toUpperCase(), L, 405, { size: 9.5, col: "#C9D6DB" });
+  d.text("At a glance", L, 490, { font: "F2", size: 13, col: C.deep });
+  if (vals.length) {
+    const cw = W / vals.length;
+    vals.forEach((v, i) => {
+      const x = L + i * cw;
+      if (i) d.line(x, 506, x, 590, C.line, 0.8);
+      const px = x + (i ? 16 : 0);
+      d.text(v[0], px, 520, { size: 9.5, col: C.grey });
+      d.text(rpMoney(v[1]), px, 548, { font: "F2", size: 22, col: C.deep });
+      if (v[2]) { d.fill(px, 559, 7, 7, confCol(v[2])); d.text(RP_CONF[v[2]] || "", px + 11, 566, { font: "F2", size: 8.5, col: C.ink }); }
+    });
+  }
+  const facts0 = [RP_TYPE[det.property_type], det.internal_area ? Math.round(det.internal_area).toLocaleString("en-GB") + " sq ft" : null, det.bedrooms ? det.bedrooms + " bedrooms" : null, RP_AGE[det.construction_date] ? "Built " + RP_AGE[det.construction_date].toLowerCase() : null].filter(Boolean);
+  d.line(L, 608, R, 608, C.line, 0.8);
+  d.text(rpFit(facts0.join("   ·   "), "F1", 10, W), L, 628, { size: 10, col: C.grey });
+  if (r.rent && r.rent.monthly) d.text(rpFit(`Monthly rent ${rpMoney(r.rent.monthly)}` + (r.rent.refreshedMonthly ? `, ${rpMoney(r.rent.refreshedMonthly)} after a refresh` : "") + (r.rent.yieldToday ? `   ·   Gross yield ${r.rent.yieldToday}%` : ""), "F2", 10, W), L, 646, { font: "F2", size: 10, col: C.teal });
+  d.para("Inside: how to use this report, the home, the local market, the three values with our recommendation, " + (r.rent && r.rent.monthly ? "rent and yield, " : "") + "and every sale behind the figures.", L, 672, W, { size: 9.5, col: C.ink, lh: 13 });
+  if (B) { const c = [B.phone, B.email, B.web].filter(Boolean).join(" · "); if (c) d.text(rpFit(c, "F1", 9, W), L, 790, { size: 9, col: C.grey }); }
+  else { d.text("valuationsecrets.co.uk", L, 790, { font: "F2", size: 9.5, col: C.teal }); d.text("Valuation Secrets is a trading name of Wealth Dragons UK Ltd.", L, 804, { size: 8, col: C.light }); }
+
+  // ---- Getting the most from this report
+  newPage();
+  heading("Getting the most from this report");
+  const steps = [
+    ["Check the details", "Make sure the details of the home are right. Floor area moves the figures most. If anything is wrong, press Improve this valuation on your result and value it again for free."],
+    ["Read the market", "See whether prices nearby are rising or slowing and how quickly homes are selling."],
+    ["Use the figures", "Value today helps you judge the asking price and your offer. The refinance value (GDV) is the figure to plan a refinance on. The resale value is the figure to plan a flip on. If confidence is Medium or Low, follow our recommendation under the figures."],
+    ["Compare the sales", "The sales behind the figures are your evidence. Find the two or three most like this home and compare their price per sq ft."],
+    ["Share it", "Send this report to a lender, broker, agent or seller to support your figures, or to challenge theirs, pointing to the closest sales."],
+  ];
+  steps.forEach((st, i) => {
+    const lines = rpWrap(st[1], "F1", 9, W - 150);
+    need(lines.length * 12.5 + 12);
+    d.fill(L, d.y, 20, 20, C.teal);
+    d.text(String(i + 1), L + 10, d.y + 14, { font: "F2", size: 10, col: C.white, align: "center" });
+    d.text(st[0], L + 30, d.y + 14, { font: "F2", size: 9.5, col: C.deep });
+    lines.forEach((l, k) => d.text(l, L + 140, d.y + 14 + k * 12.5, { size: 9, col: C.ink }));
+    d.y += Math.max(20, lines.length * 12.5 + 2) + 8;
+  });
+  d.y += 10;
+
+  // ---- The home: a two-column list of facts
+  heading("The home");
+  const facts = [
+    ["Address", rpTitle(r)], ["Property type", RP_TYPE[det.property_type] || "-"], ["Floor area", det.internal_area ? Math.round(det.internal_area).toLocaleString("en-GB") + " sq ft" : "-"],
+    ["Bedrooms", det.bedrooms ?? "-"], ["Bathrooms", det.bathrooms ?? "-"], ["Reception rooms", r.receptions ?? "-"],
+    ["Built", RP_AGE[det.construction_date] || "Not known"], ["Condition today", RP_FINISH[det.finish_quality] || "-"], ["Tenure", r.tenure ? r.tenure.charAt(0).toUpperCase() + r.tenure.slice(1) : "-"],
+    ["Outdoor space", RP_OUTDOOR[det.outdoor_space] || "-"], ["Parking", det.off_street_parking === undefined ? "-" : det.off_street_parking ? det.off_street_parking + (det.off_street_parking === 1 ? " space" : " spaces") : "None"],
+  ];
+  if (r.asking && r.asking.used) facts.push(["Asking price", rpMoney(r.asking.price) + (r.asking.source === "listing" ? " (on the market)" : " (seller's price)")]);
+  const rowsN = Math.ceil(facts.length / 2), colW = (W - 16) / 2;
+  facts.forEach((f, i) => {
+    const col = i < rowsN ? 0 : 1, row = col ? i - rowsN : i;
+    const x = L + col * (colW + 16), y = d.y + row * 21;
+    if (row % 2 === 0) d.fill(x, y, colW, 21, C.tint);
+    d.text(f[0], x + 8, y + 14, { size: 9, col: C.grey });
+    d.text(rpFit(String(f[1]), "F2", 9.3, colW - 110), x + colW - 8, y + 14, { font: "F2", size: 9.3, col: C.deep, align: "right" });
+  });
+  d.y += rowsN * 21 + 12;
+  tip("The figures are built on these details. Floor area matters most, then property type, bedrooms and condition. If any are wrong, the figures will be too, so correct them and value the home again.");
+
+  // ---- Local market
+  const area = mk && mk.district ? mk.district : String(r.postcode || "").split(" ")[0];
+  const stats = [];
+  if (mk && mk.change12m !== null && mk.change12m !== undefined) stats.push([pct(mk.change12m, true), `Change in average prices across ${area} in the past year`]);
+  if (mk && mk.change5y !== null && mk.change5y !== undefined) stats.push([pct(mk.change5y, true), `Change in average prices across ${area} in the past 5 years`]);
+  if (mk && mk.sales12m > 0) stats.push([String(mk.sales12m), `Similar homes sold close by in the past year` + (mk.median12m ? ` (middle price ${rpMoney(mk.median12m)})` : "")]);
+  if (dm && dm.listings >= 3 && dm.daysOnMarket > 0) stats.push([Math.round(dm.daysOnMarket) + " days", `Typical listing time for the ${dm.listings} similar homes for sale close by`]);
+  if (dm && dm.listings >= 3 && dm.underOffer !== null) stats.push([pct(dm.underOffer), "Of those homes already under offer or sold subject to contract"]);
+  if (dm && dm.listings >= 3 && dm.reducedShare !== null) stats.push([pct(dm.reducedShare), "Of those homes reduced in price" + (dm.typicalCutPct > 0 ? ` (a typical cut of ${dm.typicalCutPct}%)` : "")]);
+  newPage();
+  heading("The local market");
+  tip("This shows how the market around this home is behaving. Rising prices, quick sales and plenty of homes under offer point to a strong market, so a resale is likely to go quickly at a good price. Price cuts and long listings point to a slower market: allow more time to sell and keep your resale price cautious.");
+  if (stats.length) {
+    const sw = (W - 16) / 2;
+    const rowsS = Math.ceil(stats.length / 2);
+    stats.forEach((st, i) => {
+      const x = L + (i % 2) * (sw + 16), y = d.y + Math.floor(i / 2) * 56;
+      d.fill(x, y, 4, 40, C.olive);
+      d.text(st[0], x + 14, y + 17, { font: "F2", size: 16, col: C.deep });
+      d.para(st[1], x + 14, y + 31, sw - 20, { size: 8.3, col: C.grey, lh: 10 });
+    });
+    d.y += rowsS * 56 + 4;
+  }
+  // Price trend chart: this home's estimated value over the years (following the area trend) and the yearly
+  // middle price of similar homes sold close by (Land Registry).
+  const pts = (mk && mk.areaPoints) || [];
+  const yearOf = (l) => { const m = /(19|20)\d{2}/.exec(String(l)); return m ? Number(m[0]) : null; };
+  const series = [];
+  if (pts.length >= 2 && r.saleValue > 0) {
+    const last = pts[pts.length - 1].value;
+    series.push({ name: "This home (our estimate, moved in line with the local trend)", col: C.teal, pts: pts.map((p) => ({ x: yearOf(p.label), y: Math.round(r.saleValue * p.value / last) })).filter((p) => p.x) });
+  }
+  const plural = { flat: "flats", terraced_house: "terraced houses", "semi-detached_house": "semi-detached houses", detached_house: "detached houses" }[det.property_type] || "homes";
+  const ty = ((mk && mk.typeYears) || []).filter((t) => t.median > 0);
+  if (ty.length >= 2) series.push({ name: `Similar ${plural} sold close by (middle price each year)`, col: C.olive, pts: ty.map((t) => ({ x: t.year, y: t.median })) });
+  else if (pts.length >= 2) series.push({ name: `Average price across ${area}`, col: C.olive, pts: pts.map((p) => ({ x: yearOf(p.label), y: p.value })).filter((p) => p.x) });
+  if (series.length && series.some((s) => s.pts.length >= 2)) {
+    sub("Prices over the years");
+    need(200);
+    const cyy = d.y, ch = 180;
+    const px = L + 56, pw = W - 66, py = cyy + 8, ph = ch - 70;
+    const xs = series.flatMap((s) => s.pts.map((p) => p.x)), ys = series.flatMap((s) => s.pts.map((p) => p.y));
+    const x0 = Math.min(...xs), x1 = Math.max(...xs);
+    let y0 = Math.min(...ys), y1 = Math.max(...ys);
+    const pad = Math.max((y1 - y0) * 0.12, y1 * 0.03); y0 -= pad; y1 += pad;
+    const raw = (y1 - y0) / 4, mag = Math.pow(10, Math.floor(Math.log10(raw))), step = [1, 2, 2.5, 5, 10].map((k) => k * mag).find((k) => k >= raw);
+    y0 = Math.floor(y0 / step) * step; y1 = Math.ceil(y1 / step) * step;
+    const X = (x) => px + (x1 === x0 ? pw / 2 : ((x - x0) / (x1 - x0)) * pw), Y = (y) => py + ph - ((y - y0) / (y1 - y0)) * ph;
+    d.fill(px, py, pw, ph, "#F7F9FA");
+    for (let v = y0; v <= y1 + 1; v += step) {
+      d.line(px, Y(v), px + pw, Y(v), C.line, 0.5);
+      d.text(v >= 1e6 ? "£" + (v / 1e6).toFixed(2).replace(/0$/, "") + "m" : "£" + Math.round(v / 1000) + "k", px - 6, Y(v) + 3, { size: 7.5, col: C.grey, align: "right" });
+    }
+    d.line(px, py + ph, px + pw, py + ph, C.grey, 0.8);
+    for (let x = x0; x <= x1; x++) d.text(String(x), X(x), py + ph + 13, { size: 7.5, col: C.grey, align: "center" });
+    for (const s of series) {
+      for (let i = 1; i < s.pts.length; i++) d.line(X(s.pts[i - 1].x), Y(s.pts[i - 1].y), X(s.pts[i].x), Y(s.pts[i].y), s.col, 2);
+      for (const p of s.pts) { d.fill(X(p.x) - 3, Y(p.y) - 3, 6, 6, C.white); d.fill(X(p.x) - 2, Y(p.y) - 2, 4, 4, s.col); }
+    }
+    let ly = py + ph + 30;
+    for (const s of series) { d.fill(px, ly - 5, 14, 2.5, s.col); d.text(rpFit(s.name, "F1", 8.5, pw - 24), px + 20, ly - 1.5, { size: 8.5, col: C.ink }); ly += 13; }
+    d.y = cyy + ch;
+    d.y = d.para(`Average prices across ${area} come from monthly market data. Middle prices of similar homes come from completed HM Land Registry sales` + (mk && mk.sizeMatched ? " of the same type and a similar size." : " of the same type."), L, d.y + 2, W, { size: 8.3, col: C.grey, lh: 11 }) + 10;
+  }
+
+  // ---- The three values
+  newPage();
+  heading("The three values");
+  tip("Value today: compare it with the asking price to judge your offer. Refinance value (GDV): the figure to plan your refinance on; it is filled in for you in the Deal Stacker. Resale value: the realistic sale price after a refresh, to plan a flip on. The confidence under each figure shows how much evidence supports it.");
+  if (vals.length) {
+    const gap = 10, bw = (W - gap * (vals.length - 1)) / vals.length, bh = 120;
+    vals.forEach((v, i) => {
+      const x = L + i * (bw + gap), y = d.y;
+      d.fill(x, y, bw, 24, C.deep);
+      d.text(v[0], x + 12, y + 16, { font: "F2", size: 9.5, col: C.white });
+      d.fill(x, y + 24, bw, bh - 24, C.tint);
+      d.fill(x, y + bh - 3, bw, 3, C.olive);
+      d.text(rpMoney(v[1]), x + 12, y + 56, { font: "F2", size: 22, col: C.deep });
+      if (v[2]) { d.fill(x + 12, y + 65, 7, 7, confCol(v[2])); d.text(RP_CONF[v[2]] || "", x + 23, y + 72, { font: "F2", size: 8.5, col: C.ink }); }
+      d.para(v[3], x + 12, y + 90, bw - 24, { size: 7.9, col: C.grey, lh: 10 });
+    });
+    d.y += bh + 12;
+  }
+  const ls = mk && mk.lastSale;
+  const more = [
+    ["Last sale of this home", ls ? rpMoney(ls.price) + " (" + rpDate(ls.date) + ")" : "None on record"],
+    ["Value today per sq ft", r.saleValue > 0 && det.internal_area > 0 ? rpMoney(r.saleValue / det.internal_area) : "-"],
+  ];
+  if (r.asking && r.asking.used) more.push(["Asking price", rpMoney(r.asking.price)]);
+  else if (ls && r.saleValue > 0) more.push(["Change since last sale", pct(r.saleValue / ls.price - 1, true) || "-"]);
+  {
+    const cw = W / more.length, y = d.y;
+    d.stroke(L, y, W, 40, C.line, 0.8);
+    more.forEach((m, i) => {
+      const x = L + i * cw;
+      if (i) d.line(x, y + 6, x, y + 34, C.line, 0.8);
+      d.text(m[0], x + 12, y + 15, { size: 8.3, col: C.grey });
+      d.text(rpFit(m[1], "F2", 11, cw - 20), x + 12, y + 31, { font: "F2", size: 11, col: C.deep });
+    });
+    d.y += 52;
+  }
+  d.y = d.para("Use these figures in your deal unless you have stronger evidence, such as a recent sale of a similar refurbished home nearby. Your refinance value (GDV) is deliberately cautious: it is based on the lower end of what similar refreshed homes nearby have sold for.", L, d.y, W, { size: 9, col: C.grey, lh: 12.5 }) + 12;
+  // Medium or Low confidence: point the member to the closest match (Vincent, 5 Dec 2026), same pick as the result card.
+  const recSale = rpRecommend(r);
+  if (recSale) {
+    const conf = r.confidence === "low" ? "Low" : "Medium", n = recSale.picks.length;
+    const est = recSale.estimate;
+    const gapPct = est && r.saleValue > 0 ? Math.round((est / r.saleValue - 1) * 100) : null;
+    const list = recSale.picks.map((p, i) => `${i === 0 ? "Best match" : "Recommended"}: ${p.sale.address || "a nearby sale"} (${p.why}), sold for ${rpMoney(p.sale.price)}` + (p.sale.psf ? ` at ${rpMoney(p.sale.psf)} per sq ft` : "") + ".");
+    const txt = `Our confidence in value today is ${conf}, because ${r.confidence === "low" ? "the evidence nearby is thin or mixed" : "there are fewer similar sales, or their prices vary more"}. So before you rely on it, check it against ${n === 1 ? "the sale most like your home" : `the ${n} sales most like your home`}. ` + list.join(" ") +
+      (est ? ` The ${n === 1 ? "recommended sale points" : n + " recommended sales point"} to about ${rpMoney(est)} for your home (${rpMoney(recSale.psf)} per sq ft as sold, times your ${Math.round(det.internal_area).toLocaleString("en-GB")} sq ft)` + (gapPct !== null ? (Math.abs(gapPct) <= 5 ? `, close to our figure, which supports it.` : `, ${Math.abs(gapPct)}% ${gapPct > 0 ? "above" : "below"} our figure.`) : ".") : "") +
+      ` What we recommend: look at ${n === 1 ? "this sale" : "these sales"} first (marked in the list of sales). If ${n === 1 ? "it is" : "they are"} close to our figure, use our figures with confidence. If well apart, ask why: condition, size, position or when ${n === 1 ? "it" : "they"} sold. Then add photos of the home or correct the floor area and value it again, as this firms up the figure.`;
+    tip(txt, "Our recommendation", true);
+  }
+
+  // ---- Rent and yield (5 Dec 2026, AVM_RENT): monthly rent now and after a refresh, gross yields, nearby asking rents.
+  const rt = r.rent && r.rent.monthly ? r.rent : null;
+  if (rt) {
+    need(260);
+    heading("Rent and yield");
+    tip("The monthly rent is what this home should let for on a standard tenancy. Use the rent after a refresh with the refinance value (GDV) when you plan a buy, refresh and refinance; a lender will look at this rent. Gross yield is a year's rent divided by the value, before any costs. Check the asking rents below: the closest similar homes are the best guide.");
+    const tiles = [
+      ["Monthly rent today", rpMoney(rt.monthly), rt.yieldToday ? `Gross yield ${rt.yieldToday}% on value today` : ""],
+      rt.refreshedMonthly ? ["Monthly rent after a refresh", rpMoney(rt.refreshedMonthly), rt.yieldRefinance ? `Gross yield ${rt.yieldRefinance}% on the refinance value` : ""]
+        : ["Gross yield on refinance value", rt.yieldRefinance ? rt.yieldRefinance + "%" : "-", "A year's rent divided by the refinance value (GDV)."],
+    ];
+    const gap = 10, bw = (W - gap) / 2, bh = 96;
+    tiles.forEach((v, i) => {
+      const x = L + i * (bw + gap), y = d.y;
+      d.fill(x, y, bw, 24, C.deep);
+      d.text(v[0], x + 12, y + 16, { font: "F2", size: 9.5, col: C.white });
+      d.fill(x, y + 24, bw, bh - 24, C.tint);
+      d.fill(x, y + bh - 3, bw, 3, C.olive);
+      d.text(v[1], x + 12, y + 54, { font: "F2", size: 22, col: C.deep });
+      if (i === 0 && rt.confidence) { d.fill(x + 150, y + 47, 7, 7, confCol(rt.confidence)); d.text(RP_CONF[rt.confidence] || "", x + 161, y + 54, { font: "F2", size: 8.5, col: C.ink }); }
+      d.para(v[2], x + 12, y + 74, bw - 24, { size: 8.2, col: C.grey, lh: 10 });
+    });
+    d.y += bh + 12;
+    const how = rt.explain && rt.explain.length ? rt.explain : rt.reasons || [];
+    if (how.length) {
+      sub("How we got these figures");
+      for (const t of how) { const lines = rpWrap(t, "F1", 8.9, W - 14); need(lines.length * 12 + 6); d.fill(L, d.y + 4, 3, 3, C.olive); lines.forEach((l, k) => d.text(l, L + 12, d.y + 9 + k * 12, { size: 8.9, col: C.ink })); d.y += lines.length * 12 + 5; }
+      d.y += 8;
+    }
+    const ls2 = rt.listings || [];
+    if (ls2.length) {
+      sub("Similar homes to rent nearby");
+      d.y = d.para("Asking rents on the market now, closest first. Asking rents can sit a little above the rent finally agreed.", L, d.y + 6, W, { size: 8.6, col: C.grey, lh: 11.5 }) + 6;
+      ls2.forEach((c, i) => {
+        need(24);
+        const y = d.y;
+        if (i % 2 === 0) d.fill(L, y, W, 22, C.tint);
+        d.text(rpFit(c.address || "Nearby home", "F2", 8.8, 225), L + 10, y + 14, { font: "F2", size: 8.8, col: C.teal });
+        const bits = [c.beds !== null && c.beds !== undefined ? (c.beds ? c.beds + " bed" : "Studio") : null, c.type ? (RP_TYPE[c.type] || "").replace("Flat or maisonette", "Flat") : null, c.miles !== null && c.miles !== undefined ? c.miles + " mi" : null, c.let ? "Let agreed" : null].filter(Boolean).join(" · ");
+        d.text(rpFit(bits, "F1", 8.3, 200), L + 245, y + 14, { size: 8.3, col: C.grey });
+        d.text(rpMoney(c.monthly) + " pcm", R - 10, y + 14, { font: "F2", size: 9.2, col: C.deep, align: "right" });
+        d.y += 22;
+      });
+      d.y += 6;
+      d.y = d.para("Rent estimate and asking rents from local rental data. Rents are an automated estimate, not a letting agent's valuation.", L, d.y, W, { size: 8, col: C.light, lh: 10.5 }) + 12;
+    }
+  }
+
+  // ---- The sales behind the figures: one row per sale
+  need(230);
+  heading("The sales behind the figures");
+  tip("Pick the two or three sales most like this home: on the same street or closest, a similar size, and sold in the last 12 to 18 months. Compare price per sq ft rather than price, as it allows for size. The condition band shows whether a sale was a home needing work, a refreshed home or a high-end one: refreshed sales are the best check on your refinance value (GDV), and sales needing work on what to pay today.");
+  d.y = d.para("Completed sales from HM Land Registry, matched to floor areas from energy certificates, listed with the sales that count most first." + (recSale ? (recSale.picks.length === 1 ? " The sale we recommend you check comes first." : ` The ${recSale.picks.length} sales we recommend you check come first, best match at the top.`) : "") + " Click an address to see it on Google Maps.", L, d.y, W, { size: 8.8, col: C.grey, lh: 12 }) + 8;
+  const recList = recSale ? recSale.picks.map((p) => p.sale) : [];
+  const comps = [...recList, ...(r.comps || []).filter((c) => !recList.includes(c))];
+  if (!comps.length) d.y = d.para("No comparable sales were kept with this valuation.", L, d.y + 6, W, { size: 9.5 }) + 6;
+  const rh = 38;
+  comps.forEach((c, i) => {
+    need(rh + 2);
+    const y = d.y, recRank = recList.indexOf(c), isRec = recRank >= 0;
+    if (isRec) d.fill(L, y, W, rh, "#F6F7E8"); else if (i % 2 === 0) d.fill(L, y, W, rh, C.tint);
+    if (isRec) d.stroke(L, y, W, rh, C.olive, 1.2);
+    d.fill(L, y, 3, rh, isRec || c.sameStreet ? C.olive : C.teal);
+    const tags = [isRec ? (recRank === 0 ? "BEST MATCH" : "RECOMMENDED") : null, c.sameStreet ? "SAME STREET" : null].filter(Boolean);
+    const tagW = tags.reduce((t, s) => t + rpWidth(s, "F2", 6.8) + 14, 0);
+    const name = rpFit(c.address || "Nearby sale", "F2", 9.3, 330 - tagW);
+    d.text(name, L + 12, y + 15, { font: "F2", size: 9.3, col: C.teal });
+    if (c.address) d.link(L + 8, y + 3, 330, 16, rpMapUrl(c.address, r.postcode));
+    let tx = L + 12 + rpWidth(rpAnsi(name), "F2", 9.3) + 8;
+    for (const t of tags) { const w = rpWidth(t, "F2", 6.8) + 8; d.fill(tx, y + 6.5, w, 11, t === "RECOMMENDED" || t === "BEST MATCH" ? C.olive : C.teal); d.text(t, tx + 4, y + 14.5, { font: "F2", size: 6.8, col: C.white }); tx += w + 6; }
+    const facts = [
+      c.miles === null || !isFinite(c.miles) ? null : (c.miles < 0.1 ? "under 0.1" : c.miles.toFixed(2).replace(/0$/, "")) + " miles",
+      c.type ? typeName(c.type, c.bedrooms) : null,
+      c.sqft ? Math.round(c.sqft).toLocaleString("en-GB") + " sq ft" : null,
+      "sold " + rpDate(c.date),
+      RP_BAND[c.band] ? RP_BAND[c.band].toLowerCase() + " band" : null,
+    ].filter(Boolean).join("  ·  ");
+    d.text(rpFit(facts, "F1", 8.2, 360), L + 12, y + 29, { size: 8.2, col: C.grey });
+    d.text(rpMoney(c.price), R - 10, y + 16, { font: "F2", size: 11.5, col: C.deep, align: "right" });
+    if (c.psf) d.text(rpMoney(c.psf) + " per sq ft", R - 10, y + 29, { size: 8.2, col: C.grey, align: "right" });
+    d.y += rh + 2;
+  });
+  d.y += 6;
   const b = r.psfQuartiles;
   if (b && b[0] > 0 && b[1] > 0) {
     need(30);
-    d.y = d.para(`Condition bands from ${r.sales || "the"} similar sales nearby: needs work under ${rpMoney(b[0])} per sq ft, refreshed ${rpMoney(b[0])} to ${rpMoney(b[1])}, high-end over ${rpMoney(b[1])}.`, L, d.y + 4, W, { size: 8.8, col: C.grey, lh: 12 }) + 10;
+    d.y = d.para(`Condition bands from ${r.sales || "the"} similar sales close by: needs work under ${rpMoney(b[0])} per sq ft, refreshed ${rpMoney(b[0])} to ${rpMoney(b[1])}, high-end over ${rpMoney(b[1])}.`, L, d.y + 2, W, { size: 8.5, col: C.grey, lh: 11.5 }) + 12;
   }
 
-  // Method
-  heading("How we worked it out");
+  // ---- How we got the figures
+  const bullets = (title, list, col) => {
+    heading(title);
+    for (const t of list) {
+      const lines = rpWrap(t, "F1", 9, W - 14);
+      need(lines.length * 12.5 + 4);
+      d.fill(L + 2, d.y + 4, 4, 4, col);
+      d.y = d.para(t, L + 14, d.y + 9, W - 14, { size: 9, lh: 12.5 }) + 4;
+    }
+    d.y += 10;
+  };
+  if (r.issues && r.issues.items && r.issues.items.length) {
+    const ri = r.issues;
+    bullets("Cost to put right: " + rpMoney(ri.costToPutRight), [
+      ...ri.items.map((x) => x.why),
+      ...(ri.leaseCost > 0 ? [`Lease extension: about ${rpMoney(ri.leaseCost)} plus fees.`] : []),
+      ...(ri.notes || []),
+      ri.disclaimer,
+    ].filter(Boolean), C.olive);
+  }
+  if (r.explain && r.explain.lines && r.explain.lines.length) bullets(r.explain.title || "How we got these figures", r.explain.lines, C.teal);
+  if (r.reasons && r.reasons.length) bullets("Why this confidence", r.reasons, C.olive);
+  heading("Our method");
   const method = [
     ["Sold prices", "Real completed sales from HM Land Registry, matched to floor areas from energy certificates. Similar homes nearby and recent sales count most, and the home's own last sale is brought up to date."],
-    ["Condition", "We group local sales into needs work, refreshed and high-end. The condition chosen for this home, or read from its listing screenshots, sets where it sits today."],
+    ["Condition", "We group local sales into needs work, refreshed and high-end. The condition chosen for this home, or read from its photos, sets where it sits today."],
     ["Asking price", "If the home is on the market, its asking price is taken into account, or the seller's asking price when one was entered. It guides the figure but never replaces the sales evidence."],
     ["The market", "Local price trends, time on the market, the share of homes under offer and recent price cuts shape the resale value."],
+    ...(r.rent && r.rent.monthly ? [["Rent", "A rent model built on local rental data, run on this home's details, gives the rent today, and the rent after a refresh when the home needs work. We check it against similar homes to rent nearby to set its confidence. Gross yield is a year's rent divided by the value, before costs."]] : []),
+    ["Confidence", "High: plenty of recent sales of similar homes nearby that agree closely. Medium: fewer similar sales, or their prices vary more. Low: limited or mixed evidence, so look closely at the sales in this report."],
   ];
   for (const [t, s] of method) {
     const lines = rpWrap(s, "F1", 9, W - 100);
@@ -7688,27 +9208,25 @@ export function reportPdf(r) {
     d.text(t, L, d.y + 9, { font: "F2", size: 9, col: C.teal });
     d.y = d.para(s, L + 100, d.y + 9, W - 100, { size: 9, lh: 12.5 }) + 6;
   }
-  heading("What the confidence levels mean");
-  const conf = [
-    ["High", "Plenty of recent sales of similar homes nearby, and they agree closely."],
-    ["Medium", "Fewer similar sales, or their prices vary more."],
-    ["Low", "Limited or mixed evidence, for example few similar homes, an unusual floor area, or sources that disagree. Look closely at the comparable sales in this report."],
-  ];
-  for (const [t, s] of conf) {
-    need(30);
-    d.text(t, L, d.y + 9, { font: "F2", size: 9, col: C.teal });
-    d.y = d.para(s, L + 100, d.y + 9, W - 100, { size: 9, lh: 12.5 }) + 6;
+  d.y += 8;
+  if (!B) {
+    need(90);
+    sub("About Valuation Secrets");
+    d.y = d.para("Valuation Secrets helps UK property investors value deals quickly and with confidence. Instant Valuation gives three values from one search: what a home is worth today, what it should be worth after a cosmetic refresh (the refinance value, or GDV) and the realistic resale price. Every figure is built from real completed sales, energy certificate floor areas and live market data, and comes with the evidence behind it, so you can use this report to support, or challenge, a valuation.", L, d.y, W, { size: 9, lh: 12.5 }) + 10;
   }
+  need(50);
+  d.y = d.para("Important: the figures in this report are automated estimates for general information, worked out from sales and market data on the date shown. Nobody has inspected the home or its legal title, and the data may contain gaps or errors. It is not a RICS valuation.", L, d.y + 4, W, { size: 8, col: C.grey, lh: 11 }) + 6;
 
-  // Footer on every page
+  // Footer on every page but the cover
   const n = d.pages.length;
   d.pages.forEach((ops, i) => {
+    if (i === 0) return;
     d.ops = ops;
     d.line(L, 790, R, 790, C.line);
     d.text("Automated estimate, not a RICS valuation. Based on sales and market data available on " + made + ".", L, 804, { size: 7.8, col: C.grey });
-    const by = B ? rpFit("Prepared by " + [B.name, B.phone, B.email, B.web].filter(Boolean).join(" · "), "F1", 7.8, W - 70)
+    const foot = B ? rpFit("Prepared by " + [B.name, B.phone, B.email, B.web].filter(Boolean).join(" · "), "F1", 7.8, W - 70)
       : "Valuation Secrets is a trading name of Wealth Dragons UK Ltd. valuationsecrets.co.uk";
-    d.text(by, L, 816, { size: 7.8, col: C.light });
+    d.text(foot, L, 816, { size: 7.8, col: C.light });
     d.text(`Page ${i + 1} of ${n}`, R, 816, { size: 7.8, col: C.light, align: "right" });
   });
   return d.bytes();

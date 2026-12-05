@@ -223,6 +223,7 @@ details > summary:focus-visible { outline: none; box-shadow: var(--focus); }
     <button data-tab="promos">Promo codes</button>
     <button data-tab="pap">PAP members</button>
     <button data-tab="enquiries">Enterprise</button>
+    <button data-tab="valreports">Valuation reports</button>
     <button data-tab="content">Site content</button>
     <button data-tab="admins">Admin users</button>
   </nav>
@@ -276,6 +277,7 @@ details > summary:focus-visible { outline: none; box-shadow: var(--focus); }
   <section id="promos" class="hide"></section>
   <section id="pap" class="hide"></section>
   <section id="enquiries" class="hide"></section>
+  <section id="valreports" class="hide"></section>
   <section id="content" class="hide"></section>
   <section id="admins" class="hide"></section>
 </main>
@@ -304,11 +306,12 @@ document.querySelectorAll('#login input[type=password]').forEach(function(inp){
     plans: "Plans, prices and monthly allowances, with paying members over time.",
     promos: "Codes that give members extra valuations each month.",
     pap: "Franchise licence holders on the free Partner plan until their licence ends.",
+    valreports: "Lender and surveyor valuation reports members have uploaded for free valuations, and how our figures compare.",
     enquiries: "Enterprise enquiries from the plans section. Each one is also saved in GHL with the tag vs-enterprise-enquiry.",
     content: "The announcement banner and quick valuation text members see on their dashboard.",
     admins: "People who can sign in to this admin dashboard."
   };
-  var TABS = ["overview", "members", "valuations", "plans", "promos", "pap", "enquiries", "content", "admins"];
+  var TABS = ["overview", "members", "valuations", "plans", "promos", "pap", "enquiries", "valreports", "content", "admins"];
   var cache = {};
   var STATUSES = ["active", "trialing", "past_due", "paused", "cancelled"];
   var PLAN_NAMES = { trial: "Free trial", starter: "Starter", pro: "Pro", investor: "Investor", partner: "Partner" };
@@ -384,7 +387,7 @@ document.querySelectorAll('#login input[type=password]').forEach(function(inp){
     if (cache[tab] && !force) return;
     cache[tab] = true;
     loading(sec);
-    var p = tab === "overview" ? loadOverview(sec) : tab === "members" ? loadMembers(sec) : tab === "valuations" ? loadValuations(sec) : tab === "content" ? loadContent(sec) : tab === "admins" ? loadAdmins(sec) : tab === "promos" ? loadPromos(sec) : tab === "pap" ? loadPap(sec) : tab === "enquiries" ? loadEnquiries(sec) : loadPlans(sec);
+    var p = tab === "overview" ? loadOverview(sec) : tab === "members" ? loadMembers(sec) : tab === "valuations" ? loadValuations(sec) : tab === "content" ? loadContent(sec) : tab === "admins" ? loadAdmins(sec) : tab === "promos" ? loadPromos(sec) : tab === "pap" ? loadPap(sec) : tab === "enquiries" ? loadEnquiries(sec) : tab === "valreports" ? loadValreports(sec) : loadPlans(sec);
     p.then(stamp).catch(function (e) { cache[tab] = false; failed(sec, e); });
   }
 
@@ -1017,6 +1020,58 @@ document.querySelectorAll('#login input[type=password]').forEach(function(inp){
     });
   }
 
+
+  // ---------- Valuation reports members uploaded (5 Dec 2026) ----------
+  var VR_STATUS = { approved: ["on", "Rewarded"], pending: ["trial", "To review"], rejected: ["off", "Turned down"], revoked: ["off", "Taken back"], duplicate: ["", "Already rewarded"], no_reward: ["", "Over monthly limit"] };
+  var VR_DOC = { lender_valuation: "Lender valuation", rics_survey: "RICS survey", mortgage_offer: "Mortgage offer", other: "Other" };
+  function pct(x) { return x == null ? "" : (x > 0 ? "+" : "") + (x * 100).toFixed(1) + "%"; }
+  function loadValreports(sec) {
+    return api("/admin/valreports").then(function (d) {
+      sec.textContent = "";
+      var bm = d.benchmark || {};
+      sec.appendChild(el("div", { cls: "tiles" }, [
+        el("div", { cls: "tile" }, [el("div", { cls: "n", text: String((d.reports || []).length) }), el("div", { cls: "l", text: "Reports uploaded" })]),
+        el("div", { cls: "tile" }, [el("div", { cls: "n", text: String((d.reports || []).filter(function (r) { return r.status === "pending"; }).length) }), el("div", { cls: "l", text: "Waiting for review" })]),
+        el("div", { cls: "tile" }, [el("div", { cls: "n", text: bm.n ? pct(bm.medianAbs).replace("+", "") : "-" }), el("div", { cls: "l", text: "Our typical gap to the valuer" })]),
+        el("div", { cls: "tile" }, [el("div", { cls: "n", text: bm.n ? pct(bm.medianBias) : "-" }), el("div", { cls: "l", text: "Ours above (+) or below the valuer" })]),
+        el("div", { cls: "tile" }, [el("div", { cls: "n", text: bm.within10 == null ? "-" : Math.round(bm.within10 * 100) + "%" }), el("div", { cls: "l", text: "Within 10% of the valuer" })]),
+      ]));
+      var r0 = d.rules || {};
+      sec.appendChild(el("p", { cls: "muted", text: (d.on ? "Uploads are switched on. " : "Uploads are switched off for members. ") + "Rewards: " + r0.full + " valuations for a full report, " + r0.figure + " for a figure only, up to " + r0.cap + " a month. " + (r0.auto ? "Paid automatically when every check passes." : "Every report waits for review.") }));
+      var rows = (d.reports || []).map(function (r) {
+        var rd = r.read || {}, st = VR_STATUS[r.status] || ["", r.status];
+        var msg = el("div", { cls: "msg" });
+        function decide(action) {
+          var reason = action === "approve" ? "" : (prompt("Reason the member will see (optional)") || "");
+          api("/admin/valreports/decide", { rid: r.rid, action: action, reason: reason }).then(function () { delete cache.valreports; load("valreports", true); }).catch(function (e) { msg.className = "msg err"; msg.textContent = e.message; });
+        }
+        var files = (r.files || []).map(function (f) {
+          return el("a", { href: "#", text: f.name, onclick: function (ev) {
+            ev.preventDefault();
+            fetch("/admin/valreports/file?rid=" + r.rid + "&n=" + f.n, { headers: { Authorization: "Bearer " + key } }).then(function (x) { if (!x.ok) throw new Error("This file has been deleted."); return x.blob(); })
+              .then(function (b) { window.open(URL.createObjectURL(b), "_blank"); }).catch(function (e) { msg.className = "msg err"; msg.textContent = e.message; });
+          } });
+        });
+        var acts = [];
+        if (r.status === "pending" || r.status === "rejected") acts.push(el("button", { cls: "btn", text: "Approve", onclick: function () { decide("approve"); } }));
+        if (r.status === "pending") acts.push(el("button", { cls: "btn alt", text: "Turn down", onclick: function () { decide("reject"); } }));
+        if (r.status === "approved") acts.push(el("button", { cls: "btn alt", text: "Take back", onclick: function () { decide("revoke"); } }));
+        var fails = (r.checks || []).filter(function (c) { return !c.ok; }).map(function (c) { return el("div", { cls: "muted", text: c.why }); });
+        return el("tr", null, [
+          td(when(r.at), "when"),
+          td(el("div", null, [el("div", { text: r.address || "" }), el("div", { cls: "muted", text: (r.postcode || "") + " · " + r.member })])),
+          td(el("div", null, [el("div", { text: VR_DOC[rd.documentType] || "" }), el("div", { cls: "muted", text: [rd.valuerFirm, rd.lender, rd.valuationDate].filter(Boolean).join(" · ") }), el("div", { cls: "muted", text: (rd.comparables || []).length + " comparables" })])),
+          td(gbp(rd.marketValue), "num"), td(gbp(r.ours && r.ours.saleValue), "num"), td(pct(r.gap), "num"),
+          td(el("div", null, [el("span", { cls: "pill " + st[0], text: st[1] }), r.reward ? el("div", { cls: "muted", text: r.reward + " valuations" }) : null].concat(fails))),
+          td(el("div", null, files.map(function (a) { return el("div", null, [a]); }))),
+          td(el("div", null, [el("div", { cls: "actions", style: "margin-top:0" }, acts), msg])),
+        ]);
+      });
+      sec.appendChild(el("div", { cls: "card" }, [el("h2", { text: "Uploaded reports" }),
+        table(["When", "Home", "Report", "Valuer's figure", "Ours", "Gap", "Status", "Files", ""], rows, { empty: "No reports uploaded yet.", num: [3, 4, 5] }),
+        el("p", { cls: "muted", text: "Files are deleted 30 days after review; the figures and property details are kept, without names." })]));
+    });
+  }
   // ---------- PAP members (franchise licence: Partner plan free until the licence end date) ----------
   function loadEnquiries(sec) {
     return api("/admin/enquiries").then(function (d) {
