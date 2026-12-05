@@ -1,0 +1,21 @@
+<!-- VS add-on "How it works" links (live 5 Dec 2026; rail link restyled 16:15). Append at the very end of the Home custom code AND the Welcome page custom code.
+     Adds a "How Instant Valuation works" link: 1) Welcome/front page footer (next to Terms and Privacy), 2) member area side rail (next to Terms),
+     3) on the valuation result card, in the "How we got this figure" box heading. Change HOW_URL if the page lives elsewhere. -->
+<style id="vs-howlinks">
+.vs-howlink{font-size:13px;font-weight:600;color:#074F6E;text-decoration:underline;margin-left:10px;white-space:nowrap}
+</style>
+<script>
+(function(){if(window.__vsHowLinks)return;window.__vsHowLinks=1;
+var HOW_URL='/how-it-works',TXT='How Instant Valuation works';
+function mk(t,plain){var a=document.createElement('a');a.className=plain?'':'vs-howlink';a.setAttribute('data-vshow','1');a.href=HOW_URL;a.textContent=t||TXT;return a}
+function run(){
+  var nav=document.querySelector('.vsfp-foot nav');
+  if(nav&&!nav.querySelector('[data-vshow]'))nav.insertBefore(mk(0,1),nav.firstChild);
+  var terms=[].slice.call(document.querySelectorAll('.rail a')).filter(function(a){return /Terms/.test(a.textContent)})[0];
+  if(terms&&!terms.parentNode.querySelector('[data-vshow]')){var r=mk('How it works',1);r.style.cssText='color:inherit;text-decoration:none';terms.parentNode.insertBefore(r,terms);terms.parentNode.insertBefore(document.createTextNode(' \u00b7 '),terms)}
+  var h=document.querySelector('#ivExplain h4');
+  if(h&&!h.querySelector('.vs-howlink')){var c=mk('How it works');c.target='_blank';c.rel='noopener';h.appendChild(c)}
+}
+run();new MutationObserver(function(){clearTimeout(run.t);run.t=setTimeout(run,150)}).observe(document.documentElement,{childList:true,subtree:true});
+})();
+</script>

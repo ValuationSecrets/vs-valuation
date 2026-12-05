@@ -1,0 +1,35 @@
+<!-- VS add-on: readable logo slogan in the member side menu (marker __vsLogoTag, 5 Dec 2026).
+     The logo image has "PROPERTY INTELLIGENCE" baked in at about 4px high in the side menu. On wide screens this
+     clears the tiny slogan from the image and shows it as real text under the logo. Phones keep the logo as it is. -->
+<style id="vs-logotag">
+.vs-logotag{display:block;margin:-5px 0 0;padding-left:2px;font:700 11px/1.2 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;letter-spacing:.2em;color:#fff;text-transform:uppercase;white-space:nowrap}
+.rail .brand.vs-logotag-on{flex-direction:column!important;align-items:flex-start!important}
+@media (max-width:900px){.vs-logotag{display:none}}
+</style>
+<script>
+(function(){if(window.__vsLogoTag)return;window.__vsLogoTag=1;
+var MQ=window.matchMedia('(min-width:901px)');
+function clean(img,cb){
+  if(img.__vsClean)return cb(img.__vsClean);
+  try{var c=document.createElement('canvas'),w=img.naturalWidth,h=img.naturalHeight;if(w!==480||h!==141)return cb(null);
+    c.width=w;c.height=h;var x=c.getContext('2d');x.drawImage(img,0,0);x.clearRect(168,118,312,23);
+    img.__vsOrig=img.src;img.__vsClean=c.toDataURL('image/png');cb(img.__vsClean)}catch(e){cb(null)}
+}
+function run(){
+  var img=document.querySelector('.rail .brand .brand-logo');if(!img)return;
+  if(!img.complete||!img.naturalWidth){img.addEventListener('load',run,{once:true});return}
+  var b=img.parentNode,t=b.querySelector('.vs-logotag');
+  if(MQ.matches){
+    if(img.__vsOrig&&img.src===img.__vsClean&&t)return;
+    clean(img,function(u){
+      if(!u)return;img.src=u;
+      if(!t){t=document.createElement('span');t.className='vs-logotag';t.textContent='Property Intelligence';img.insertAdjacentElement('afterend',t)}
+      b.classList.add('vs-logotag-on');
+    });
+  }else if(img.__vsOrig&&img.src!==img.__vsOrig){img.src=img.__vsOrig;b.classList.remove('vs-logotag-on')}
+}
+if(MQ.addEventListener)MQ.addEventListener('change',run);
+if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',run);else run();
+new MutationObserver(function(){clearTimeout(run.t);run.t=setTimeout(run,200)}).observe(document.documentElement,{childList:true,subtree:true});
+})();
+</script>
