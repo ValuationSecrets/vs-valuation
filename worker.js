@@ -7642,6 +7642,17 @@ export function reportPdf(r) {
     d.stroke(x, y, w, h, C.line, 0.6);
     if (accent) d.fill(x, y, w, 3, accent);
   };
+  // Plain help for members (Vincent, 5 Dec 2026: "add an explanation for users ... so it's intuitive").
+  const tip = (s, label = "How to use this") => {
+    const lines = rpWrap(s, "F1", 8.8, W - 30);
+    const h = 26 + lines.length * 12;
+    need(h + 10);
+    d.fill(L, d.y, W, h, C.tint);
+    d.fill(L, d.y, 3, h, C.olive);
+    d.text(label, L + 14, d.y + 15, { font: "F2", size: 8.8, col: C.teal });
+    lines.forEach((l, i) => d.text(l, L + 14, d.y + 29 + i * 12, { size: 8.8, col: C.ink }));
+    d.y += h + 12;
+  };
   const det = r.details || {};
   const mk = r.market || null;
   const dm = r.demand || null;
@@ -7677,6 +7688,24 @@ export function reportPdf(r) {
 
   // ---- Page 2: property summary and market insights
   newPage();
+  heading("How to use this report");
+  const steps = [
+    ["Check the details", "Make sure the property summary is right. Floor area moves the figures most. If anything is wrong, press Improve this valuation on your result and value it again for free."],
+    ["Read the market", "Market insights show whether prices nearby are rising or slowing and how quickly homes are selling."],
+    ["Compare the sales", "Recent sales near you are the evidence behind the figures. Find the two or three most like this home and compare their price per sq ft."],
+    ["Use the figures", "Value today helps you judge the asking price and your offer. The refinance value (GDV) is the figure to plan a refinance on. The resale value is the figure to plan a flip on."],
+    ["Share it", "Send this report to a lender, broker, agent or seller to support your figures, or to challenge theirs, pointing to the closest sales."],
+  ];
+  steps.forEach((st, i) => {
+    const lines = rpWrap(st[1], "F1", 9, W - 150);
+    need(lines.length * 12.5 + 10);
+    d.fill(L, d.y, 18, 18, C.olive);
+    d.text(String(i + 1), L + 9, d.y + 12.5, { font: "F2", size: 9.5, col: C.white, align: "center" });
+    d.text(st[0], L + 28, d.y + 12.5, { font: "F2", size: 9.5, col: C.deep });
+    lines.forEach((l, k) => d.text(l, L + 140, d.y + 12.5 + k * 12.5, { size: 9, col: C.ink }));
+    d.y += Math.max(18, lines.length * 12.5) + 8;
+  });
+  d.y += 10;
   heading("Your property summary");
   d.y = d.para("This report gives an up-to-date view of the value of this home and its local market, for " + rpTitle(r) + ".", L, d.y + 2, W, { size: 10, col: C.ink, lh: 14 }) + 10;
   const facts = [
@@ -7694,6 +7723,7 @@ export function reportPdf(r) {
   d.y += Math.ceil(facts.length / 3) * 54 + 2;
   if (r.asking && r.asking.used) { d.text("Asking price: " + rpMoney(r.asking.price) + (r.asking.source === "listing" ? " (on the market now)" : " (seller's price)"), L, d.y + 8, { size: 9.5, col: C.grey }); d.y += 18; }
   d.y += 8;
+  tip("These are the details the figures are based on. Floor area matters most, then property type, bedrooms and condition. If any are wrong, the figures will be too, so correct them and value the home again.");
 
   // Market insights
   const area = mk && mk.district ? mk.district : String(r.postcode || "").split(" ")[0];
@@ -7715,7 +7745,9 @@ export function reportPdf(r) {
     });
     d.y += 74;
   };
+  newPage();
   heading("Market insights");
+  tip("This shows how the market around this home is behaving. Rising prices, a short time on the market and plenty of homes under offer point to a strong market, so a resale is likely to go quickly at a good price. Price cuts and long listings point to a slower market: allow more time to sell and keep your resale price cautious.");
   statRow(stats.slice(0, 3));
   statRow(stats.slice(3, 6));
 
@@ -7763,6 +7795,7 @@ export function reportPdf(r) {
   const comps = r.comps || [];
   newPage();
   heading("Recent sales near you");
+  tip("Pick the two or three sales most like this home: on the same street or closest, a similar size, and sold in the last 12 to 18 months. Compare price per sq ft rather than price, as it allows for size. The condition band shows whether a sale was a home needing work, a refreshed home or a high-end one: refreshed sales are the best check on your refinance value (GDV), and sales needing work on what to pay today.");
   d.y = d.para("Completed sales from HM Land Registry, matched to floor areas from energy certificates. The sales that count most are listed first: similar homes, nearby and recent. Click an address to see the home on Google Maps.", L, d.y, W, { size: 8.8, col: C.grey, lh: 12 }) + 10;
   if (!comps.length) d.y = d.para("No comparable sales were kept with this valuation.", L, d.y + 6, W, { size: 9.5 }) + 6;
   const cw2 = (W - 14) / 2, chh = 86;
@@ -7799,6 +7832,7 @@ export function reportPdf(r) {
   // ---- Your valuation (tiles)
   need(260);
   heading("Your valuation");
+  tip("Value today: compare it with the asking price to judge your offer. Refinance value (GDV): the figure to plan your refinance on; it is filled in for you in the Deal Stacker. Resale value: the realistic sale price after a refresh, to plan a flip on. The confidence under each figure shows how much evidence supports it: with Low confidence, lean on the closest sales in this report.");
   const vals = [
     ["Value today", r.saleValue, r.confidence, "What the home is worth now, in its current condition."],
     ["Refinance value (GDV)", r.refinanceValue, r.refinanceConfidence, "Worth after a cosmetic refresh. The figure to plan a refinance on."],
