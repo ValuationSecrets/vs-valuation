@@ -993,7 +993,7 @@ document.querySelectorAll('#login input[type=password]').forEach(function(inp){
         var who = el("details", null, [el("summary", { text: p.members.length + " member" + (p.members.length === 1 ? "" : "s") }),
           el("div", { style: "font-size:13px;margin-top:6px" }, p.members.map(function (m) { return el("div", { text: (m.name ? m.name + ", " : "") + m.email + (m.plan ? " (" + m.plan + ")" : " (free)") }); }))]);
         var state = !p.active ? "Paused" : p.live ? "On" : "Ended";
-        return el("tr", null, [td(el("b", { text: p.code })), td(p.label || ""), td(String(p.pd || 0)), td(String(p.xray || 0)),
+        return el("tr", null, [td(el("b", { text: p.code })), td(p.label || ""), td(p.level ? (PLAN_NAMES[p.level] || p.level) + " plan" : "Own plan"), td(String(p.pd || 0)), td(String(p.xray || 0)),
           td(p.until ? new Date(p.until + "T00:00:00Z").toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric", timeZone: "UTC" }) : "No end date"),
           td((p.n || 0) + (p.max ? " of " + p.max : "")), td(who), td(state), td(el("div", { cls: "bar", style: "margin:0" }, [toggle]))]);
       });
@@ -1003,8 +1003,9 @@ document.querySelectorAll('#login input[type=password]').forEach(function(inp){
       var xr = el("input", { type: "number", min: "0", max: "50", placeholder: "X-Rays a month", style: "width:160px" });
       var until = el("input", { type: "date", title: "Last day the code works (optional)" });
       var max = el("input", { type: "number", min: "0", placeholder: "Max members (optional)", style: "width:190px" });
+      var lvl = el("select", { title: "Members on a plan get this plan's allowances and features, still paying their own price. Free sign-ups with the code are refused." }, [["", "Extra allowance only"], ["pro", "Lift to Pro"], ["investor", "Lift to Investor"], ["partner", "Lift to Partner"]].map(function (o) { return el("option", { value: o[0], text: o[1] }); }));
       var add = el("button", { cls: "btn olive", text: "Save code" });
-      add.addEventListener("click", function () { save({ code: code.value, label: label.value, pd: pd.value, xray: xr.value, until: until.value, max: max.value, active: true }); });
+      add.addEventListener("click", function () { save({ code: code.value, label: label.value, pd: pd.value, xray: xr.value, level: lvl.value, until: until.value, max: max.value, active: true }); });
       var em = el("input", { type: "email", placeholder: "Member's email", style: "min-width:240px" }), ac = el("input", { placeholder: "Code (blank to remove)", maxlength: "30" });
       var apply = el("button", { cls: "btn", text: "Apply to member" }), amsg = el("div", { cls: "msg" });
       apply.addEventListener("click", function () {
@@ -1013,9 +1014,9 @@ document.querySelectorAll('#login input[type=password]').forEach(function(inp){
           .catch(function (e) { amsg.className = "msg err"; amsg.textContent = e.message; });
       });
       sec.appendChild(el("div", { cls: "card" }, [el("h2", { text: "Promo codes" }),
-        el("p", { cls: "muted", text: "A code gives members extra valuations (and Equity X-Rays) every month, on top of their plan, for as long as the code is on. Free members get the extra on top of their 2 a month. Someone new can join with a code at valuationsecrets.co.uk/#promo (they get a free account and an email to set their password); a member can add a code from Choose your plan on the site." }),
-        el("div", { cls: "bar" }, [code, label, pd, xr]), el("div", { cls: "bar" }, [el("span", { cls: "muted", text: "Ends (optional)" }), until, max, add]), msg,
-        table(["Code", "For", "Valuations a month", "X-Rays a month", "Ends", "Used by", "Members", "Status", ""], rows, { empty: "No promo codes yet.", num: [2, 3, 5] })]));
+        el("p", { cls: "muted", text: "A code gives members extra valuations (and Equity X-Rays) every month, on top of their plan, for as long as the code is on. A code that lifts to a plan (for example Partner) gives members on any plan, or its trial, everything in that plan while they keep paying their own price; it never makes free accounts. Free members get the extra on top of their 2 a month. Someone new can join with a code at valuationsecrets.co.uk/#promo (they get a free account and an email to set their password); a member can add a code from Choose your plan on the site." }),
+        el("div", { cls: "bar" }, [code, label, lvl, pd, xr]), el("div", { cls: "bar" }, [el("span", { cls: "muted", text: "Ends (optional)" }), until, max, add]), msg,
+        table(["Code", "For", "Gives", "Valuations a month", "X-Rays a month", "Ends", "Used by", "Members", "Status", ""], rows, { empty: "No promo codes yet.", num: [3, 4, 6] })]));
       sec.appendChild(el("div", { cls: "card" }, [el("h3", { text: "Add or remove a code for an existing member" }), el("div", { cls: "bar" }, [em, ac, apply]), amsg]));
     });
   }
