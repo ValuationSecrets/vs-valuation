@@ -222,6 +222,8 @@ details > summary:focus-visible { outline: none; box-shadow: var(--focus); }
     <button data-tab="plans">Plans</button>
     <button data-tab="promos">Promo codes</button>
     <button data-tab="pap">PAP members</button>
+    <button data-tab="enquiries">Enterprise</button>
+    <button data-tab="valreports">Valuation reports</button>
     <button data-tab="content">Site content</button>
     <button data-tab="admins">Admin users</button>
   </nav>
@@ -274,6 +276,8 @@ details > summary:focus-visible { outline: none; box-shadow: var(--focus); }
   <section id="plans" class="hide"></section>
   <section id="promos" class="hide"></section>
   <section id="pap" class="hide"></section>
+  <section id="enquiries" class="hide"></section>
+  <section id="valreports" class="hide"></section>
   <section id="content" class="hide"></section>
   <section id="admins" class="hide"></section>
 </main>
@@ -302,10 +306,12 @@ document.querySelectorAll('#login input[type=password]').forEach(function(inp){
     plans: "Plans, prices and monthly allowances, with paying members over time.",
     promos: "Codes that give members extra valuations each month.",
     pap: "Franchise licence holders on the free Partner plan until their licence ends.",
+    valreports: "Lender and surveyor valuation reports members have uploaded for free valuations, and how our figures compare.",
+    enquiries: "Enterprise enquiries from the plans section. Each one is also saved in GHL with the tag vs-enterprise-enquiry.",
     content: "The announcement banner and quick valuation text members see on their dashboard.",
     admins: "People who can sign in to this admin dashboard."
   };
-  var TABS = ["overview", "members", "valuations", "plans", "promos", "pap", "content", "admins"];
+  var TABS = ["overview", "members", "valuations", "plans", "promos", "pap", "enquiries", "valreports", "content", "admins"];
   var cache = {};
   var STATUSES = ["active", "trialing", "past_due", "paused", "cancelled"];
   var PLAN_NAMES = { trial: "Free trial", starter: "Starter", pro: "Pro", investor: "Investor", partner: "Partner" };
@@ -381,7 +387,7 @@ document.querySelectorAll('#login input[type=password]').forEach(function(inp){
     if (cache[tab] && !force) return;
     cache[tab] = true;
     loading(sec);
-    var p = tab === "overview" ? loadOverview(sec) : tab === "members" ? loadMembers(sec) : tab === "valuations" ? loadValuations(sec) : tab === "content" ? loadContent(sec) : tab === "admins" ? loadAdmins(sec) : tab === "promos" ? loadPromos(sec) : tab === "pap" ? loadPap(sec) : loadPlans(sec);
+    var p = tab === "overview" ? loadOverview(sec) : tab === "members" ? loadMembers(sec) : tab === "valuations" ? loadValuations(sec) : tab === "content" ? loadContent(sec) : tab === "admins" ? loadAdmins(sec) : tab === "promos" ? loadPromos(sec) : tab === "pap" ? loadPap(sec) : tab === "enquiries" ? loadEnquiries(sec) : tab === "valreports" ? loadValreports(sec) : loadPlans(sec);
     p.then(stamp).catch(function (e) { cache[tab] = false; failed(sec, e); });
   }
 
@@ -537,17 +543,18 @@ document.querySelectorAll('#login input[type=password]').forEach(function(inp){
   function loadOverview(sec) {
     return api("/admin/overview").then(function (d) {
       sec.textContent = "";
-      var m = d.members, t = d.thisMonth;
+      var m = d.members, t = d.thisMonth, pr = d.photoReads;
       var monthName = new Date(d.month + "-01T00:00:00Z").toLocaleDateString("en-GB", { month: "long", year: "numeric", timeZone: "UTC" });
       function tile(n, l, key) { return el("div", { cls: "tile" + (key ? " key" : "") }, [el("div", { cls: "n", text: String(n) }), el("div", { cls: "l", text: l })]); }
       var T = {
         paying: [m.paying, "Paying members"], revenue: [gbp(d.revenue.monthly), "Estimated monthly revenue"], valuations: [t.valuations, "Instant Valuations in " + monthName],
         trial: [m.trialing, "On free trial"], newm: [m.newThisMonth, "New in " + monthName], off: [m.offThisMonth, "Cancelled or lapsed in " + monthName],
-        checks: [t.aiChecks, "HMO, commercial and renovation checks in " + monthName], cost: [gbp(t.aiCostGbp, 2), "AI check cost in " + monthName], xrays: [t.xrays, "Equity X-Ray requests in " + monthName]
+        checks: [t.aiChecks, "HMO, commercial and renovation checks in " + monthName], cost: [gbp(t.aiCostGbp, 2), "AI check cost in " + monthName], xrays: [t.xrays, "Equity X-Ray requests in " + monthName],
+        reads: [pr ? pr.day.total + " / " + pr.day.failed + " failed" : "-", "Photo reads in the last 24 hours" + (pr && pr.week.total ? " (7 days: " + pr.week.failed + " of " + pr.week.total + " failed, " + pr.week.failRate + "%)" : "")]
       };
       var KEY = ["paying", "revenue", "valuations"]; // the three headline figures
       sec.appendChild(el("div", { cls: "tiles keys" }, KEY.map(function (k) { return tile(T[k][0], T[k][1], true); })));
-      sec.appendChild(el("div", { cls: "tiles" }, ["trial", "newm", "off", "checks", "cost", "xrays"].filter(function (k) { return KEY.indexOf(k) < 0; }).map(function (k) { return tile(T[k][0], T[k][1]); })));
+      sec.appendChild(el("div", { cls: "tiles" }, ["trial", "newm", "off", "checks", "cost", "xrays", "reads"].filter(function (k) { return KEY.indexOf(k) < 0; }).map(function (k) { return tile(T[k][0], T[k][1]); })));
       sec.appendChild(trendsCard());
       var rows = Object.keys(m.byPlan).map(function (k) {
         var b = m.byPlan[k];
@@ -658,7 +665,8 @@ document.querySelectorAll('#login input[type=password]').forEach(function(inp){
           var a = m.allowances || { pd: 0, ai: 0 };
           return el("tr", { cls: "click", onclick: function () { openMember(m); } }, [
             td(el("div", null, [el("div", { text: m.name || "(no name)" }), el("div", { cls: "muted", text: m.email })])),
-            td(PLAN_NAMES[m.plan] || m.plan), td(el("span", null, [statusPill(m), m.test ? " " : null, m.test ? el("span", { cls: "pill test", text: "test" }) : null])),
+            m.seatOf ? td(el("div", null, [el("div", { text: "Team seat" }), el("div", { cls: "muted", text: "on " + (m.seatOfEmail || "another account") })]))
+              : td((PLAN_NAMES[m.plan] || m.plan) + (m.seats ? " + " + m.seats + (m.seats === 1 ? " seat" : " seats") : "")), td(el("span", null, [statusPill(m), m.test ? " " : null, m.test ? el("span", { cls: "pill test", text: "test" }) : null])),
             a.valuations ? td(usedVals(m) + " of " + a.pd, "num") : td(m.used.pd + " of " + a.pd, "num"), a.valuations ? td(String(m.used.ai), "num") : td(m.used.ai + " of " + a.ai, "num"),
             td(m.monthly ? gbp(m.monthly, 2) : "", "num"), td(day(m.joined)),
           ]);
@@ -726,7 +734,19 @@ document.querySelectorAll('#login input[type=password]').forEach(function(inp){
       el("div", { text: "This month" }), el("div", { text: m.used.pd + " Instant Valuations, " + m.used.ai + " HMO, commercial or renovation checks" }),
       el("div", { text: "Allowance" }), el("div", { text: m.allowances ? (m.allowances.valuations ? m.allowances.pd + " valuations (any tool) and " : m.allowances.pd + " valuations, " + m.allowances.ai + " AI checks, ") + m.allowances.xray + " X-Rays a month" : "None (not active)" }),
       el("div", { text: "Monthly value" }), el("div", { text: gbp(m.monthly, 2) }),
-    ]));
+    ].concat(m.brand ? [
+      el("div", { text: "Own branding" + (m.brand.on ? "" : " (off)") }),
+      el("div", null, [
+        m.brand.name, [m.brand.phone, m.brand.email, m.brand.web].filter(Boolean).length ? el("div", { cls: "muted", text: [m.brand.phone, m.brand.email, m.brand.web].filter(Boolean).join(" · ") }) : null,
+        el("div", { cls: "muted", text: "Colours " + m.brand.colour + (m.brand.accent && m.brand.accent !== m.brand.colour ? " and " + m.brand.accent : "") }),
+        m.brand.hasLogo ? el("a", { href: "#", text: "Download logo", onclick: function (ev) {
+          ev.preventDefault();
+          fetch("/admin/brand-logo?id=" + encodeURIComponent(m.id), { headers: { Authorization: "Bearer " + key } }).then(function (r) { if (!r.ok) throw new Error("No logo"); return r.blob(); }).then(function (b) {
+            var a = document.createElement("a"); a.href = URL.createObjectURL(b); a.download = "logo-" + m.id + ".jpg"; document.body.appendChild(a); a.click(); a.remove();
+          }).catch(function (e) { alert(e.message); });
+        } }) : el("div", { cls: "muted", text: "No logo uploaded" }),
+      ]),
+    ] : [])));
     kids.push(el("div", { cls: "grid2" }, [
       isNew ? field("GHL contact id", idIn) : null, field("Name", nameIn), field("Email", emailIn), field("Plan", planIn), field("Status", statusIn), field("Billing", billIn),
       el("div", null, [el("label", { text: "Test account" }), el("label", { style: "color:inherit" }, [testIn, " Leave out of numbers and revenue"])]),
@@ -783,7 +803,7 @@ document.querySelectorAll('#login input[type=password]').forEach(function(inp){
       }).concat(checks.map(function (c) {
         return { t: c.t, kind: TOOL_NAMES[c.tool] || c.tool, check: true, member: c.member || "", place: c.place, detail: c.detail, result: c.result, cost: c.cost && c.cost.gbp, confidence: c.confidence || "", test: !!c.test || !!testIds[c.member] };
       })).concat(xrays.map(function (x) {
-        return { t: x.t, kind: "Equity X-Ray request", member: x.member || "", place: [(x.property || {}).address, (x.property || {}).postcode].filter(Boolean).join(", ") || x.ref, detail: x.ref || "", result: "Request received", test: !!x.test || !!testIds[x.member] };
+        return { t: x.t, kind: "Equity X-Ray request", member: x.member || "", place: [(x.property || {}).address, (x.property || {}).postcode].filter(Boolean).join(", ") || x.ref, detail: x.ref || "", result: "Request received" + (x.brand && x.brand.name ? ". White-label: make it in " + x.brand.name + "'s branding (see the member's details)" : ""), test: !!x.test || !!testIds[x.member] };
       }));
 
       sec.textContent = "";
@@ -1000,7 +1020,75 @@ document.querySelectorAll('#login input[type=password]').forEach(function(inp){
     });
   }
 
+
+  // ---------- Valuation reports members uploaded (5 Dec 2026) ----------
+  var VR_STATUS = { approved: ["on", "Rewarded"], pending: ["trial", "To review"], rejected: ["off", "Turned down"], revoked: ["off", "Taken back"], duplicate: ["", "Already rewarded"], no_reward: ["", "Over monthly limit"] };
+  var VR_DOC = { lender_valuation: "Lender valuation", rics_survey: "RICS survey", mortgage_offer: "Mortgage offer", other: "Other" };
+  function pct(x) { return x == null ? "" : (x > 0 ? "+" : "") + (x * 100).toFixed(1) + "%"; }
+  function loadValreports(sec) {
+    return api("/admin/valreports").then(function (d) {
+      sec.textContent = "";
+      var bm = d.benchmark || {};
+      sec.appendChild(el("div", { cls: "tiles" }, [
+        el("div", { cls: "tile" }, [el("div", { cls: "n", text: String((d.reports || []).length) }), el("div", { cls: "l", text: "Reports uploaded" })]),
+        el("div", { cls: "tile" }, [el("div", { cls: "n", text: String((d.reports || []).filter(function (r) { return r.status === "pending"; }).length) }), el("div", { cls: "l", text: "Waiting for review" })]),
+        el("div", { cls: "tile" }, [el("div", { cls: "n", text: bm.n ? pct(bm.medianAbs).replace("+", "") : "-" }), el("div", { cls: "l", text: "Our typical gap to the valuer" })]),
+        el("div", { cls: "tile" }, [el("div", { cls: "n", text: bm.n ? pct(bm.medianBias) : "-" }), el("div", { cls: "l", text: "Ours above (+) or below the valuer" })]),
+        el("div", { cls: "tile" }, [el("div", { cls: "n", text: bm.within10 == null ? "-" : Math.round(bm.within10 * 100) + "%" }), el("div", { cls: "l", text: "Within 10% of the valuer" })]),
+      ]));
+      var r0 = d.rules || {};
+      sec.appendChild(el("p", { cls: "muted", text: (d.on ? "Uploads are switched on. " : "Uploads are switched off for members. ") + "Rewards: " + r0.full + " valuations for a full report, " + r0.figure + " for a figure only, up to " + r0.cap + " a month. " + (r0.auto ? "Paid automatically when every check passes." : "Every report waits for review.") }));
+      var rows = (d.reports || []).map(function (r) {
+        var rd = r.read || {}, st = VR_STATUS[r.status] || ["", r.status];
+        var msg = el("div", { cls: "msg" });
+        function decide(action) {
+          var reason = action === "approve" ? "" : (prompt("Reason the member will see (optional)") || "");
+          api("/admin/valreports/decide", { rid: r.rid, action: action, reason: reason }).then(function () { delete cache.valreports; load("valreports", true); }).catch(function (e) { msg.className = "msg err"; msg.textContent = e.message; });
+        }
+        var files = (r.files || []).map(function (f) {
+          return el("a", { href: "#", text: f.name, onclick: function (ev) {
+            ev.preventDefault();
+            fetch("/admin/valreports/file?rid=" + r.rid + "&n=" + f.n, { headers: { Authorization: "Bearer " + key } }).then(function (x) { if (!x.ok) throw new Error("This file has been deleted."); return x.blob(); })
+              .then(function (b) { window.open(URL.createObjectURL(b), "_blank"); }).catch(function (e) { msg.className = "msg err"; msg.textContent = e.message; });
+          } });
+        });
+        var acts = [];
+        if (r.status === "pending" || r.status === "rejected") acts.push(el("button", { cls: "btn", text: "Approve", onclick: function () { decide("approve"); } }));
+        if (r.status === "pending") acts.push(el("button", { cls: "btn alt", text: "Turn down", onclick: function () { decide("reject"); } }));
+        if (r.status === "approved") acts.push(el("button", { cls: "btn alt", text: "Take back", onclick: function () { decide("revoke"); } }));
+        var fails = (r.checks || []).filter(function (c) { return !c.ok; }).map(function (c) { return el("div", { cls: "muted", text: c.why }); });
+        return el("tr", null, [
+          td(when(r.at), "when"),
+          td(el("div", null, [el("div", { text: r.address || "" }), el("div", { cls: "muted", text: (r.postcode || "") + " · " + r.member })])),
+          td(el("div", null, [el("div", { text: VR_DOC[rd.documentType] || "" }), el("div", { cls: "muted", text: [rd.valuerFirm, rd.lender, rd.valuationDate].filter(Boolean).join(" · ") }), el("div", { cls: "muted", text: (rd.comparables || []).length + " comparables" })])),
+          td(gbp(rd.marketValue), "num"), td(gbp(r.ours && r.ours.saleValue), "num"), td(pct(r.gap), "num"),
+          td(el("div", null, [el("span", { cls: "pill " + st[0], text: st[1] }), r.reward ? el("div", { cls: "muted", text: r.reward + " valuations" }) : null].concat(fails))),
+          td(el("div", null, files.map(function (a) { return el("div", null, [a]); }))),
+          td(el("div", null, [el("div", { cls: "actions", style: "margin-top:0" }, acts), msg])),
+        ]);
+      });
+      sec.appendChild(el("div", { cls: "card" }, [el("h2", { text: "Uploaded reports" }),
+        table(["When", "Home", "Report", "Valuer's figure", "Ours", "Gap", "Status", "Files", ""], rows, { empty: "No reports uploaded yet.", num: [3, 4, 5] }),
+        el("p", { cls: "muted", text: "Files are deleted 30 days after review; the figures and property details are kept, without names." })]));
+    });
+  }
   // ---------- PAP members (franchise licence: Partner plan free until the licence end date) ----------
+  function loadEnquiries(sec) {
+    return api("/admin/enquiries").then(function (d) {
+      sec.textContent = "";
+      var rows = (d.enquiries || []).map(function (e) {
+        return el("tr", null, [
+          td(when(e.at), "when"),
+          td(el("div", null, [el("div", { text: e.name }), el("div", { cls: "muted" }, [el("a", { href: "mailto:" + e.email, text: e.email })]), e.phone ? el("div", { cls: "muted", text: e.phone }) : null])),
+          td(e.company || ""), td(e.size || ""), td(e.call ? "Yes" : "No"),
+          td(e.member ? (PLAN_NAMES[e.plan] || "Member") : "Visitor"),
+          td(el("div", { style: "white-space:pre-wrap;max-width:420px" , text: e.needs || "" })),
+        ]);
+      });
+      sec.appendChild(el("div", { cls: "card" }, [el("h2", { text: "Enterprise enquiries" }),
+        table(["When", "Who", "Company", "Team size", "Call", "Now", "What they need"], rows, { empty: "No enquiries yet." })]));
+    });
+  }
   function loadPap(sec) {
     return api("/admin/pap").then(function (d) {
       sec.textContent = "";

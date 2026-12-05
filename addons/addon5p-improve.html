@@ -1,0 +1,47 @@
+<style id="vs-iv5p">
+.iv-improve{font:inherit;font-size:14px;font-weight:600;border:0;border-radius:8px;padding:9px 14px;background:#074F6E;color:#fff;cursor:pointer;margin-top:10px}
+.iv-improve-note{font-size:12px;color:#4a6470;margin-top:4px}
+.iv-refine{margin:0 0 12px;padding:10px 12px;border:1px solid #d5dde1;border-left:4px solid #9FA725;border-radius:8px;background:#fbfcf4;font-size:14px;color:#1f3a45}
+.iv-refine b{color:#063F58}
+.iv-refine button{font:inherit;font-size:13px;background:none;border:0;color:#074F6E;text-decoration:underline;cursor:pointer;padding:0;margin-left:6px}
+</style>
+<script>
+/* VS add-on 5p (4 Dec 2026): "Improve this valuation" on Medium or Low results. Takes the member back one step to the
+   same details form (photos, floor plan, asking price and details kept), with the address locked, and values it again free
+   (the Worker checks it is the same postcode and address, within 24 hours, up to 3 times). */
+(function(){if(window.__vsIv5p)return;window.__vsIv5p=true;
+function el(i){return document.getElementById(i)}
+var SAVED=null,LAST=null,REFINE=null,LEFT=null,of=window.fetch;
+/* keep the details form when Value is pressed, so we can bring it back exactly as it was */
+document.addEventListener('submit',function(e){if(!e.target||e.target.id!=='pdForm')return;var box=el('vspdVal');if(box)SAVED=[].slice.call(box.childNodes)},true);
+window.fetch=function(u,o){
+  try{var s=String(u&&u.url||u);if(/\/pd\/value(\?|$)/.test(s)&&o&&String(o.method||'').toUpperCase()==='POST'){
+    if(REFINE){try{var b=JSON.parse(o.body||'{}');b.refineOf=REFINE;o=Object.assign({},o,{body:JSON.stringify(b)})}catch(e){}}
+    var p=of.call(this,u,o);
+    p.then(function(r){r.clone().json().then(function(d){if(d&&!d.error){LAST=d;REFINE=null;
+      if(d.refine&&typeof d.refine.left==='number')LEFT=d.refine.left;else if(!d.refine)LEFT=3;else if(d.refine.refused)LEFT=0;
+      setTimeout(addButton,450)}}).catch(function(){})});
+    return p}}catch(e){}
+  return of.apply(this,arguments)};
+function addButton(){
+  var f=el('ivFirm');if(!f){if(LAST&&!f&&(addButton.t=(addButton.t||0)+1)<20)setTimeout(addButton,250);return}addButton.t=0;
+  if(el('ivImprove')||!SAVED||!LAST||!LAST.valuationKey||LEFT===0)return;
+  var b=document.createElement('button');b.type='button';b.id='ivImprove';b.className='iv-improve';b.textContent='Improve this valuation (free)';b.onclick=improve;
+  var n=document.createElement('div');n.className='iv-improve-note';n.textContent='Go back to the details for this home, add photos, the floor plan or the asking price, or correct anything, and value it again. Free '+(LEFT===1?'once more':'up to '+LEFT+' times')+' within 24 hours. The address stays the same.';
+  f.appendChild(b);f.appendChild(n)}
+function improve(){
+  var box=el('vspdVal');if(!box||!SAVED)return;
+  REFINE=LAST.valuationKey;
+  box.innerHTML='';SAVED.forEach(function(x){box.appendChild(x)});
+  var a=el('pdAddr');if(a){a.readOnly=true;a.style.background='#f2f5f6'}
+  var h=el('pdHome');if(h)h.disabled=true;
+  var bk=el('pdBack');if(bk)bk.style.display='none';
+  var go=el('pdGo');if(go&&!go.__vs5n){go.disabled=false;go.textContent='Value again (free)'}
+  var form=el('pdForm');
+  if(form&&!el('ivRefine')){var r=document.createElement('div');r.id='ivRefine';r.className='iv-refine';
+    r.innerHTML='<b>Improving this valuation.</b> Add photos, the floor plan or the asking price, or correct the details, then press Value again. The address can\'t change here.<button type="button">Value a different home instead</button>';
+    r.querySelector('button').onclick=function(){REFINE=null;var bk2=el('pdBack');if(bk2){bk2.style.display='';bk2.click()}};
+    form.parentNode.insertBefore(r,form)}
+  box.scrollIntoView({block:'start',behavior:'smooth'})}
+})();
+</script>

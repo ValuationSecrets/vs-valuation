@@ -1,0 +1,149 @@
+<!-- VS add-on: Help assistant (marker __vsHelp). "Need help?" button on every view, signed in or not.
+     Chat answers from the Worker /support/chat; "Send to our team" posts /support/request (GHL note + tag, team replies by email). -->
+<style>
+#vshBtn{position:fixed;right:20px;bottom:20px;z-index:100000;display:flex;align-items:center;gap:8px;border:0;border-radius:999px;padding:12px 18px;background:#9FA725;color:#0B2530;font:700 15px/1 system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;box-shadow:0 6px 20px rgba(6,63,88,.28);cursor:pointer}
+#vshBtn:hover{background:#B1B93A}
+#vshBtn:focus-visible,#vshPanel button:focus-visible,#vshPanel textarea:focus-visible,#vshPanel input:focus-visible{outline:none;box-shadow:0 0 0 3px rgba(159,167,37,.55)}
+#vshBtn svg{width:18px;height:18px}
+#vshPanel{position:fixed;right:20px;bottom:20px;z-index:100001;width:380px;max-width:calc(100vw - 24px);height:560px;max-height:calc(100vh - 40px);display:none;flex-direction:column;background:#fff;border-radius:16px;overflow:hidden;box-shadow:0 20px 50px rgba(6,63,88,.35);font:15px/1.5 system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;color:#0B2530}
+#vshPanel.on{display:flex}
+.vsh-head{background:#063F58;color:#fff;padding:14px 16px;border-bottom:3px solid #9FA725;display:flex;align-items:center;gap:10px}
+.vsh-head b{font-size:16px;flex:1}
+.vsh-head small{display:block;font-weight:400;color:#C9DCE4;font-size:12.5px}
+.vsh-x{background:none;border:0;color:#fff;font-size:24px;line-height:1;cursor:pointer;padding:2px 6px;border-radius:8px}
+.vsh-x:hover{background:rgba(255,255,255,.12)}
+.vsh-log{flex:1;overflow-y:auto;padding:14px;background:#F2F7F9;display:flex;flex-direction:column;gap:10px}
+.vsh-m{max-width:88%;padding:10px 13px;border-radius:14px;white-space:normal;word-wrap:break-word;font-size:14.5px}
+.vsh-m p{margin:0 0 6px}.vsh-m p:last-child{margin:0}
+.vsh-m ul,.vsh-m ol{margin:4px 0 6px;padding-left:20px}
+.vsh-a{background:#fff;border:1px solid #D6E2E7;align-self:flex-start;border-bottom-left-radius:4px}
+.vsh-u{background:#074F6E;color:#fff;align-self:flex-end;border-bottom-right-radius:4px}
+.vsh-err{background:#FBE4E2;color:#8A1C14;align-self:flex-start}
+.vsh-chips{display:flex;flex-wrap:wrap;gap:6px}
+.vsh-chip{border:1.5px solid #074F6E;background:#fff;color:#074F6E;border-radius:999px;padding:6px 11px;font:600 13px system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;cursor:pointer}
+.vsh-chip:hover{background:#E3EEF2}
+.vsh-team{align-self:flex-start;border:0;border-radius:999px;padding:9px 16px;background:#074F6E;color:#fff;font:700 14px system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;cursor:pointer}
+.vsh-team:hover{background:#063F58}
+.vsh-dots{align-self:flex-start;color:#4D6470;font-size:13.5px}
+.vsh-foot{border-top:1px solid #D6E2E7;padding:10px 12px 8px;background:#fff}
+.vsh-row{display:flex;gap:8px;align-items:flex-end}
+.vsh-row textarea{flex:1;resize:none;border:1px solid #BFD0D7;border-radius:12px;padding:9px 11px;font:15px/1.4 system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;color:#0B2530;max-height:110px;min-height:42px;box-sizing:border-box}
+.vsh-send{border:0;border-radius:12px;background:#9FA725;color:#0B2530;font:700 14px system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;padding:0 14px;height:42px;cursor:pointer}
+.vsh-send:disabled{opacity:.55;cursor:default}
+.vsh-link{display:block;margin:7px auto 0;background:none;border:0;color:#074F6E;font:600 13px system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;text-decoration:underline;text-underline-offset:2px;cursor:pointer}
+.vsh-form{display:none;flex:1;overflow-y:auto;padding:16px;flex-direction:column;gap:4px}
+#vshPanel.form .vsh-form{display:flex}
+#vshPanel.form .vsh-log,#vshPanel.form .vsh-foot{display:none}
+.vsh-form h4{margin:0 0 4px;font-size:17px;color:#063F58}
+.vsh-form p{margin:0 0 8px;color:#4D6470;font-size:14px}
+.vsh-form label{font-size:13px;font-weight:600;color:#4D6470;margin-top:8px}
+.vsh-form input,.vsh-form textarea{border:1px solid #BFD0D7;border-radius:10px;padding:9px 11px;font:15px system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;color:#0B2530;box-sizing:border-box;width:100%}
+.vsh-form textarea{min-height:90px;resize:vertical}
+.vsh-form .vsh-team{margin-top:14px;align-self:stretch;padding:12px}
+.vsh-msg{font-size:14px;margin-top:10px}
+.vsh-msg.err{color:#B3261E}
+.vsh-msg.ok{color:#2F6B12;font-weight:600}
+@media (max-width:520px){#vshPanel{right:0;bottom:0;width:100vw;max-width:100vw;height:100%;max-height:100%;border-radius:0}#vshBtn{right:14px;bottom:14px;padding:11px 15px}}
+@media print{#vshBtn,#vshPanel{display:none!important}}
+</style>
+<script>
+(function(){
+  if(window.__vsHelp) return; window.__vsHelp=1;
+  var W='https://vs-valuation.still-bonus-0cfa.workers.dev';
+  var KEY='vsHelpChat';
+  function tok(){try{return (typeof window.vsTok==='function'&&window.vsTok())||localStorage.getItem('vsTok')||''}catch(e){return ''}}
+  function page(){var h=(location.hash||'').replace(/^#/,'').split(/[=&]/)[0];var on=document.querySelector('.nav a.on,.nav a.active,[data-v].on,[data-v].active');return (on&&on.getAttribute('data-v'))||h||(location.pathname.replace(/\//g,'')||'home')}
+  function esc(s){return String(s).replace(/[&<>"']/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]})}
+  function fmt(t){
+    var out=[],list=null;
+    esc(t).split('\n').forEach(function(l){
+      var b=l.replace(/\*\*(.+?)\*\*/g,'<b>$1</b>');
+      var m=/^\s*(?:[-*•]|\d+[.)])\s+(.*)$/.exec(b);
+      if(m){var tag=/^\s*\d/.test(b)?'ol':'ul';if(!list||list.tag!==tag){list={tag:tag,items:[]};out.push(list)}list.items.push(m[1]);return}
+      list=null; if(b.trim()) out.push('<p>'+b+'</p>');
+    });
+    return out.map(function(x){return typeof x==='string'?x:'<'+x.tag+'>'+x.items.map(function(i){return '<li>'+i+'</li>'}).join('')+'</'+x.tag+'>'}).join('');
+  }
+  var chat=[];try{chat=JSON.parse(sessionStorage.getItem(KEY)||'[]')||[]}catch(e){chat=[]}
+  function save(){try{sessionStorage.setItem(KEY,JSON.stringify(chat.slice(-30)))}catch(e){}}
+  var CHIPS=['My valuation looks wrong','How do photos work?','What does Low confidence mean?','How many valuations have I got left?','I can\'t sign in','Cancel or change my plan'];
+
+  var btn=document.createElement('button');btn.id='vshBtn';btn.type='button';btn.setAttribute('aria-haspopup','dialog');
+  btn.innerHTML='<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5.5A2.5 2.5 0 0 1 6.5 3h11A2.5 2.5 0 0 1 20 5.5v8a2.5 2.5 0 0 1-2.5 2.5H10l-4.5 4v-4h0A2.5 2.5 0 0 1 4 13.5z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/></svg>Need help?';
+  var p=document.createElement('div');p.id='vshPanel';p.setAttribute('role','dialog');p.setAttribute('aria-modal','false');p.setAttribute('aria-labelledby','vshTitle');
+  p.innerHTML='<div class="vsh-head"><b id="vshTitle">Valuation Secrets help<small>Quick answers, and our team if you need them</small></b><button type="button" class="vsh-x" aria-label="Close help">&times;</button></div>'+
+    '<div class="vsh-log" aria-live="polite"></div>'+
+    '<div class="vsh-foot"><form class="vsh-row"><label for="vshIn" style="position:absolute;left:-9999px">Your question</label><textarea id="vshIn" rows="1" placeholder="Type your question" maxlength="1500"></textarea><button class="vsh-send" type="submit">Send</button></form><button type="button" class="vsh-link" data-team>Talk to our team instead</button></div>'+
+    '<form class="vsh-form" novalidate></form>';
+  document.body.appendChild(btn);document.body.appendChild(p);
+  var log=p.querySelector('.vsh-log'),inp=p.querySelector('#vshIn'),sendB=p.querySelector('.vsh-send'),form=p.querySelector('.vsh-form');
+  var busy=false;
+
+  function bubble(cls,html){var d=document.createElement('div');d.className='vsh-m '+cls;d.innerHTML=html;log.appendChild(d);log.scrollTop=log.scrollHeight;return d}
+  function teamBtn(){var b=document.createElement('button');b.type='button';b.className='vsh-team';b.textContent='Send to our team';b.addEventListener('click',openForm);log.appendChild(b);log.scrollTop=log.scrollHeight}
+  function render(){
+    log.innerHTML='';
+    bubble('vsh-a',fmt('Hi, I can help with Instant Valuation, photos, confidence, Saved Properties, your plan and your account. What do you need?'));
+    if(!chat.length){var c=document.createElement('div');c.className='vsh-chips';CHIPS.forEach(function(t){var b=document.createElement('button');b.type='button';b.className='vsh-chip';b.textContent=t;b.addEventListener('click',function(){ask(t)});c.appendChild(b)});log.appendChild(c)}
+    chat.forEach(function(m){bubble(m.role==='user'?'vsh-u':'vsh-a',m.role==='user'?esc(m.content).replace(/\n/g,'<br>'):fmt(m.content));if(m.handoff)teamBtn()});
+  }
+  function open(){p.classList.add('on');btn.style.display='none';render();setTimeout(function(){inp.focus()},50)}
+  function close(){p.classList.remove('on','form');btn.style.display='';btn.focus()}
+  btn.addEventListener('click',open);
+  p.querySelector('.vsh-x').addEventListener('click',close);
+  p.addEventListener('keydown',function(e){if(e.key==='Escape')close()});
+  p.querySelector('[data-team]').addEventListener('click',openForm);
+  inp.addEventListener('input',function(){inp.style.height='auto';inp.style.height=Math.min(inp.scrollHeight,110)+'px'});
+  inp.addEventListener('keydown',function(e){if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();p.querySelector('.vsh-row').requestSubmit()}});
+  p.querySelector('.vsh-row').addEventListener('submit',function(e){e.preventDefault();var t=inp.value.trim();if(t)ask(t)});
+
+  function ask(text){
+    if(busy) return; busy=true;sendB.disabled=true;
+    var chips=log.querySelector('.vsh-chips');if(chips)chips.remove();
+    chat.push({role:'user',content:text});save();
+    bubble('vsh-u',esc(text).replace(/\n/g,'<br>'));inp.value='';inp.style.height='';
+    var dots=document.createElement('div');dots.className='vsh-dots';dots.textContent='Typing...';log.appendChild(dots);log.scrollTop=log.scrollHeight;
+    var h={'Content-Type':'application/json'};var t=tok();if(t)h['X-Member-Token']=t;
+    fetch(W+'/support/chat',{method:'POST',headers:h,body:JSON.stringify({messages:chat.map(function(m){return {role:m.role,content:m.content}}),page:page()})})
+      .then(function(r){return r.json().catch(function(){return {}})})
+      .then(function(d){
+        dots.remove();
+        if(d&&d.reply){chat.push({role:'assistant',content:d.reply,handoff:!!d.handoff});save();bubble('vsh-a',fmt(d.reply));if(d.handoff)teamBtn()}
+        else{bubble('vsh-err',esc((d&&d.error)||'Sorry, something went wrong. Please try again.'));if(d&&d.handoff)teamBtn()}
+      })
+      .catch(function(){dots.remove();bubble('vsh-err','We couldn\'t reach help just now. Check your connection, or send your question to our team.');teamBtn()})
+      .then(function(){busy=false;sendB.disabled=false;inp.focus()});
+  }
+
+  function openForm(){
+    var signed=!!tok();
+    var last='';for(var i=chat.length-1;i>=0;i--){if(chat[i].role==='user'){last=chat[i].content;break}}
+    form.innerHTML='<h4>Send to our team</h4>'+
+      '<p>'+(chat.length?'We\'ll send them this chat so you don\'t have to repeat yourself. ':'')+'We\'ll reply by email'+(signed?' to the email on your account':'')+' within 1 working day.</p>'+
+      (signed?'':'<label for="vshName">Your name</label><input id="vshName" autocomplete="name" maxlength="60"><label for="vshEmail">Your email</label><input id="vshEmail" type="email" autocomplete="email" maxlength="200" required>')+
+      '<label for="vshMsg">'+(chat.length?'Anything to add? (optional)':'How can we help?')+'</label><textarea id="vshMsg" maxlength="3000">'+(chat.length?'':esc(last))+'</textarea>'+
+      '<button type="submit" class="vsh-team">Send to our team</button><button type="button" class="vsh-link" data-back>Back to the chat</button><div class="vsh-msg" role="status"></div>';
+    p.classList.add('form');
+    form.querySelector('[data-back]').addEventListener('click',function(){p.classList.remove('form');inp.focus()});
+    var f=form.querySelector(signed?'#vshMsg':'#vshName');if(f)f.focus();
+  }
+  form.addEventListener('submit',function(e){
+    e.preventDefault();
+    var msgEl=form.querySelector('.vsh-msg'),sb=form.querySelector('button[type=submit]');
+    var body={message:(form.querySelector('#vshMsg').value||'').trim(),transcript:chat.map(function(m){return {role:m.role,content:m.content}}),page:page()};
+    var em=form.querySelector('#vshEmail');
+    if(em){body.email=em.value.trim();body.name=(form.querySelector('#vshName').value||'').trim();if(!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(body.email)){msgEl.className='vsh-msg err';msgEl.textContent='Please enter your email so we can reply.';em.focus();return}}
+    if(!body.message&&!chat.length){msgEl.className='vsh-msg err';msgEl.textContent='Please tell us what you need help with.';return}
+    sb.disabled=true;msgEl.className='vsh-msg';msgEl.textContent='Sending...';
+    var h={'Content-Type':'application/json'};var t=tok();if(t)h['X-Member-Token']=t;
+    fetch(W+'/support/request',{method:'POST',headers:h,body:JSON.stringify(body)})
+      .then(function(r){return r.json().catch(function(){return {}}).then(function(d){return {ok:r.ok,d:d}})})
+      .then(function(x){
+        if(x.ok&&x.d.ok){msgEl.className='vsh-msg ok';msgEl.textContent=x.d.message;sb.style.display='none';chat=[];save()}
+        else{sb.disabled=false;msgEl.className='vsh-msg err';msgEl.textContent=(x.d&&x.d.error)||'Sorry, that didn\'t send. Please try again.'}
+      })
+      .catch(function(){sb.disabled=false;msgEl.className='vsh-msg err';msgEl.textContent='We couldn\'t send that just now. Please check your connection and try again.'});
+  });
+  window.vsHelpOpen=open;
+})();
+</script>

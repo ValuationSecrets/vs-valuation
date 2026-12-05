@@ -1,0 +1,67 @@
+<!-- Valuation Secrets: Refer a friend card in My Account > My Membership (marker __vsRefer). Needs Worker REFERRALS=1. -->
+<style>
+#vac-ref .vr-stat{display:flex;align-items:baseline;gap:10px;flex-wrap:wrap;margin:4px 0 10px}
+#vac-ref .vr-stat b{font-size:28px;line-height:1.1;color:var(--ac-fg,#063F58)}
+#vac-ref .vr-stat span{color:var(--ac-mu,#4D6470);font-size:14px}
+#vac-ref .vr-steps{display:grid;grid-template-columns:repeat(5,1fr);gap:6px;margin:0 0 6px}
+#vac-ref .vr-steps i{display:block;height:10px;border-radius:5px;background:#E3EEF2}
+#vac-ref .vr-steps i.on{background:#9FA725}
+#vac-ref .vr-scale{display:grid;grid-template-columns:repeat(5,1fr);gap:6px;font-size:11.5px;color:var(--ac-mu,#4D6470);text-align:right;margin-bottom:14px}
+#vac-ref .vr-link{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+#vac-ref .vr-link input{flex:1 1 260px;min-width:0;font:inherit;font-size:14px;padding:10px 12px;border:1px solid #BFD0D7;border-radius:10px;background:#F2F7F9;color:#0B2530}
+#vac-ref .vr-how{margin:14px 0 0;padding:0;list-style:none;display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:10px}
+#vac-ref .vr-how li{background:#F2F7F9;border-radius:12px;padding:12px 14px;font-size:13.5px;color:#0B2530}
+#vac-ref .vr-how li b{display:block;color:#074F6E;margin-bottom:2px}
+#vac-ref .vr-fr{margin-top:16px}
+#vac-ref .vr-fr h3{font-size:14px;margin:0 0 6px}
+#vac-ref .vr-fine{font-size:12.5px;color:var(--ac-mu,#4D6470);margin:12px 0 0}
+</style>
+<script>
+(function(){
+  if(window.__vsRefer)return;window.__vsRefer=1;
+  var W='https://vs-valuation.still-bonus-0cfa.workers.dev';
+  var DATA=null,AT=0,LOADING=false;
+  function tok(){try{return localStorage.getItem('vsTok')||''}catch(e){return ''}}
+  function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]})}
+  function day(s){try{return new Date(s).toLocaleDateString('en-GB',{day:'numeric',month:'short',year:'numeric'})}catch(e){return ''}}
+  var ICON='<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 12v9H4v-9M2 7h20v5H2zM12 21V7M12 7H7.5a2.5 2.5 0 1 1 0-5C11 2 12 7 12 7zM12 7h4.5a2.5 2.5 0 1 0 0-5C13 2 12 7 12 7z"/></svg>';
+  var ST={paying:['active','Paying'],trial:['trial','On free trial'],joined:['trial','Joined, first payment pending'],left:['cancelled','No longer a member']};
+  function card(d){
+    var per=d.perFriend||20,max=d.max||100,steps=Math.round(max/per),n=Math.min(d.active||0,steps);
+    var bars='',scale='';for(var i=1;i<=steps;i++){bars+='<i class="'+(i<=n?'on':'')+'"></i>';scale+='<span>'+(i*per>=100?'Free':i*per+'%')+'</span>'}
+    var msg='Hi, I use Valuation Secrets to value properties and work out refinance and resale figures. Join with my link and get '+per+'% off your first month: '+d.link;
+    var fr=(d.friends||[]);
+    return '<section class="vac-card wide" id="vac-ref"><h2><span class="ic">'+ICON+'</span>Refer a friend</h2>'+
+      '<p class="sub">Give friends '+per+'% off their first month. Get '+per+'% off your own plan for every friend who stays a paying member, up to a free plan.</p>'+
+      '<div class="vr-stat"><b>'+(d.pct||0)+'% off</b><span>'+(d.active?d.active+' friend'+(d.active===1?'':'s')+' paying':'No paying friends yet')+(d.pct>=max?', your plan is free':'')+'</span></div>'+
+      '<div class="vr-steps" aria-hidden="true">'+bars+'</div><div class="vr-scale" aria-hidden="true">'+scale+'</div>'+
+      (!d.paid?'<div class="vac-note" style="margin-bottom:12px">Your discount starts once you’re on a paid plan. Friends you refer now still count.</div>':'')+
+      '<label for="vr-url" style="font-size:13px;font-weight:600">Your personal link</label>'+
+      '<div class="vr-link"><input id="vr-url" readonly value="'+esc(d.link)+'"><button type="button" class="vac-btn" id="vr-copy">Copy link</button>'+
+      '<a class="vac-btn sec" target="_blank" rel="noopener" href="https://wa.me/?text='+encodeURIComponent(msg)+'">WhatsApp</a>'+
+      '<a class="vac-btn sec" href="mailto:?subject='+encodeURIComponent(per+'% off Valuation Secrets')+'&body='+encodeURIComponent(msg)+'">Email</a></div>'+
+      '<span class="vac-msg" id="vr-msg"></span>'+
+      '<ul class="vr-how"><li><b>1. Share your link</b>Your friend leaves their email on our welcome page.</li><li><b>2. They join</b>They choose a monthly plan with the same email and get '+per+'% off a month.</li><li><b>3. You save</b>Once their first payment goes through, '+per+'% comes off your plan, for as long as they stay.</li></ul>'+
+      '<div class="vr-fr"><h3>Your referrals</h3>'+(fr.length?'<ul class="vac-list">'+fr.map(function(f){var s=ST[f.status]||ST.left;return '<li><span class="dot'+(f.status==='paying'?' on':'')+'"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6L9 17l-5-5"/></svg></span>'+esc(f.name)+' <span class="vac-chip st-'+s[0]+'" style="margin-left:6px">'+s[1]+'</span><span class="when">'+esc(day(f.since))+'</span></li>'}).join('')+'</ul>':'<div class="vac-note">Friends who join with your link will appear here.</div>')+'</div>'+
+      '<p class="vr-fine">Free trials count once the trial turns into a paid plan. Your discount is updated within a day when a friend joins or leaves, and comes off your next bill. It covers your plan, not extra seats.</p></section>';
+  }
+  function place(){
+    var anchor=document.getElementById('vac-renew');if(!anchor)return;
+    var mem=anchor.closest('.vac-card');if(!mem||document.getElementById('vac-ref'))return;
+    if(!DATA||Date.now()-AT>60000){load();if(!DATA)return}
+    if(!DATA.on||!DATA.link)return;
+    var grid=mem.parentNode,team=document.getElementById('vac-team');
+    var tmp=document.createElement('div');tmp.innerHTML=card(DATA);var el=tmp.firstChild;
+    grid.insertBefore(el,(team||mem).nextSibling);
+    var b=document.getElementById('vr-copy');
+    if(b)b.addEventListener('click',function(){var i=document.getElementById('vr-url');var done=function(){var m=document.getElementById('vr-msg');if(m){m.className='vac-msg ok';m.textContent='Link copied.'}};
+      if(navigator.clipboard&&navigator.clipboard.writeText)navigator.clipboard.writeText(i.value).then(done,function(){i.select();document.execCommand('copy');done()});else{i.select();document.execCommand('copy');done()}});
+  }
+  function load(){
+    if(LOADING||!tok())return;LOADING=true;
+    fetch(W+'/auth/referrals',{headers:{'X-Member-Token':tok()}}).then(function(r){return r.json()}).then(function(d){DATA=d||{};AT=Date.now();LOADING=false;place()}).catch(function(){LOADING=false});
+  }
+  new MutationObserver(function(){place()}).observe(document.documentElement,{childList:true,subtree:true});
+  place();
+})();
+</script>
