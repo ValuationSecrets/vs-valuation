@@ -1,0 +1,135 @@
+<!-- VS add-on: Valuation report rewards (marker __vsValRep, 5 Dec 2026). Members upload a lender's valuation or survey for a home in Saved Properties and get free valuations (Worker GET/POST /pd/valreport). Does nothing until the Worker has VALREPORTS=1. Append at the very end of the Home custom code, after the Saved Properties add-on. -->
+<style>
+#vsVrModal{position:fixed;inset:0;z-index:99999;background:rgba(6,63,88,.55);display:flex;align-items:center;justify-content:center;padding:16px;font-family:system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif}
+#vsVrModal .vr-card{background:#fff;border-radius:16px;max-width:540px;width:100%;max-height:92vh;overflow:auto;padding:24px 24px 20px;border-top:4px solid #9FA725;box-shadow:0 18px 50px rgba(6,63,88,.3);color:#0B2530;font-size:15px;line-height:1.5}
+#vsVrModal h3{margin:0 0 6px;font-size:20px;color:#063F58}
+#vsVrModal p{margin:0 0 12px}
+#vsVrModal .vr-sub{color:#4D6470;font-size:13.5px}
+#vsVrModal .vr-drop{border:2px dashed #BFD0D7;border-radius:12px;padding:18px;text-align:center;cursor:pointer;background:#F2F7F9;margin:6px 0 12px}
+#vsVrModal .vr-drop.on{border-color:#074F6E;background:#E3EEF2}
+#vsVrModal .vr-files{font-size:13.5px;margin:0 0 12px;padding-left:18px}
+#vsVrModal label.vr-tick{display:flex;gap:10px;align-items:flex-start;font-size:13.5px;color:#0B2530;margin:0 0 14px;cursor:pointer}
+#vsVrModal label.vr-tick input{width:18px;height:18px;flex:none;margin-top:2px;accent-color:#074F6E}
+#vsVrModal .vr-acts{display:flex;gap:10px;flex-wrap:wrap;justify-content:flex-end}
+#vsVrModal button{appearance:none;border:0;border-radius:10px;padding:10px 18px;font:inherit;font-size:14.5px;font-weight:700;cursor:pointer}
+#vsVrModal .vr-go{background:#074F6E;color:#fff}
+#vsVrModal .vr-go:hover{background:#063F58}
+#vsVrModal .vr-go:disabled{opacity:.5;cursor:not-allowed}
+#vsVrModal .vr-no{background:#fff;color:#074F6E;border:1.5px solid #074F6E}
+#vsVrModal .vr-msg{font-size:14px;font-weight:600;margin:10px 0 0}
+#vsVrModal .vr-msg.err{color:#B3261E}
+#vsVrModal .vr-msg.ok{color:#2F6B12}
+#vsVrModal .vr-found{background:#F1F3DA;border-radius:10px;padding:10px 12px;font-size:14px;margin:10px 0 0}
+#vsVrModal a{color:#074F6E}
+.vs-vr-box{margin-top:14px;padding:12px 14px;border:1px solid #D6E2E7;border-left:4px solid #9FA725;border-radius:10px;background:#FBFCF3;font-size:14px;line-height:1.45;color:#0B2530}
+.vs-vr-box.hot{background:#F1F3DA}
+.vs-vr-box b{color:#063F58}
+.vs-vr-box button{margin-top:8px}
+.vs-vr-chip{display:inline-block;font-size:11.5px;font-weight:700;padding:1px 8px;border-radius:999px;background:#E6F2DA;color:#2F6B12;margin-left:6px;vertical-align:1px}
+.vs-vr-chip.wait{background:#FBEFD2;color:#8A5A00}
+#ivVrLine{margin:12px 0 0;font-size:13.5px;color:#4D6470}
+#ivVrLine a{color:#074F6E;font-weight:600}
+</style>
+<script>
+(function(){
+  if(window.__vsValRep)return;window.__vsValRep=1;
+  var W='https://vs-valuation.still-bonus-0cfa.workers.dev';
+  var S=null,loading=false;
+  function tok(){try{if(typeof window.vsTok==='function')return window.vsTok()||'';return localStorage.getItem('vsTok')||''}catch(e){return ''}}
+  function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]})}
+  function gbp(n){return n>0?'£'+Math.round(n).toLocaleString('en-GB'):''}
+  function load(cb){
+    if(!tok()||loading)return;loading=true;
+    fetch(W+'/pd/valreport',{headers:{'X-Member-Token':tok()}}).then(function(r){return r.json()}).then(function(d){loading=false;S=d;if(cb)cb();paint()}).catch(function(){loading=false});
+  }
+  function mineFor(k){var m=S&&S.mine||[];for(var i=0;i<m.length;i++)if(m[i].key===k&&m[i].status!=='rejected')return m[i];return null}
+  function chip(m){
+    if(!m)return '';
+    if(m.status==='approved')return '<span class="vs-vr-chip">Report added</span>';
+    if(m.status==='pending')return '<span class="vs-vr-chip wait">Report being checked</span>';
+    return '<span class="vs-vr-chip">Report added</span>';
+  }
+  // Saved Properties: a badge on each row and a box in the open row.
+  function paint(){
+    if(!S||!S.on)return;
+    var root=document.getElementById('vsSaved');if(!root)return;
+    Array.prototype.forEach.call(root.querySelectorAll('tr.sv-row'),function(tr){
+      var k=tr.getAttribute('data-k')||'';if(/^(chk|xr):/.test(k))return;
+      var sub=tr.querySelector('.sv-sub');var m=mineFor(k);
+      if(sub&&m&&!sub.querySelector('.vs-vr-chip'))sub.insertAdjacentHTML('beforeend',chip(m));
+      var det=tr.nextElementSibling;
+      if(!det||!det.classList.contains('sv-det')||det.querySelector('.vs-vr-box'))return;
+      var acts=det.querySelector('.sv-acts');if(!acts||!acts.querySelector('[data-a="ds"]'))return;// Instant Valuations only
+      var st=(det.querySelector('#svStage')||{}).value||'';
+      var hot=/^(agreed|bought)$/.test(st);
+      var box=document.createElement('div');box.className='vs-vr-box'+(hot?' hot':'');
+      if(m){
+        box.innerHTML=m.status==='pending'?'<b>Thanks for your valuation report.</b> Our team is checking it and will add '+m.reward+' free valuations when it is approved.':'<b>Valuation report added.</b> '+(m.reward?'You earned '+m.reward+' free valuations for it. ':'')+'Thank you, it helps us keep every member’s figures accurate.';
+      }else{
+        box.innerHTML='<b>Had a lender’s valuation or survey on this home?</b> If and when you get one, upload it and get <b>'+S.rewards.full+' free valuations</b> ('+S.rewards.figure+' if you only have the page showing the figure). It helps us keep our figures accurate for every member.<br><button type="button" class="sv-btn sm" data-vr="1">Upload valuation report</button>';
+        box.querySelector('[data-vr]').addEventListener('click',function(ev){ev.stopPropagation();openModal(k,(tr.querySelector('.sv-addr')||{}).textContent||'')});
+      }
+      acts.parentNode.appendChild(box);
+    });
+  }
+  function readFile(f){return new Promise(function(ok,no){var r=new FileReader();r.onload=function(){ok(String(r.result).split(',')[1]||'')};r.onerror=function(){no(new Error('We couldn’t open '+f.name+'.'))};r.readAsDataURL(f)})}
+  function openModal(key,addr){
+    var old=document.getElementById('vsVrModal');if(old)old.remove();
+    var files=[];
+    var wrap=document.createElement('div');wrap.id='vsVrModal';wrap.setAttribute('role','dialog');wrap.setAttribute('aria-modal','true');wrap.setAttribute('aria-labelledby','vsVrT');
+    wrap.innerHTML='<div class="vr-card"><h3 id="vsVrT">Upload your valuation report</h3>'+
+      '<p class="vr-sub">'+esc(addr)+'</p>'+
+      '<p>Upload the lender’s valuation report or your survey as a PDF, or photos of its pages. If your lender only gave you the figure, upload the page of your mortgage offer that shows it.</p>'+
+      '<p class="vr-sub">Full report: <b>'+S.rewards.full+' free valuations</b>. Page showing the figure only: <b>'+S.rewards.figure+'</b>. One reward per home, up to '+S.cap+' a month. Free valuations last 12 months and are used after your monthly allowance.</p>'+
+      '<div class="vr-drop" tabindex="0" role="button">Drop the PDF or photos here, or <u>choose files</u><br><span class="vr-sub">PDF, JPG or PNG, up to 6 files</span></div>'+
+      '<input type="file" accept="application/pdf,image/jpeg,image/png" multiple hidden>'+
+      '<ul class="vr-files"></ul>'+
+      '<label class="vr-tick"><input type="checkbox"> <span>I’m allowed to share this report. Valuation Secrets may keep the valuation figures and property details from it to check and improve its valuations. Names and personal details are removed and the file is deleted within 30 days of review. <a href="/privacy" target="_blank" rel="noopener">Privacy policy</a></span></label>'+
+      '<div class="vr-acts"><button type="button" class="vr-no">Cancel</button><button type="button" class="vr-go" disabled>Upload report</button></div>'+
+      '<div class="vr-msg" role="status"></div></div>';
+    document.body.appendChild(wrap);
+    var q=function(s){return wrap.querySelector(s)};
+    var inp=q('input[type=file]'),drop=q('.vr-drop'),tick=q('.vr-tick input'),go=q('.vr-go'),msg=q('.vr-msg'),list=q('.vr-files');
+    function close(){wrap.remove();document.removeEventListener('keydown',onKey)}
+    function onKey(e){if(e.key==='Escape')close()}
+    document.addEventListener('keydown',onKey);
+    function state(){go.disabled=!(files.length&&tick.checked);list.innerHTML=files.map(function(f){return '<li>'+esc(f.name)+' ('+Math.max(1,Math.round(f.size/1024))+' KB)</li>'}).join('')}
+    function add(fl){
+      Array.prototype.forEach.call(fl||[],function(f){if(files.length<6&&/^(application\/pdf|image\/(jpeg|png))$/.test(f.type))files.push(f)});
+      var big=files.reduce(function(a,f){return a+f.size},0)>10*1024*1024;
+      if(big){files=[];msg.className='vr-msg err';msg.textContent='Those files are too large together (10 MB at most). Please upload the report as one PDF, or fewer photos.'}else msg.textContent='';
+      state();
+    }
+    drop.onclick=function(){inp.click()};drop.onkeydown=function(e){if(e.key==='Enter'||e.key===' '){e.preventDefault();inp.click()}};
+    inp.onchange=function(){add(inp.files);inp.value=''};
+    drop.ondragover=function(e){e.preventDefault();drop.classList.add('on')};drop.ondragleave=function(){drop.classList.remove('on')};
+    drop.ondrop=function(e){e.preventDefault();drop.classList.remove('on');add(e.dataTransfer&&e.dataTransfer.files)};
+    tick.onchange=state;
+    q('.vr-no').onclick=close;wrap.addEventListener('click',function(e){if(e.target===wrap)close()});
+    go.onclick=function(){
+      go.disabled=true;msg.className='vr-msg';msg.textContent='Reading your report… this can take up to a minute.';
+      Promise.all(files.map(readFile)).then(function(data){
+        return fetch(W+'/pd/valreport',{method:'POST',headers:{'Content-Type':'application/json','X-Member-Token':tok()},body:JSON.stringify({key:key,consent:true,files:files.map(function(f,i){return {name:f.name,data:data[i]}})})});
+      }).then(function(r){return r.json().then(function(d){if(!r.ok)throw new Error(d.error||'Something went wrong. Please try again.');return d})})
+      .then(function(d){
+        var f=d.found||{};var bits=[];if(f.marketValue)bits.push('Valuation <b>'+gbp(f.marketValue)+'</b>');if(f.valuationDate)bits.push('dated '+esc(new Date(f.valuationDate).toLocaleDateString('en-GB',{day:'numeric',month:'short',year:'numeric'})));if(f.lender)bits.push('for '+esc(f.lender));if(f.comparables)bits.push(f.comparables+' comparable'+(f.comparables>1?'s':''));
+        ['.vr-drop','.vr-files','.vr-tick'].forEach(function(x){var n=q(x);if(n)n.style.display='none'});Array.prototype.forEach.call(wrap.querySelectorAll('.vr-card > p'),function(n,i){if(i>0)n.style.display='none'});msg.className='vr-msg '+(/approved|pending/.test(d.status)?'ok':'err');msg.textContent=d.message||'Thank you.';
+        if(bits.length)msg.insertAdjacentHTML('afterend','<div class="vr-found">What we read: '+bits.join(', ')+'.</div>');
+        q('.vr-acts').innerHTML='<button type="button" class="vr-go">Done</button>';q('.vr-acts').style.marginTop='14px';q('.vr-card').appendChild(q('.vr-acts'));q('.vr-acts .vr-go').onclick=close;
+        S=null;load(function(){var root=document.getElementById('vsSaved');if(root)Array.prototype.forEach.call(root.querySelectorAll('.vs-vr-box'),function(b){b.remove()})});
+      }).catch(function(e){go.disabled=false;msg.className='vr-msg err';msg.textContent=e.message});
+    };
+  }
+  // Instant Valuation result: one quiet line pointing to Saved Properties.
+  function cardLine(){
+    if(!S||!S.on||document.getElementById('ivVrLine'))return;
+    var a=document.getElementById('ivExplain')||document.getElementById('ivSales');if(!a)return;
+    var p=document.createElement('p');p.id='ivVrLine';
+    p.innerHTML='Buying or refinancing this one? If and when you get a lender’s valuation, upload it from <a href="#analyse">Saved Properties</a> and get '+S.rewards.full+' free valuations.';
+    a.parentNode.insertBefore(p,a.nextSibling);
+  }
+  var t=null;
+  new MutationObserver(function(){if(t)return;t=setTimeout(function(){t=null;if(!S){load();return}paint();cardLine()},150)}).observe(document.body,{childList:true,subtree:true});
+  load();
+})();
+</script>
