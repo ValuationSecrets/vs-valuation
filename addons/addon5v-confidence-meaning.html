@@ -8,9 +8,12 @@ var M={High:'Typically within 10%',Medium:'Typically within 10 to 15%',Low:'Wide
 /* The rent box (#ivRent) is checked against asking rents nearby (Worker vars RENT_CONF_V2=1, RENT_PULL=1). */
 var MR={High:'Within 10% of what similar homes nearby ask',Medium:'Within 20% of what similar homes nearby ask',Low:'Further from nearby asking rents, check the listings'};
 var RX=/^\s*(High|Medium|Low)( confidence)?\s*$/;
-function run(){var root=document.getElementById('pdRes')||document.querySelector('.pd-res')||document.body;
-  var els=root.querySelectorAll('span,div,b,strong,em,small,p');
-  for(var i=0;i<els.length;i++){var e=els[i];if(e.children.length||e.dataset.vs5v)continue;var t=e.textContent||'',m=RX.exec(t);
+function run(){var root=document.getElementById('pdRes')||document.querySelector('.pd-res')||document.body,rent=document.getElementById('ivRent');
+  var els=[].slice.call(root.querySelectorAll('span,div,b,strong,em,small,p'));if(rent&&!root.contains(rent))els=els.concat([].slice.call(rent.querySelectorAll('span,div,b,strong,em,small,p')));
+  for(var i=0;i<els.length;i++){var e=els[i];if(e.dataset.vs5v)continue;
+    /* Labels may hold a coloured dot (empty span) before the text, as in the rent box: allow empty children only. */
+    var kids=e.children,okKids=true;for(var j=0;j<kids.length;j++){if((kids[j].textContent||'').trim()){okKids=false;break}}if(!okKids)continue;
+    var t=e.textContent||'',m=RX.exec(t);
     if(!m||!/confidence/i.test(t+((e.parentNode&&e.parentNode.textContent)||'')))continue;
     if(e.closest&&e.closest('select,option,label,h4,li,button'))continue;
     e.dataset.vs5v='1';var s=document.createElement('span');s.className='vs5v-m';s.textContent=(e.closest&&e.closest('#ivRent')?MR:M)[m[1]];
