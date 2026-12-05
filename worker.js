@@ -5314,7 +5314,7 @@ async function handleAvmTest(env, url, cors) {
       // headers). Only that site's INSPIRE zips; nothing stored.
       const f = url.searchParams.get("f") || "";
       if (!/^[A-Za-z_]{3,80}\.zip$/.test(f)) return json({ error: "file" }, 400, cors);
-      const h = {}; const range = request.headers.get("Range"); if (range && /^bytes=\d*-\d*$/.test(range)) h.Range = range;
+      const h = {}; const range = url.searchParams.get("range"); /* no request object here, so the byte range comes as ?range=bytes=a-b */ if (range && /^bytes=\d*-\d*$/.test(range)) h.Range = range;
       // Follow redirects by hand (the gov page redirects to a short-lived signed S3 link) and report where it fails.
       let link = "https://use-land-property-data.service.gov.uk/datasets/inspire/download/" + f, res = null;
       const trail = [];
