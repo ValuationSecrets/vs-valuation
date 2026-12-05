@@ -282,7 +282,7 @@ function draw(){
   window.__vsIssuesCost=I.costToPutRight;
 }
 /* Deal Stacker: put the cost to put right into its works or refurb cost box (only if empty, or still our earlier figure). */
-function dsField(){var c=el('vsds-gdv');c=c&&(c.closest('form')||c.closest('section')||c.closest('.vs-card')||document);
+function dsField(){var d=el('vsds-refurb');if(d)return d;var c=el('vsds-gdv');c=c&&(c.closest('form')||c.closest('section')||c.closest('.vs-card')||document);
   var ins=c?c.querySelectorAll('input'):[];for(var i=0;i<ins.length;i++){var id=ins[i].id||'',lb=ins[i].closest('label');var t=(lb?lb.textContent:'')+' '+id;
     if(/refurb|works|renovat/i.test(t))return ins[i]}return null}
 function fillDs(tries){var f=dsField(),v=window.__vsIssuesCost;if(!(v>0))return;
