@@ -2752,7 +2752,14 @@ async function handlePd(request, env, url, cors, ctx, testId) {
         applyTenure(out, { tenure, tenureSource, leaseYears: int(b.leaseYears, 1, 999), groundRent: int(b.groundRent, 0, 100000), endTerrace: b.endTerrace === true || b.endTerrace === "1" || b.builtForm === "end", type: p.property_type });
       } catch (e) { console.error("tenure failed", e && e.message); }
       // Property issues (5 Dec 2026), after the lease so its extension cost joins the total. Off until AVM_ISSUES=1.
-      if (env.AVM_ISSUES === "1") { try { applyIssues(out, parseIssues(b.issues, p.property_type)); } catch (e) { console.error("issues failed", e && e.message); } }
+      if (env.AVM_ISSUES === "1") {
+        try {
+          const iss = parseIssues(b.issues, p.property_type);
+          // Comparables in the same situation (AVM_ISSUE_COMPS=1; always for the test runner, to preview it).
+          const shares = iss.length && (env.AVM_ISSUE_COMPS === "1" || id === "avmtest-runner") && !(id === "avmtest-runner" && b.noCompShares) ? await issueCompShares(env, out, iss) : null;
+          applyIssues(out, iss, { shares });
+        } catch (e) { console.error("issues failed", e && e.message); }
+      }
       avmGdvFloor(out);
       if (b.receptions !== undefined && b.receptions !== null && b.receptions !== "") { const rc = int(b.receptions, 0, 20); if (rc !== null) out.receptions = rc; }
       if (env.AVM_LENDER === "1") { try { out.lenderValue = avmLenderValue(out); } catch (e) {} }
@@ -4101,15 +4108,19 @@ export const ISSUES = {
   flood: { label: "Flood risk", group: "defects", scale: 0, permanent: true,
     // 5 Dec 2026 back-test (790 flood zone 3 sales): no bias, as nearby sales share the risk, so no extra discount
     // for the area's risk; only a home that has flooded itself keeps one.
-    sev: { medium: { label: "Medium risk", cost: [0, 0, 0], note: "nearby sales already reflect it, so no extra discount" },
-      high: { label: "High risk", cost: [0, 0, 0], note: "nearby sales already reflect it, so no extra discount" },
+    // Vincent, 5 Dec 2026: keep the discount unless the comparables are in the same situation. A back-test of 790
+    // flood zone 3 sales showed no bias, as nearby sales usually share the risk, so the discount is scaled down by
+    // the weighted share of the comparables in the same flood zone (shareKey "flood"). A home that has flooded keeps it.
+    sev: { medium: { label: "Medium risk (flood zone 2)", cost: [0, 0, 0], today: 0.03, lasting: 0.03, shareKey: "flood", zone: 2 },
+      high: { label: "High risk (flood zone 3)", cost: [0, 0, 0], today: 0.07, lasting: 0.07, shareKey: "flood", zone: 3 },
       flooded: { label: "This home has flooded before", cost: [0, 0, 0], today: 0.07, lasting: 0.07 } },
-    source: "Back-test of 790 sales in high flood risk areas; the discount for a home that has flooded is our assumption" },
+    source: "Flood zones from the government's planning data; discounts are our assumption, reduced when the nearby sales share the risk" },
   nonstandard: { label: "Non-standard construction", group: "legal", scale: 0,
     sev: { prc: { label: "Concrete (PRC) house, not repaired", cost: [40000 + 895, 44000 + 945, 48000 + 995], today: 0.1, lasting: 0.05, lenderWarn: true },
-      prcRepaired: { label: "Concrete (PRC) house, repaired with a certificate", cost: [0, 0, 0], today: 0.05, lasting: 0.05 },
-      // 5 Dec 2026 back-test (106 system-built sales): already valued right from same-estate sales; a 5% knock made it worse.
-      other: { label: "Steel frame or other non-standard", cost: [0, 0, 0], note: "nearby sales of similar homes already reflect it, so no extra discount" } },
+      prcRepaired: { label: "Concrete (PRC) house, repaired with a certificate", cost: [0, 0, 0], today: 0.05, lasting: 0.05, shareKey: "system" },
+      // Back-test 5 Dec 2026 (106 system-built sales): usually valued right from same-estate sales, so the discount is
+      // scaled down by the share of comparables whose energy certificate says system built (shareKey "system").
+      other: { label: "Steel frame or other non-standard", cost: [0, 0, 0], today: 0.05, lasting: 0.05, shareKey: "system" } },
     source: CT + " for Airey repair and certificate (May 2024); discounts are our assumption", specialist: "a report from an approved PRC repair specialist" },
   sprayfoam: { label: "Spray foam insulation", group: "legal", scale: 0.5,
     sev: { remove: { label: "Remove from the roof", cost: [2500, 3200 * VAT, 6000], today: 0.05, lasting: 0, lenderWarn: true } },
@@ -4122,7 +4133,7 @@ export const ISSUES = {
     source: "Our assumption; council fees vary by area" },
   other: { label: "Something else", group: "other", scale: 0, sev: { own: { label: "Your own figure", cost: [0, 0, 0] } }, source: "Your figure" },
 };
-const ISSUE_TODAY_CAP = 0.5, ISSUE_LASTING_CAP = 0.15;
+const ISSUE_TODAY_CAP = 0.5, ISSUE_LASTING_CAP = 0.15, ISSUE_SHARE_FULL = 0.5;
 const DAMP_DPC = { terraced_house: [280, 320, 370], "semi-detached_house": [500, 700, 800], detached_house: [1500, 1750, 2000], flat: [280, 320, 370] };
 const ROOM_PLASTER = [600, 893, 1375];
 const r100 = (x) => Math.round(x / 100) * 100;
@@ -4191,7 +4202,10 @@ export function applyIssues(out, issues, opts = {}) {
     if (it.key === "roof" && type === "flat") range = [0, 0, 0];
     const cost = it.cost !== null ? it.cost : range[1];
     const covered = !!def.refurb && refurbCovered;
-    const todayPct = sev.today || 0, lastPct = sev.lasting || 0;
+    // Discount scaled by the weighted share of comparables in the same situation: full when none are, none when half or more are.
+    const sh = sev.shareKey && opts.shares ? opts.shares[sev.shareKey] : null;
+    const kShare = sh && sh.n > 0 ? Math.max(0, 1 - sh.share / ISSUE_SHARE_FULL) : 1;
+    const todayPct = Math.round((sev.today || 0) * kShare * 1000) / 1000, lastPct = Math.round((sev.lasting || 0) * kShare * 1000) / 1000;
     const todayCut = (covered ? 0 : cost) + base * todayPct;
     cut += todayCut; lasting += lastPct;
     let why;
@@ -4201,11 +4215,19 @@ export function applyIssues(out, issues, opts = {}) {
     else if (cost > 0) why = `${def.label}: value today allows about ${k(cost)} to put it right.`;
     else if (sev.note) why = `${def.label} (${sev.label.toLowerCase()}): ${sev.note}.`;
     else why = `${def.label}: noted, with no cost added. Add your own figure if you have a quote.`;
+    if (sev.shareKey && !todayPct && !cost) why = `${def.label} (${sev.label.toLowerCase()}):`;
     if (lastPct) why += def.permanent ? ` This can't be fixed, so the refinance and resale values are ${Math.round(lastPct * 100)}% lower too.` : ` Even once fixed, lenders often mark it down a little, so the refinance and resale values are ${Math.round(lastPct * 100)}% lower.`;
+    if (sh && sh.n > 0 && sev.today) {
+      const what = sev.shareKey === "flood" ? "in the same flood zone" : "also system built or non-standard";
+      const of = `${sh.matched} of the ${sh.n} nearby sales we used ${sh.matched === 1 ? "is" : "are"} ${what}`;
+      why += kShare <= 0 ? ` ${of}, so those prices already reflect it and we take nothing extra off.`
+        : kShare < 1 ? ` ${of}, so we've reduced the usual ${Math.round(sev.today * 100)}% to ${Math.round(todayPct * 1000) / 10}%.`
+        : ` None of the ${sh.n} nearby sales we used ${sev.shareKey === "flood" ? "are in the same flood zone" : "are system built"}, so the full discount applies.`;
+    } else if (sev.shareKey && sev.today) why += sev.shareKey === "flood" ? " We couldn't check the flood zones of the nearby sales, so the full discount applies." : " We couldn't check how the nearby sales were built, so the full discount applies.";
     if (it.key === "roof" && type === "flat") why = "Roof: for a flat this is usually shared and paid through the service charge. Add your share if you know it.";
     items.push({ key: it.key, label: def.label, sev: it.sev, sevLabel: Object.keys(def.sev).length > 1 ? sev.label : null, qty: it.qty, from: it.from, note: it.note || undefined,
       cost, low: range[0], high: range[2], costSource: it.cost !== null ? "yours" : "estimate", inValueToday: !covered,
-      todayCut: Math.round(todayCut), todayPct, lastingPct: lastPct, source: def.source,
+      todayCut: Math.round(todayCut), todayPct, lastingPct: lastPct, source: def.source, ...(sh && sh.n > 0 ? { compShare: { matched: sh.matched, n: sh.n, share: Math.round(sh.share * 100) / 100, scale: Math.round(kShare * 100) / 100 } } : {}),
       ...(def.specialist ? { specialist: def.specialist } : {}), ...(sev.lenderWarn ? { lenderWarn: true } : {}), why });
   }
   const maxCut = base * ISSUE_TODAY_CAP;
@@ -4230,6 +4252,87 @@ export function applyIssues(out, issues, opts = {}) {
     disclaimer: "Estimated costs from published UK price guides, adjusted for this home's size. Get quotes before you commit." };
   return out;
 }
+// Comparables in the same situation (Vincent, 5 Dec 2026): for steel frame / non-standard homes and flood risk, the
+// discount only applies in full when the nearby sales we used are not in the same situation. Returns
+// { system?: {matched, n, share}, flood?: {...} } over the top 10 comparables, weighted towards the closest matches
+// (the order the card shows them). Needs at least 3 comparables we could check, else that key is left out (full discount).
+const ISSUE_COMP_MAX = 10;
+export function issueShare(flags) {
+  let w = 0, wy = 0, n = 0, matched = 0;
+  flags.forEach((f, i) => { if (f === null || f === undefined) return; const wi = 1 / (1 + 0.15 * i); w += wi; n++; if (f) { wy += wi; matched++; } });
+  return n >= 3 ? { matched, n, share: wy / w } : null;
+}
+export function epcWall(doc) {
+  const code = Number(epcFind(doc, ["wall_construction", "wallConstruction"]));
+  const wd = Array.isArray(doc && doc.walls) && doc.walls[0] ? String(doc.walls[0].description || "") : String(epcFind(doc, ["walls_description", "wallsDescription"]) || "");
+  return { code: isFinite(code) && code > 0 ? code : null, desc: wd.slice(0, 120), system: code === 8 || /system built/i.test(wd) };
+}
+async function compWall(env, address) {
+  const pc = pdPostcode(avmPostcodeOf(address) || "");
+  if (!pc || !(env.EPC_API_TOKEN || env.EPC_API_KEY)) return null;
+  const auth = { Accept: "application/json", Authorization: "Bearer " + (env.EPC_API_TOKEN || env.EPC_API_KEY) };
+  const lk = "epcaddr1:" + pc.replace(" ", "");
+  let homes = JSON.parse(await env.USAGE.get(lk) || "null");
+  if (!homes) {
+    try {
+      const res = await fetch(`${EPC_BASE}/api/domestic/search?postcode=${encodeURIComponent(pc)}&page_size=500`, { headers: auth });
+      if (!res.ok) return null;
+      homes = (((await res.json()) || {}).data || []).filter((r) => r.certificateNumber).map((r) => ({
+        address: [r.addressLine1, r.addressLine2, r.addressLine3, r.addressLine4].filter(Boolean).join(", ").trim().slice(0, 120),
+        cert: String(r.certificateNumber), date: String(r.registrationDate || "").slice(0, 10) }));
+      await env.USAGE.put(lk, JSON.stringify(homes), { expirationTtl: PD_CACHE_TTL });
+    } catch (e) { return null; }
+  }
+  const h = epcMatchComp(homes, address);
+  if (!h) return null;
+  const ck = "pdwall1:" + h.cert;
+  let w = JSON.parse(await env.USAGE.get(ck) || "null");
+  if (!w) {
+    try {
+      const res = await fetch(`${EPC_BASE}/api/certificate?certificate_number=${encodeURIComponent(h.cert)}`, { headers: auth });
+      const doc = res.ok ? ((await res.json()) || {}).data : null;
+      if (!doc) return null;
+      w = epcWall(doc);
+      await env.USAGE.put(ck, JSON.stringify(w), { expirationTtl: PD_CACHE_TTL * 12 });
+    } catch (e) { return null; }
+  }
+  return w.code || w.desc ? w.system : null;
+}
+// Flood zone (1, 2 or 3) at a postcode's centre: postcodes.io, then the government's planning data (flood-risk-zone).
+async function floodZone(env, pc) {
+  pc = pdPostcode(pc || "");
+  if (!pc) return null;
+  const k = "floodz1:" + pc.replace(" ", "");
+  const hit = await env.USAGE.get(k);
+  if (hit) return Number(hit) || null;
+  try {
+    const g = await fetch("https://api.postcodes.io/postcodes/" + encodeURIComponent(pc));
+    const r = g.ok ? ((await g.json()) || {}).result : null;
+    if (!r || !isFinite(r.latitude)) return null;
+    const res = await fetch(`https://www.planning.data.gov.uk/entity.json?dataset=flood-risk-zone&longitude=${r.longitude}&latitude=${r.latitude}&limit=10`);
+    if (!res.ok) return null;
+    const ents = ((await res.json()) || {}).entities || [];
+    const z = ents.reduce((m, e) => Math.max(m, Number(e["flood-risk-level"]) || 0), 0) || 1;
+    await env.USAGE.put(k, String(z), { expirationTtl: 365 * 86400 });
+    return z;
+  } catch (e) { return null; }
+}
+export async function issueCompShares(env, out, issues) {
+  const keys = new Set(), shares = {};
+  let zone = 0;
+  for (const it of issues || []) { const sev = ISSUES[it.key] && ISSUES[it.key].sev[it.sev]; if (sev && sev.shareKey) { keys.add(sev.shareKey); if (sev.zone) zone = Math.max(zone, sev.zone); } }
+  if (!keys.size) return shares;
+  const comps = (out.sales || []).filter((c) => c && c.address).slice(0, ISSUE_COMP_MAX);
+  if (keys.has("system")) { try { const f = await Promise.all(comps.map((c) => compWall(env, c.address).catch(() => null))); const sh = issueShare(f); if (sh) shares.system = sh; } catch (e) {} }
+  if (keys.has("flood") && zone) {
+    try {
+      const f = await Promise.all(comps.map((c) => floodZone(env, avmPostcodeOf(c.address)).then((z) => (z ? z >= zone : null)).catch(() => null)));
+      const sh = issueShare(f); if (sh) shares.flood = sh;
+    } catch (e) {}
+  }
+  return shares;
+}
+
 // Reading a survey or the seller's documents for property issues (5 Dec 2026). The member uploads a building
 // survey, damp/timber/structural/knotweed report, seller's property or leasehold information forms, the legal
 // pack and searches, a PRC or EWS1 certificate, or photos. We return the issues found, each mapped to our list,
