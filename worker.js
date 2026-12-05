@@ -8455,7 +8455,21 @@ async function reportSig(env, rid) {
 export function reportRecord(out, rid, member, at) {
   const a = out.avm && out.avm.ok ? out.avm : null;
   const ev = (a && a.evidence) || {};
-  const comps = (out.sales || (a && a.comparables) || out.comparables || []).slice(0, 12).map((c) => ({
+  // One row per sale (Vincent, 5 Dec 2026: every MK5 sale showed twice). The same sale can come from PropertyData and
+  // from Land Registry with different address forms ("2, Daubeney Gate, Shenley Church End, MK5 6EH" and "2, Daubeney
+  // Gate, MK5 6EH") and dates a few days apart: same postcode, house numbers and price within 45 days = one sale.
+  // The copy listed first is kept, taking bedrooms, type or floor area from the other copy when it has none.
+  const rpSeen = [], rpSales = [];
+  for (const c of out.sales || (a && a.comparables) || out.comparables || []) {
+    if (!c) continue;
+    const k = avmSameSaleKey(c).split("|")[0], t = new Date(c.date).getTime(), pr = Math.round(Number(c.price) || 0);
+    const o = rpSeen.find((x) => x.k === k && x.pr === pr && (isNaN(t) || isNaN(x.t) || Math.abs(x.t - t) <= 45 * 864e5));
+    if (o) { for (const f of ["bedrooms", "type", "sqft", "psf", "band"]) if (o.c[f] == null && c[f] != null) o.c[f] = c[f]; if (c.sameStreet) o.c.sameStreet = true; continue; }
+    const cc = { ...c };
+    rpSeen.push({ k, t, pr, c: cc });
+    rpSales.push(cc);
+  }
+  const comps = rpSales.slice(0, 12).map((c) => ({
     address: c.address ? String(c.address).slice(0, 120) : null, date: c.date || null, price: c.price || null,
     sqft: c.sqft || null, psf: c.psf || (c.price && c.sqft ? Math.round(c.price / c.sqft) : null),
     band: c.band || null, miles: c.miles === null || c.miles === undefined ? null : Number(c.miles),
