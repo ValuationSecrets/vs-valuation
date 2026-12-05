@@ -2303,6 +2303,7 @@ async function handlePd(request, env, url, cors, ctx, testId) {
         applyTenure(out, { tenure, tenureSource, leaseYears: int(b.leaseYears, 1, 999), groundRent: int(b.groundRent, 0, 100000), endTerrace: b.endTerrace === true || b.endTerrace === "1" || b.builtForm === "end", type: p.property_type });
       } catch (e) { console.error("tenure failed", e && e.message); }
       avmGdvFloor(out);
+      if (b.receptions !== undefined && b.receptions !== null && b.receptions !== "") { const rc = int(b.receptions, 0, 20); if (rc !== null) out.receptions = rc; }
       if (env.AVM_LENDER === "1") { try { out.lenderValue = avmLenderValue(out); } catch (e) {} }
       let photoSurvey = null;
       if (lr) { out.photoRead = { finish: lr.finish, minutesAgo: Math.round((Date.now() - lr.at) / 60000) }; photoSurvey = { modelCond: lr.modelCond ?? null, surveyCond: lr.surveyCond ?? null, source: lr.surveySource || null, rooms: lr.rooms || null, check: photoCrossCheck(out.saleValue, out.refinanceValue, lr.cosmetic, lr.contingency ?? 0.1) }; }
@@ -2475,6 +2476,36 @@ export function avmRecentGrowth(area) {
   const r = Number(pts[pts.length - 1].value) / Number(pts[pts.length - 2].value) - 1;
   return Math.max(-0.15, Math.min(0.15, r));
 }
+// Local market for the report (5 Dec 2026, Vincent: "comparables, local market trend"): the area's average price by
+// year (PropertyData /growth for the district), the average sold price of similar homes nearby by year (same type,
+// and floor area within 35% when that leaves 3+ sales a year), sales of similar homes in the last 12 months and the
+// home's own last sale. Pure: sold rows as used by the AVM ({price, date, type, sqf}).
+export function avmMarketSummary(o) {
+  const asOf = o.asOf ? new Date(o.asOf) : new Date();
+  const type = o.type || "";
+  const sqft = Number(o.sqft) || 0;
+  const rows = (o.sold || []).filter((r) => Number(r.price) > 0 && r.date && avmType(r.type) === type);
+  const similar = sqft > 0 ? rows.filter((r) => Number(r.sqf) > 0 && Math.abs(Number(r.sqf) / sqft - 1) <= 0.35) : [];
+  const med = (xs) => { const v = xs.slice().sort((a, b) => a - b); if (!v.length) return null; const m = Math.floor(v.length / 2); return v.length % 2 ? v[m] : (v[m - 1] + v[m]) / 2; };
+  const y1 = asOf.getFullYear();
+  const byYear = (set) => { const out = []; for (let y = y1 - 5; y <= y1; y++) { const ps = set.filter((r) => Number(String(r.date).slice(0, 4)) === y).map((r) => Number(r.price)); out.push({ year: y, median: ps.length >= 3 ? Math.round(med(ps) / 1000) * 1000 : null, n: ps.length }); } return out; };
+  let years = byYear(similar), sizeMatched = true;
+  if (years.filter((x) => x.median).length < 3) { years = byYear(rows); sizeMatched = false; }
+  const cut = asOf.getTime() - 365 * 864e5;
+  const recent = (sizeMatched ? similar : rows).filter((r) => new Date(r.date).getTime() >= cut);
+  const pts = ((o.area && o.area.points) || []).filter((x) => Number(x.value) > 0).slice(-6).map((x) => ({ label: String(x.label), value: Math.round(Number(x.value)) }));
+  const ch = (a, b) => (a > 0 && b > 0 ? Math.round((b / a - 1) * 1000) / 1000 : null);
+  const ls = o.lastSale && Number(o.lastSale.price) > 0 ? { price: Number(o.lastSale.price), date: String(o.lastSale.date || "").slice(0, 10) } : null;
+  return {
+    district: (o.area && o.area.district) || null, areaPoints: pts,
+    change12m: pts.length >= 2 ? ch(pts[pts.length - 2].value, pts[pts.length - 1].value) : null,
+    change5y: pts.length >= 6 ? ch(pts[pts.length - 6].value, pts[pts.length - 1].value) : null,
+    typeYears: years, sizeMatched,
+    sales12m: recent.length, median12m: recent.length >= 3 ? Math.round(med(recent.map((r) => Number(r.price))) / 1000) * 1000 : null,
+    lastSale: ls,
+  };
+}
+
 export function avmResaleMarket(o) {
   const subject = o.subject || {};
   const like = (type, sqf) => avmType(type) === subject.type && (!(Number(sqf) > 0) || !(subject.sqft > 0) || Math.abs(Number(sqf) / subject.sqft - 1) <= 0.35);
@@ -3803,7 +3834,16 @@ async function avmForProperty(env, pc, p, crossCheck, address, askingPrice) {
   if ((env.AVM_ASK_CAP === "1" || env.AVM_ASK_V2 === "1") && askUse) a1 = avmAskingCap(a1, askUse);
   if (v2On) { try { await avmDbEnqueue(env, pc); } catch (e) {} }
   const last = a1 && a1.evidence && a1.evidence.v2 ? a1.evidence.v2.lastSale : null;
-  return avmLowReasons(avmDisagreement(a1, { lastSale: last, propertyData: env.AVM_NO_PD_DOWN === "1" ? null : crossCheck }));
+  const res = avmLowReasons(avmDisagreement(a1, { lastSale: last, propertyData: env.AVM_NO_PD_DOWN === "1" ? null : crossCheck }));
+  // Local market for the PDF report (trend chart, similar sales by year, the home's last sale).
+  if (res && res.ok) {
+    try {
+      let own = null;
+      if (address) { try { own = await avmLastSale(env, address + ", " + pc, pc, new Date(Date.now() + 40 * 864e5)); } catch (e) {} }
+      res.market = avmMarketSummary({ sold, area, type: p.property_type, sqft: p.internal_area, lastSale: own });
+    } catch (e) { console.error("market summary failed", e && e.message); }
+  }
+  return res;
 }
 async function avmForPropertyLevel(env, pc, p, base, address, v2On, sold, area) {
   const a = avmValue({ ...base, condition: AVM_FINISH_COND[p.finish_quality] || 3 });
@@ -7323,7 +7363,10 @@ export function reportRecord(out, rid, member, at) {
     address: c.address ? String(c.address).slice(0, 120) : null, date: c.date || null, price: c.price || null,
     sqft: c.sqft || null, psf: c.psf || (c.price && c.sqft ? Math.round(c.price / c.sqft) : null),
     band: c.band || null, miles: c.miles === null || c.miles === undefined ? null : Number(c.miles),
+    type: c.type || null, bedrooms: Number(c.bedrooms) > 0 ? Number(c.bedrooms) : null, sameStreet: c.sameStreet ? true : undefined,
   }));
+  const rm = ev.resaleMarket || null;
+  const mk = a && a.market ? a.market : null;
   const asking = ev.asking && ev.asking.price ? { price: ev.asking.price, source: ev.asking.source || null, used: ev.asking.used !== false } : null;
   return {
     v: 1, id: rid, at: at || new Date().toISOString(), member,
@@ -7336,6 +7379,11 @@ export function reportRecord(out, rid, member, at) {
     explain: out.explain && Array.isArray(out.explain.lines) ? { title: String(out.explain.title || "").slice(0, 80), lines: out.explain.lines.filter((x) => typeof x === "string").slice(0, 10).map((x) => x.slice(0, 1200)) } : null,
     psfQuartiles: ev.psfQuartiles || null, sales: ev.comparables || comps.length,
     growth12m: ev.resaleMarket && ev.resaleMarket.growth12m !== undefined ? ev.resaleMarket.growth12m : null,
+    // Local market (5 Dec 2026): trend, similar sales by year, demand from similar homes for sale now, last sale.
+    market: mk ? { ...mk, typeYears: (mk.typeYears || []).slice(-6), areaPoints: (mk.areaPoints || []).slice(-6) } : null,
+    demand: rm ? { listings: rm.listings || 0, underOffer: rm.underOffer ?? null, daysOnMarket: rm.daysOnMarket ?? null, reducedShare: rm.reducedShare ?? null, typicalCutPct: rm.typicalCutPct ?? null } : null,
+    tenure: out.tenure && out.tenure.tenure ? out.tenure.tenure : null,
+    receptions: Number.isFinite(out.receptions) ? out.receptions : null,
   };
 }
 
@@ -7553,171 +7601,261 @@ export function rpPalette(B) {
   const acc = ok(B.accent) ? B.accent : main;
   return { ...RP_C, deep: main, teal: main, olive: acc };
 }
+// Layout (5 Dec 2026, Vincent: "as close to [a lender-style AVM report] as possible"): a cover page, the property
+// summary as tiles, market insights (local trend chart, time on market, homes under offer, price cuts), recent sales
+// near you as cards, the valuation as tiles, then how we got the figures, the confidence and the method.
 export function reportPdf(r) {
   const B = r.brand && r.brand.name ? r.brand : null;
   const C = rpPalette(B);
   const d = new RpDoc();
   const L = 40, R = 555, W = R - L;
   const made = rpDate(r.at, true);
-  const header = (first) => {
-    if (B) return brandHeader(first);
-    d.fill(0, 0, 595, first ? 92 : 46, C.deep);
-    d.fill(0, first ? 92 : 46, 595, 4, C.olive);
-    if (first) {
-      d.text("VALUATION SECRETS", L, 34, { font: "F2", size: 10, col: C.olive });
-      d.text("Instant Valuation report", L, 64, { font: "F2", size: 22, col: C.white });
-      d.text(made, R, 34, { size: 9.5, col: C.white, align: "right" });
-      d.text("Ref " + String(r.id || "").slice(0, 8).toUpperCase(), R, 64, { size: 9, col: "#C9D6DB", align: "right" });
-      d.y = 124;
-    } else {
-      d.text("VALUATION SECRETS", L, 28, { font: "F2", size: 9, col: C.olive });
-      d.text("Instant Valuation report · " + rpFit(rpTitle(r), "F1", 9, 300), R, 28, { size: 9, col: C.white, align: "right" });
-      d.y = 74;
-    }
-  };
-  // The Partner's own header: white band with their logo (or company name), their colour as the rule.
-  const brandHeader = (first) => {
-    const top = first ? 92 : 46;
-    d.fill(0, top, 595, 4, C.olive);
-    if (first) {
-      const lg = B.logo;
-      let drawn = false;
-      if (lg && lg.w > 0 && lg.h > 0) {
-        const sc = Math.min(200 / lg.w, 56 / lg.h);
-        drawn = d.image(lg.b64, L, 18 + (56 - lg.h * sc) / 2, lg.w * sc, lg.h * sc);
-      }
-      if (!drawn) d.text(rpFit(B.name, "F2", 18, 300), L, 54, { font: "F2", size: 18, col: C.deep });
-      d.text("Property valuation report", R, 40, { font: "F2", size: 16, col: C.deep, align: "right" });
-      d.text(made, R, 58, { size: 9.5, col: C.grey, align: "right" });
-      d.text("Ref " + String(r.id || "").slice(0, 8).toUpperCase(), R, 72, { size: 9, col: C.light, align: "right" });
-      d.y = 124;
-    } else {
+  const by = B ? B.name : "Valuation Secrets";
+  const header = () => {
+    if (B) {
+      d.fill(0, 46, 595, 4, C.olive);
       d.text(rpFit(B.name, "F2", 9, 220), L, 28, { font: "F2", size: 9, col: C.deep });
       d.text("Property valuation report · " + rpFit(rpTitle(r), "F1", 9, 280), R, 28, { size: 9, col: C.grey, align: "right" });
-      d.y = 74;
+    } else {
+      d.fill(0, 0, 595, 46, C.deep);
+      d.fill(0, 46, 595, 4, C.olive);
+      d.text("VALUATION SECRETS", L, 28, { font: "F2", size: 9, col: C.olive });
+      d.text("Instant Valuation report · " + rpFit(rpTitle(r), "F1", 9, 300), R, 28, { size: 9, col: C.white, align: "right" });
     }
+    d.y = 74;
   };
-  const need = (h) => { if (d.y + h > 770) { d.page(); header(false); } };
-  const heading = (s) => { need(40); d.text(s, L, d.y + 12, { font: "F2", size: 13, col: C.deep }); d.line(L, d.y + 19, R, d.y + 19, C.line); d.y += 32; };
-
-  header(true);
-  // Property
-  d.y = d.para(r.address || r.postcode, L, d.y + 4, W, { font: "F2", size: 16, col: C.teal, lh: 20 });
-  if (r.address) { d.text(r.postcode, L, d.y + 2, { size: 11, col: C.grey }); d.y += 16; }
-  d.y += 8;
+  const newPage = () => { d.page(); header(); };
+  const need = (h) => { if (d.y + h > 770) newPage(); };
+  // Section label: a dark tab with a rule across the page.
+  const heading = (s) => {
+    need(44);
+    const tw = rpWidth(rpAnsi(s), "F2", 10.5) + 20;
+    d.fill(L, d.y, tw, 20, C.deep);
+    d.text(s, L + 10, d.y + 14, { font: "F2", size: 10.5, col: C.white });
+    d.line(L, d.y + 20, R, d.y + 20, C.deep, 1.5);
+    d.y += 34;
+  };
+  // A raised tile: soft shadow, white face, thin border.
+  const tile = (x, y, w, h, accent) => {
+    d.fill(x + 1.5, y + 2, w, h, "#E3E8EA");
+    d.fill(x, y, w, h, C.white);
+    d.stroke(x, y, w, h, C.line, 0.6);
+    if (accent) d.fill(x, y, w, 3, accent);
+  };
   const det = r.details || {};
-  const facts = [
-    ["Property type", RP_TYPE[det.property_type] || "-"], ["Floor area", det.internal_area ? det.internal_area.toLocaleString("en-GB") + " sq ft" : "-"],
-    ["Bedrooms", det.bedrooms ?? "-"], ["Bathrooms", det.bathrooms ?? "-"],
-    ["Built", RP_AGE[det.construction_date] || "-"], ["Condition today", RP_FINISH[det.finish_quality] || "-"],
-    ["Outdoor space", RP_OUTDOOR[det.outdoor_space] || "-"], ["Off-street parking", det.off_street_parking === undefined ? "-" : det.off_street_parking ? det.off_street_parking + (det.off_street_parking === 1 ? " space" : " spaces") : "None"],
-  ];
-  if (r.asking && r.asking.used) facts.push(["Asking price", rpMoney(r.asking.price) + (r.asking.source === "listing" ? " (on the market now)" : " (seller's price)")]);
-  const colW = W / 2;
-  facts.forEach((f, i) => {
-    const x = L + (i % 2) * colW, y = d.y + Math.floor(i / 2) * 17;
-    d.text(f[0], x, y + 10, { size: 9, col: C.grey });
-    d.text(rpFit(String(f[1]), "F2", 9.5, colW - 110), x + 100, y + 10, { font: "F2", size: 9.5, col: C.ink });
-  });
-  d.y += Math.ceil(facts.length / 2) * 17 + 14;
+  const mk = r.market || null;
+  const dm = r.demand || null;
+  const pct = (x, signed) => (x === null || x === undefined || !isFinite(x) ? null : (signed && x > 0 ? "+" : "") + (Math.round(x * 1000) / 10).toFixed(1).replace(/\.0$/, "") + "%");
+  const typeName = (t, beds) => { const n = (RP_TYPE[avmType(t)] || RP_TYPE[t] || "home").toLowerCase().replace("flat or maisonette", "flat"); return beds ? `${beds} bedroom ${n}` : n.charAt(0).toUpperCase() + n.slice(1); };
 
-  // The three values
-  heading("The three values");
-  const vals = [
-    ["Value today", r.saleValue, r.confidence, "What the home is worth now, in its current condition."],
-    ["Refinance value (GDV)", r.refinanceValue, r.refinanceConfidence, "What it should be worth after a cosmetic refresh. The figure to use when planning a refinance."],
-    ["Resale value", r.resaleValue, r.resaleConfidence, "The realistic price once refreshed and back on the market, allowing for local trends and demand."],
-  ].filter((v) => v[1] > 0);
-  const gap = 12, bw = (W - gap * (vals.length - 1)) / vals.length, bh = 112;
-  vals.forEach((v, i) => {
-    const x = L + i * (bw + gap), y = d.y;
-    d.fill(x, y, bw, bh, C.tint);
-    d.fill(x, y, bw, 4, C.olive);
-    d.text(v[0], x + 12, y + 22, { font: "F2", size: 9.5, col: C.teal });
-    d.text(rpMoney(v[1]), x + 12, y + 48, { font: "F2", size: 20, col: C.deep });
-    if (v[2]) {
-      const c = v[2] === "high" ? C.olive : v[2] === "medium" ? "#C99A1E" : "#B5533C";
-      d.fill(x + 12, y + 57, 7, 7, c);
-      d.text(RP_CONF[v[2]] || "", x + 24, y + 64, { font: "F2", size: 8.5, col: C.ink });
-    }
-    d.para(v[3], x + 12, y + 80, bw - 24, { size: 7.8, col: C.grey, lh: 10 });
-  });
-  d.y += bh + 12;
-  d.y = d.para("Use these figures in your deal unless you have stronger evidence, such as a recent sale of a similar refurbished home nearby. Your refinance value (GDV) is deliberately cautious: it is based on the lower end of what similar refreshed homes nearby have sold for.", L, d.y + 8, W, { size: 9, col: C.grey, lh: 12.5 }) + 14;
-
-  // How we got this figure (Vincent, 4 Dec 2026)
-  if (r.explain && r.explain.lines && r.explain.lines.length) {
-    heading(r.explain.title || "How we got this figure");
-    for (const t of r.explain.lines) {
-      const lines = rpWrap(t, "F1", 9, W - 14);
-      need(lines.length * 12.5 + 4);
-      d.fill(L + 2, d.y + 4, 4, 4, C.teal);
-      d.y = d.para(t, L + 14, d.y + 9, W - 14, { size: 9, lh: 12.5 }) + 4;
-    }
-    d.y += 10;
-  }
-
-  // Why this confidence (plain sentences from the model)
-  if (r.reasons && r.reasons.length) {
-    heading("Why this confidence");
-    for (const t of r.reasons) {
-      const lines = rpWrap(t, "F1", 9, W - 14);
-      need(lines.length * 12.5 + 4);
-      d.fill(L + 2, d.y + 4, 4, 4, C.olive);
-      d.y = d.para(t, L + 14, d.y + 9, W - 14, { size: 9, lh: 12.5 }) + 4;
-    }
-    d.y += 10;
-  }
-
-  // Comparable sales
-  heading("Comparable sales used");
-  d.y = d.para("Completed sales from HM Land Registry, matched to floor areas from energy certificates. The sales that count most are listed first: similar homes, nearby and recent. The condition band shows where each sale sits among local sales by price per sq ft. Click an address to see the home on Google Maps.", L, d.y, W, { size: 8.8, col: C.grey, lh: 12 }) + 8;
-  const cols = [
-    { t: "Address", w: 158 }, { t: "Floor area", w: 58, r: 1 }, { t: "£ per sq ft", w: 56, r: 1 }, { t: "Distance", w: 54, r: 1 },
-    { t: "Price", w: 64, r: 1 }, { t: "Sold", w: 50, l: 10 }, { t: "Condition band", w: 69, l: 4 },
-  ];
-  const tableHead = () => {
-    d.fill(L, d.y, W, 18, C.teal);
-    let x = L + 6;
-    for (const c of cols) { d.text(c.t, c.r ? x + c.w - 6 : x + (c.l || 0), d.y + 12.5, { font: "F2", size: 8, col: C.white, align: c.r ? "right" : "left" }); x += c.w; }
-    d.y += 18;
-  };
-  const comps = r.comps || [];
-  if (!comps.length) {
-    d.y = d.para("No comparable sales were kept with this valuation.", L, d.y + 10, W, { size: 9.5 }) + 6;
+  // ---- Page 1: cover
+  d.fill(0, 0, 595, 700, "#EEF2F3");
+  if (B && B.logo && B.logo.w > 0 && B.logo.h > 0) {
+    const sc = Math.min(220 / B.logo.w, 60 / B.logo.h);
+    if (!d.image(B.logo.b64, L, 120 + (60 - B.logo.h * sc), B.logo.w * sc, B.logo.h * sc)) d.text(rpFit(B.name, "F2", 20, 400), L, 170, { font: "F2", size: 20, col: C.deep });
+  } else if (B) d.text(rpFit(B.name, "F2", 20, 400), L, 170, { font: "F2", size: 20, col: C.deep });
+  else { d.text("VALUATION SECRETS", L, 160, { font: "F2", size: 22, col: C.deep }); d.fill(L, 170, 60, 4, C.olive); }
+  tile(L, 196, W, 160, C.olive);
+  d.text(B ? "Property Valuation" : "Property Valuation", L + 22, 244, { font: "F2", size: 26, col: C.deep });
+  d.line(L, 270, R, 270, C.line, 0.8);
+  d.line(330, 270, 330, 356, C.line, 0.8);
+  const addrLines = rpWrap(r.address || r.postcode || "", "F1", 11, 260);
+  let cy = 296;
+  for (const l of addrLines.slice(0, 3)) { d.text(l, L + 22, cy, { size: 11, col: C.ink }); cy += 15; }
+  if (r.address) d.text(r.postcode || "", L + 22, cy, { size: 11, col: C.ink });
+  d.text("Created by", 350, 296, { size: 11, col: C.ink });
+  d.text(rpFit(by, "F1", 11, 190), 350, 311, { size: 11, col: C.ink });
+  d.text(made, 350, 326, { size: 11, col: C.ink });
+  d.text("Ref " + String(r.id || "").slice(0, 8).toUpperCase(), 350, 341, { size: 8.5, col: C.light });
+  if (!B) {
+    d.text("Instant Valuation", 297.5, 750, { font: "F2", size: 16, col: C.teal, align: "center" });
+    d.text("Three values from one search: value today, refinance value (GDV) and resale value", 297.5, 768, { size: 9, col: C.grey, align: "center" });
   } else {
-    tableHead();
-    comps.forEach((c, i) => {
-      if (d.y + 17 > 770) { d.page(); header(false); tableHead(); }
-      if (i % 2) d.fill(L, d.y, W, 17, C.tint);
-      const cells = [
-        c.address || "Nearby sale", c.sqft ? Math.round(c.sqft).toLocaleString("en-GB") + " sq ft" : "-", c.psf ? rpMoney(c.psf) : "-",
-        c.miles === null || !isFinite(c.miles) ? "-" : (c.miles < 0.1 ? "<0.1" : c.miles.toFixed(1)) + " miles", rpMoney(c.price), rpDate(c.date), RP_BAND[c.band] || "-",
-      ];
-      let x = L + 6;
-      cells.forEach((v, j) => {
-        const c2 = cols[j];
-        const s = j === 0 ? rpFit(v, "F1", 8.3, c2.w - 8) : String(v);
-        d.text(s, c2.r ? x + c2.w - 6 : x + (c2.l || 0), d.y + 11.8, { size: 8.3, col: j === 0 && c.address ? C.teal : C.ink, align: c2.r ? "right" : "left" });
-        if (j === 0 && c.address) d.link(x - 4, d.y, c2.w, 17, rpMapUrl(c.address, r.postcode));
-        x += c2.w;
-      });
-      d.y += 17;
+    const c = [B.phone, B.email, B.web].filter(Boolean).join(" · ");
+    if (c) d.text(rpFit(c, "F1", 9.5, W), 297.5, 750, { size: 9.5, col: C.grey, align: "center" });
+  }
+
+  // ---- Page 2: property summary and market insights
+  newPage();
+  heading("Your property summary");
+  d.y = d.para("This report gives an up-to-date view of the value of this home and its local market, for " + rpTitle(r) + ".", L, d.y + 2, W, { size: 10, col: C.ink, lh: 14 }) + 10;
+  const facts = [
+    ["Property type", RP_TYPE[det.property_type] || "-"], ["Total floor area", det.internal_area ? Math.round(det.internal_area).toLocaleString("en-GB") + " sq ft" : "-"], ["Year built", RP_AGE[det.construction_date] || "Not known"],
+    ["Reception rooms", r.receptions ?? "-"], ["Bedrooms", det.bedrooms ?? "-"], ["Bathrooms", det.bathrooms ?? "-"],
+    ["Condition today", RP_FINISH[det.finish_quality] || "-"], ["Tenure", r.tenure ? r.tenure.charAt(0).toUpperCase() + r.tenure.slice(1) : "-"], ["Outdoor space", RP_OUTDOOR[det.outdoor_space] || "-"],
+  ];
+  const tw3 = (W - 24) / 3;
+  facts.forEach((f, i) => {
+    const x = L + (i % 3) * (tw3 + 12), y = d.y + Math.floor(i / 3) * 54;
+    tile(x, y, tw3, 46);
+    d.text(f[0], x + tw3 / 2, y + 17, { size: 9, col: C.grey, align: "center" });
+    d.text(rpFit(String(f[1]), "F2", 12, tw3 - 14), x + tw3 / 2, y + 35, { font: "F2", size: 12, col: C.deep, align: "center" });
+  });
+  d.y += Math.ceil(facts.length / 3) * 54 + 2;
+  if (r.asking && r.asking.used) { d.text("Asking price: " + rpMoney(r.asking.price) + (r.asking.source === "listing" ? " (on the market now)" : " (seller's price)"), L, d.y + 8, { size: 9.5, col: C.grey }); d.y += 18; }
+  d.y += 8;
+
+  // Market insights
+  const area = mk && mk.district ? mk.district : String(r.postcode || "").split(" ")[0];
+  const stats = [];
+  if (mk && mk.change12m !== null && mk.change12m !== undefined) stats.push([pct(mk.change12m, true), `Average prices in ${area} over the last 12 months`]);
+  if (dm && dm.listings >= 3 && dm.daysOnMarket > 0) { const wk = Math.max(1, Math.round(dm.daysOnMarket / 7)); stats.push([wk + (wk === 1 ? " week" : " weeks"), "Typical time on the market for similar homes for sale near you"]); }
+  if (dm && dm.listings >= 3 && dm.underOffer !== null) stats.push([pct(dm.underOffer), `Of ${dm.listings} similar homes for sale near you are under offer`]);
+  if (mk && mk.sales12m > 0) stats.push([String(mk.sales12m), `Sales of similar homes nearby in the last 12 months` + (mk.median12m ? `, typically ${rpMoney(mk.median12m)}` : "")]);
+  if (dm && dm.listings >= 3 && dm.reducedShare !== null) stats.push([pct(dm.reducedShare), "Of similar homes for sale near you have cut their price" + (dm.typicalCutPct > 0 ? `, typically by ${dm.typicalCutPct}%` : "")]);
+  if (mk && mk.change5y !== null && mk.change5y !== undefined) stats.push([pct(mk.change5y, true), `Average prices in ${area} over the last 5 years`]);
+  const statRow = (list) => {
+    if (!list.length) return;
+    need(74);
+    list.forEach((st, i) => {
+      const x = L + i * (tw3 + 12), y = d.y;
+      tile(x, y, tw3, 64, C.olive);
+      d.text(st[0], x + 12, y + 28, { font: "F2", size: 18, col: C.deep });
+      d.para(st[1], x + 12, y + 43, tw3 - 24, { size: 8.3, col: C.grey, lh: 10.5 });
     });
-    d.line(L, d.y, R, d.y, C.line);
-    d.y += 12;
+    d.y += 74;
+  };
+  heading("Market insights");
+  statRow(stats.slice(0, 3));
+  statRow(stats.slice(3, 6));
+
+  // Price trend chart: this home's estimated value over 5 years (following the area trend) and the average sold
+  // price of similar homes nearby each year (Land Registry).
+  const pts = (mk && mk.areaPoints) || [];
+  const yearOf = (l) => { const m = /(19|20)\d{2}/.exec(String(l)); return m ? Number(m[0]) : null; };
+  const series = [];
+  if (pts.length >= 2 && r.saleValue > 0) {
+    const last = pts[pts.length - 1].value;
+    series.push({ name: "Estimated value of this home", col: C.teal, pts: pts.map((p) => ({ x: yearOf(p.label), y: Math.round(r.saleValue * p.value / last) })).filter((p) => p.x) });
+  }
+  const ty = ((mk && mk.typeYears) || []).filter((t) => t.median > 0);
+  const plural = { flat: "flats", terraced_house: "terraced houses", "semi-detached_house": "semi-detached houses", detached_house: "detached houses" }[det.property_type] || "homes";
+  if (ty.length >= 2) series.push({ name: `Average sold price of similar ${plural} nearby`, col: C.olive, pts: ty.map((t) => ({ x: t.year, y: t.median })) });
+  else if (pts.length >= 2) series.push({ name: `Average price in ${area}`, col: C.olive, pts: pts.map((p) => ({ x: yearOf(p.label), y: p.value })).filter((p) => p.x) });
+  if (series.length && series.some((s) => s.pts.length >= 2)) {
+    need(214);
+    const cx = L, cyy = d.y, cw = W, ch = 196;
+    tile(cx, cyy, cw, ch);
+    const px = cx + 62, pw = cw - 82, py = cyy + 16, ph = ch - 76;
+    const xs = series.flatMap((s) => s.pts.map((p) => p.x)), ys = series.flatMap((s) => s.pts.map((p) => p.y));
+    const x0 = Math.min(...xs), x1 = Math.max(...xs);
+    let y0 = Math.min(...ys), y1 = Math.max(...ys);
+    const pad = Math.max((y1 - y0) * 0.12, y1 * 0.03); y0 -= pad; y1 += pad;
+    const raw = (y1 - y0) / 4, mag = Math.pow(10, Math.floor(Math.log10(raw))), step = [1, 2, 2.5, 5, 10].map((k) => k * mag).find((k) => k >= raw);
+    y0 = Math.floor(y0 / step) * step; y1 = Math.ceil(y1 / step) * step;
+    const X = (x) => px + (x1 === x0 ? pw / 2 : ((x - x0) / (x1 - x0)) * pw), Y = (y) => py + ph - ((y - y0) / (y1 - y0)) * ph;
+    for (let v = y0; v <= y1 + 1; v += step) {
+      d.line(px, Y(v), px + pw, Y(v), "#E6ECEE", 0.5);
+      d.text(v >= 1e6 ? "£" + (v / 1e6).toFixed(2).replace(/0$/, "") + "m" : "£" + Math.round(v / 1000) + "k", px - 6, Y(v) + 3, { size: 7.5, col: C.grey, align: "right" });
+    }
+    for (let x = x0; x <= x1; x++) d.text(String(x), X(x), py + ph + 14, { size: 7.5, col: C.grey, align: "center" });
+    for (const s of series) {
+      for (let i = 1; i < s.pts.length; i++) d.line(X(s.pts[i - 1].x), Y(s.pts[i - 1].y), X(s.pts[i].x), Y(s.pts[i].y), s.col, 1.8);
+      for (const p of s.pts) d.fill(X(p.x) - 2.5, Y(p.y) - 2.5, 5, 5, s.col);
+    }
+    let ly = py + ph + 30;
+    for (const s of series) { d.fill(px, ly - 6, 10, 4, s.col); d.text(rpFit(s.name, "F1", 8.5, pw - 20), px + 16, ly - 2, { size: 8.5, col: C.ink }); ly += 13; }
+    d.y = cyy + ch + 8;
+    d.y = d.para(`Price change over the last ${x1 - x0} years. This home's past values follow the average price trend for ${area}; sold prices are yearly medians from HM Land Registry` + (mk && mk.sizeMatched ? " for homes of the same type and a similar size." : " for homes of the same type."), L, d.y + 4, W, { size: 8.3, col: C.grey, lh: 11 }) + 12;
+  }
+
+  // ---- Recent sales near you (cards)
+  const comps = r.comps || [];
+  newPage();
+  heading("Recent sales near you");
+  d.y = d.para("Completed sales from HM Land Registry, matched to floor areas from energy certificates. The sales that count most are listed first: similar homes, nearby and recent. Click an address to see the home on Google Maps.", L, d.y, W, { size: 8.8, col: C.grey, lh: 12 }) + 10;
+  if (!comps.length) d.y = d.para("No comparable sales were kept with this valuation.", L, d.y + 6, W, { size: 9.5 }) + 6;
+  const cw2 = (W - 14) / 2, chh = 86;
+  for (let i = 0; i < comps.length; i += 2) {
+    need(chh + 10);
+    for (let j = 0; j < 2 && i + j < comps.length; j++) {
+      const c = comps[i + j], x = L + j * (cw2 + 14), y = d.y;
+      tile(x, y, cw2, chh);
+      d.fill(x, y, 3, chh, c.sameStreet ? C.olive : C.teal);
+      const name = rpFit(c.address || "Nearby sale", "F2", 9.3, cw2 - (c.sameStreet ? 82 : 24));
+      d.text(name, x + 12, y + 16, { font: "F2", size: 9.3, col: C.teal });
+      if (c.address) d.link(x + 8, y + 4, cw2 - 12, 16, rpMapUrl(c.address, r.postcode));
+      if (c.sameStreet) d.text("Same street", x + cw2 - 10, y + 16, { font: "F2", size: 7.8, col: C.olive, align: "right" });
+      const lines = [
+        ["Distance", c.miles === null || !isFinite(c.miles) ? "-" : (c.miles < 0.1 ? "under 0.1" : c.miles.toFixed(2).replace(/0$/, "")) + " miles"],
+        ["Type", c.type ? typeName(c.type, c.bedrooms) : "-"],
+        ["Size", c.sqft ? Math.round(c.sqft).toLocaleString("en-GB") + " sq ft" + (c.psf ? "  (" + rpMoney(c.psf) + " per sq ft)" : "") : "-"],
+        ["Sold price", rpMoney(c.price)], ["Sold date", rpDate(c.date)],
+      ];
+      lines.forEach((l, k) => {
+        d.text(l[0] + ":", x + 12, y + 31 + k * 11, { size: 8.3, col: C.grey });
+        d.text(rpFit(String(l[1]), k === 3 ? "F2" : "F1", 8.3, cw2 - 82), x + 64, y + 31 + k * 11, { font: k === 3 ? "F2" : "F1", size: 8.3, col: C.ink });
+      });
+      if (c.band) d.text(RP_BAND[c.band] || "", x + cw2 - 10, y + chh - 8, { font: "F2", size: 7.8, col: c.band === "high_end" ? C.olive : c.band === "needs_work" ? "#B5533C" : C.grey, align: "right" });
+    }
+    d.y += chh + 10;
   }
   const b = r.psfQuartiles;
   if (b && b[0] > 0 && b[1] > 0) {
     need(30);
-    d.y = d.para(`Condition bands from ${r.sales || "the"} similar sales nearby: needs work under ${rpMoney(b[0])} per sq ft, refreshed ${rpMoney(b[0])} to ${rpMoney(b[1])}, high-end over ${rpMoney(b[1])}.`, L, d.y + 4, W, { size: 8.8, col: C.grey, lh: 12 }) + 10;
+    d.y = d.para(`Condition bands (bottom right of each sale) from ${r.sales || "the"} similar sales nearby: needs work under ${rpMoney(b[0])} per sq ft, refreshed ${rpMoney(b[0])} to ${rpMoney(b[1])}, high-end over ${rpMoney(b[1])}.`, L, d.y + 2, W, { size: 8.5, col: C.grey, lh: 11.5 }) + 12;
   }
+
+  // ---- Your valuation (tiles)
+  need(260);
+  heading("Your valuation");
+  const vals = [
+    ["Value today", r.saleValue, r.confidence, "What the home is worth now, in its current condition."],
+    ["Refinance value (GDV)", r.refinanceValue, r.refinanceConfidence, "Worth after a cosmetic refresh. The figure to plan a refinance on."],
+    ["Resale value", r.resaleValue, r.resaleConfidence, "The realistic price once refreshed and back on the market."],
+  ].filter((v) => v[1] > 0);
+  const gap = 12, bw = (W - gap * (vals.length - 1)) / vals.length, bh = 112;
+  vals.forEach((v, i) => {
+    const x = L + i * (bw + gap), y = d.y;
+    tile(x, y, bw, bh, C.olive);
+    d.text(v[0], x + bw / 2, y + 24, { font: "F2", size: 10, col: C.teal, align: "center" });
+    d.text(rpMoney(v[1]), x + bw / 2, y + 52, { font: "F2", size: 21, col: C.deep, align: "center" });
+    if (v[2]) {
+      const c = v[2] === "high" ? C.olive : v[2] === "medium" ? "#C99A1E" : "#B5533C";
+      const t = RP_CONF[v[2]] || "", tw = rpWidth(rpAnsi(t), "F2", 8.5) + 11;
+      d.fill(x + bw / 2 - tw / 2, y + 61, 7, 7, c);
+      d.text(t, x + bw / 2 - tw / 2 + 11, y + 68, { font: "F2", size: 8.5, col: C.ink });
+    }
+    const ls = rpWrap(v[3], "F1", 7.8, bw - 24);
+    ls.forEach((l, k) => d.text(l, x + bw / 2, y + 85 + k * 10, { size: 7.8, col: C.grey, align: "center" }));
+  });
+  d.y += bh + 12;
+  const ls = mk && mk.lastSale;
+  const more = [
+    ["Last sale", ls ? rpMoney(ls.price) : "Not found", ls ? rpDate(ls.date) : "None on the Land Registry record"],
+    ["Value today per sq ft", r.saleValue > 0 && det.internal_area > 0 ? rpMoney(r.saleValue / det.internal_area) : "-", det.internal_area ? "On " + Math.round(det.internal_area).toLocaleString("en-GB") + " sq ft" : ""],
+  ];
+  if (r.asking && r.asking.used) more.push(["Asking price", rpMoney(r.asking.price), r.asking.source === "listing" ? "On the market now" : "The seller's price"]);
+  else if (ls && r.saleValue > 0) more.push(["Change since last sale", pct(r.saleValue / ls.price - 1, true) || "-", "Value today against the last sale price"]);
+  more.forEach((m, i) => {
+    const x = L + i * (tw3 + 12), y = d.y;
+    tile(x, y, tw3, 66);
+    d.text(m[0], x + tw3 / 2, y + 19, { size: 9, col: C.grey, align: "center" });
+    d.text(m[1], x + tw3 / 2, y + 40, { font: "F2", size: 15, col: C.deep, align: "center" });
+    d.text(rpFit(m[2], "F1", 7.8, tw3 - 12), x + tw3 / 2, y + 56, { size: 7.8, col: C.grey, align: "center" });
+  });
+  d.y += 78;
+  d.y = d.para("Use these figures in your deal unless you have stronger evidence, such as a recent sale of a similar refurbished home nearby. Your refinance value (GDV) is deliberately cautious: it is based on the lower end of what similar refreshed homes nearby have sold for.", L, d.y + 4, W, { size: 9, col: C.grey, lh: 12.5 }) + 14;
+
+  // How we got this figure (Vincent, 4 Dec 2026)
+  const bullets = (title, list, col) => {
+    heading(title);
+    for (const t of list) {
+      const lines = rpWrap(t, "F1", 9, W - 14);
+      need(lines.length * 12.5 + 4);
+      d.fill(L + 2, d.y + 4, 4, 4, col);
+      d.y = d.para(t, L + 14, d.y + 9, W - 14, { size: 9, lh: 12.5 }) + 4;
+    }
+    d.y += 10;
+  };
+  if (r.explain && r.explain.lines && r.explain.lines.length) bullets(r.explain.title || "How we got this figure", r.explain.lines, C.teal);
+  if (r.reasons && r.reasons.length) bullets("Why this confidence", r.reasons, C.olive);
 
   // Method
   heading("How we worked it out");
   const method = [
     ["Sold prices", "Real completed sales from HM Land Registry, matched to floor areas from energy certificates. Similar homes nearby and recent sales count most, and the home's own last sale is brought up to date."],
-    ["Condition", "We group local sales into needs work, refreshed and high-end. The condition chosen for this home, or read from its listing screenshots, sets where it sits today."],
+    ["Condition", "We group local sales into needs work, refreshed and high-end. The condition chosen for this home, or read from its photos, sets where it sits today."],
     ["Asking price", "If the home is on the market, its asking price is taken into account, or the seller's asking price when one was entered. It guides the figure but never replaces the sales evidence."],
     ["The market", "Local price trends, time on the market, the share of homes under offer and recent price cuts shape the resale value."],
   ];
@@ -7727,27 +7865,36 @@ export function reportPdf(r) {
     d.text(t, L, d.y + 9, { font: "F2", size: 9, col: C.teal });
     d.y = d.para(s, L + 100, d.y + 9, W - 100, { size: 9, lh: 12.5 }) + 6;
   }
+  d.y += 6;
   heading("What the confidence levels mean");
   const conf = [
     ["High", "Plenty of recent sales of similar homes nearby, and they agree closely."],
     ["Medium", "Fewer similar sales, or their prices vary more."],
-    ["Low", "Limited or mixed evidence, for example few similar homes, an unusual floor area, or sources that disagree. Look closely at the comparable sales in this report."],
+    ["Low", "Limited or mixed evidence, for example few similar homes, an unusual floor area, or sources that disagree. Look closely at the recent sales in this report."],
   ];
   for (const [t, s] of conf) {
     need(30);
     d.text(t, L, d.y + 9, { font: "F2", size: 9, col: C.teal });
     d.y = d.para(s, L + 100, d.y + 9, W - 100, { size: 9, lh: 12.5 }) + 6;
   }
+  d.y += 6;
+  if (!B) {
+    heading("About us");
+    d.y = d.para("Valuation Secrets helps UK property investors value deals quickly and with confidence. Instant Valuation gives three values from one search: what a home is worth today, what it should be worth after a cosmetic refresh (the refinance value, or GDV) and the realistic resale price. Every figure is built from real completed sales, energy certificate floor areas and live market data, and comes with the evidence behind it, so you can use this report to support, or challenge, a valuation.", L, d.y, W, { size: 9, lh: 12.5 }) + 10;
+  }
+  need(60);
+  d.y = d.para("This report was produced automatically by computer, without an inspection of the property or its legal documents. The figures are estimates for general information, based on the data available on the date of the report, and we cannot guarantee that the data is complete or accurate. It is not a RICS valuation.", L, d.y + 4, W, { size: 8, col: C.grey, lh: 11 }) + 6;
 
-  // Footer on every page
+  // Footer on every page but the cover
   const n = d.pages.length;
   d.pages.forEach((ops, i) => {
+    if (i === 0) return;
     d.ops = ops;
     d.line(L, 790, R, 790, C.line);
     d.text("Automated estimate, not a RICS valuation. Based on sales and market data available on " + made + ".", L, 804, { size: 7.8, col: C.grey });
-    const by = B ? rpFit("Prepared by " + [B.name, B.phone, B.email, B.web].filter(Boolean).join(" · "), "F1", 7.8, W - 70)
+    const foot = B ? rpFit("Prepared by " + [B.name, B.phone, B.email, B.web].filter(Boolean).join(" · "), "F1", 7.8, W - 70)
       : "Valuation Secrets is a trading name of Wealth Dragons UK Ltd. valuationsecrets.co.uk";
-    d.text(by, L, 816, { size: 7.8, col: C.light });
+    d.text(foot, L, 816, { size: 7.8, col: C.light });
     d.text(`Page ${i + 1} of ${n}`, R, 816, { size: 7.8, col: C.light, align: "right" });
   });
   return d.bytes();
