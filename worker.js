@@ -230,6 +230,7 @@ export default {
   async scheduled(event, env, ctx) {
     if (env.USAGE) ctx.waitUntil(avmDbCron(env).catch((e) => console.error("db cron failed", e && e.message)));
     if (env.USAGE) ctx.waitUntil(refCron(env).catch((e) => console.error("referral cron failed", e && e.message)));
+    if (env.USAGE) ctx.waitUntil(incompleteCron(env).catch((e) => console.error("incomplete cron failed", e && e.message)));
   },
 };
 
@@ -5488,6 +5489,36 @@ export async function rejoined(env, m) {
   return (await vsSubscriptions(env, m.email)).some((x) => !x.cancel_at_period_end && !gone.has(x.id));
 }
 
+// The status Stripe gives the member's newest Valuation Secrets subscription, when it has settled: "active" or
+// "trialing" (null while it is still incomplete or if there is none).
+export async function stripeLiveStatus(env, email) {
+  const subs = await vsSubscriptions(env, email, true);
+  const s = subs[0];
+  return s && (s.status === "active" || s.status === "trialing") ? s.status : null;
+}
+// Cron: members GHL left on "incomplete". Once Stripe shows the payment went through, switch them on, send the
+// "Create your account" email and count them for referrals.
+async function incompleteCron(env) {
+  if (!env.STRIPE_KEY) return;
+  const page = await env.USAGE.list({ prefix: "incpend:" });
+  for (const k of page.keys.slice(0, 50)) {
+    const id = k.name.slice(8);
+    try {
+      const old = await getMember(env, id);
+      if (!old || old.status !== "incomplete" || !old.email) { await env.USAGE.delete(k.name); continue; }
+      const live = await stripeLiveStatus(env, old.email);
+      if (!live) continue;
+      let m = await saveMember(env, { id, status: live, incompleteFixed: new Date().toISOString() });
+      await env.USAGE.delete(k.name);
+      if (m.active && !m.pw && !m.setupSent && m.email && env.GHL_API_TOKEN) {
+        try { await sendLoginLink(env, m, await makeLink(env, m, "setup"), "setup"); await env.USAGE.put("member:" + m.id, JSON.stringify({ ...m, setupSent: new Date().toISOString() })); }
+        catch (e) { console.error("account email failed", e && e.message); }
+      }
+      await refAfterHook(env, old, await getMember(env, id));
+    } catch (e) { console.error("incomplete check failed", id, e && e.message); }
+  }
+}
+
 async function underLimit(env, key, max, ttl) {
   const n = parseInt((await env.USAGE.get(key)) || "0", 10);
   if (n >= max) return false;
@@ -5568,7 +5599,15 @@ async function handleGhlHook(request, env, cors) {
   }
   const plan = planFrom(b.plan) || (old && old.plan) || "";
   if (!plan) return json({ error: "Unknown plan." }, 400, cors);
-  const status = String(b.status || (old ? old.status : "active")).toLowerCase().trim().replace(/[\s-]+/g, "_").slice(0, 30);
+  let status = String(b.status || (old ? old.status : "active")).toLowerCase().trim().replace(/[\s-]+/g, "_").slice(0, 30);
+  // GHL can report a plan paid at checkout as "incomplete" (Stripe hasn't confirmed the first payment yet) and send
+  // nothing after it clears. Ask Stripe now; if it still isn't settled, the cron asks again (incpend:<id>, 2 days).
+  let incPending = false;
+  if (status === "incomplete" && env.STRIPE_KEY) {
+    const em = cleanEmail(b.email) || (old && old.email) || "";
+    try { const live = em && (await stripeLiveStatus(env, em)); if (live) status = live; else incPending = !!em; }
+    catch (e) { incPending = !!em; console.error("stripe status check failed", e && e.message); }
+  }
   // After an upgrade the member briefly has two subscriptions. News about the OLD one (its
   // cancellation, or a renewal before it is cancelled) must not switch them off or back down.
   const incoming = planFrom(b.plan);
@@ -5611,6 +5650,7 @@ async function handleGhlHook(request, env, cors) {
       }
     } catch (e) { console.error("repeat trial check failed", e && e.message); }
   }
+  if (incPending) await env.USAGE.put("incpend:" + id, "1", { expirationTtl: 2 * 86400 });
   await refAfterHook(env, old, m2);
   if (m2 !== m) return json({ ok: true, member: memberView(m2), ...(m2.trialRepeat && m2.trialRepeat !== m.trialRepeat ? { trialRepeat: m2.trialRepeat } : {}) }, 200, cors);
   // First time we see an active member with no password: email the "Create your account" link (once).
