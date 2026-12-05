@@ -65,7 +65,7 @@ test("branded report PDF: Partner's logo and name, no Valuation Secrets", () => 
   const out = { postcode: "LS6 3HN", address: "10 Bennett Road", details: {}, saleValue: 395000, confidence: "medium" };
   const r = reportRecord(out, "a".repeat(20), "m1", "2026-12-04T10:00:00Z");
   const plain = Array.from(reportPdf(r), (c) => String.fromCharCode(c)).join("");
-  assert.ok(plain.includes("VALUATION SECRETS"));
+  assert.ok(/\/Subtype \/Image \/Width 640 \/Height 192/.test(plain), "Valuation Secrets logo on the plain report");
   r.brand = { name: "Northgate Property Partners", phone: "0113 496 0000", colour: "#7A1F3D", accent: "#C08A2B", logo: { b64: LOGO, w: 600, h: 180 } };
   const s = Array.from(reportPdf(r), (c) => String.fromCharCode(c)).join("");
   assert.ok(!/valuation secrets|wealth dragons|instant valuation/i.test(s));

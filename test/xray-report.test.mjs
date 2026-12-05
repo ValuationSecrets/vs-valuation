@@ -49,7 +49,9 @@ test("refinance only, personal buyer: rent test at 145% can limit the loan", () 
 test("X-Ray PDF holds the deal sections and the whole valuation report", () => {
   const s = Array.from(xrayPdf(r, { strategy: "both", funding: "bridging" }), (c) => String.fromCharCode(c)).join("");
   assert.ok(s.startsWith("%PDF-1.4") && s.trimEnd().endsWith("%%EOF"));
-  for (const t of ["Equity X-Ray", "Our offer advice", "Refinance plan", "Flip plan", "What if values or rent come in lower?", "Works and assumptions",
+  for (const t of ["Equity X-Ray", "Summary and recommendation", "Flip or refinance? The two exits side by side", "Refinance: what each purchase price means", "Flip: what each purchase price means",
+    "If the lender's valuation or the rent comes in lower", "How to negotiate, the risks, and our assumptions", "Full valuation report",
     "The home", "The local market", "The three values", "Rent and yield", "The sales behind the figures", "Our method", "not a RICS valuation"]) assert.ok(s.includes(t), t);
-  assert.ok(!/hometrack|auction|claude|anthropic|\bEIG\b/i.test(s));
+  assert.ok(!/hometrack|auction|claude|anthropic|\bEIG\b|instant equity|\bIEE\b/i.test(s));
+  assert.ok(s.includes("/MediaBox [0 0 842 595]") && s.includes("/MediaBox [0 0 595 842]"), "landscape deal pages, portrait appendix");
 });
