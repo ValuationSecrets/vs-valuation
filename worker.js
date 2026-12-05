@@ -7601,6 +7601,33 @@ export function rpPalette(B) {
   const acc = ok(B.accent) ? B.accent : main;
   return { ...RP_C, deep: main, teal: main, olive: acc };
 }
+// The recommended comparable (Vincent, 5 Dec 2026): when value today has Medium or Low confidence, the sale most like
+// the home. Same rule as the result card's compare add-on (addon5m-compare.html, recPick): of the first 8 sales,
+// the lowest score of size gap % + miles x 40 + months ago x 0.6 + 8 per bedroom apart + 20 for another type - 5 same street.
+export function rpRecommend(r) {
+  const conf = String(r.confidence || "").toLowerCase();
+  if (conf !== "medium" && conf !== "low") return null;
+  const det = r.details || {}, sqft = det.internal_area, beds = det.bedrooms ?? null, type = det.property_type;
+  const now = new Date(r.at || Date.now()).getTime();
+  const monthsAgo = (d) => { const t = new Date(d).getTime(); return isNaN(t) ? null : Math.max(0, Math.round((now - t) / 2629800000)); };
+  const sales = (r.comps || []).slice(0, 8);
+  let best = 1e9, pick = null;
+  for (const x of sales) {
+    if (!x || !(x.price > 0)) continue;
+    const ago = monthsAgo(x.date), mi = x.miles !== null && x.miles !== undefined && x.miles !== "" ? Number(x.miles) : x.sameStreet ? 0 : 0.5;
+    const sc = (x.sqft && sqft ? Math.abs(x.sqft / sqft - 1) * 100 : 25) + mi * 40 + (ago !== null ? ago * 0.6 : 12) + (x.bedrooms && beds !== null && x.bedrooms !== beds ? 8 * Math.abs(x.bedrooms - beds) : 0) + (type && x.type && x.type !== type ? 20 : 0) - (x.sameStreet ? 5 : 0);
+    if (sc < best) { best = sc; pick = x; }
+  }
+  if (!pick) return null;
+  const bits = [], ago = monthsAgo(pick.date);
+  if (pick.sameStreet) bits.push("on your street");
+  else if (pick.miles !== null && pick.miles !== undefined && pick.miles !== "") bits.push(Number(pick.miles) < 0.1 ? "under 0.1 miles away" : Number(pick.miles).toFixed(1) + " miles away");
+  if (pick.sqft && sqft) { const dp = Math.round((pick.sqft / sqft - 1) * 100); bits.push(Math.abs(dp) < 5 ? "about the same size" : Math.abs(dp) + "% " + (dp > 0 ? "bigger" : "smaller")); }
+  if (pick.bedrooms && beds !== null && pick.bedrooms === beds) bits.push("same bedrooms");
+  if (ago !== null) bits.push("sold " + (ago < 1 ? "this month" : ago + " month" + (ago === 1 ? "" : "s") + " ago"));
+  return { sale: pick, why: bits.join(", ") };
+}
+
 // Layout (5 Dec 2026, Vincent: "as close to [a lender-style AVM report] as possible"): a cover page, the property
 // summary as tiles, market insights (local trend chart, time on market, homes under offer, price cuts), recent sales
 // near you as cards, the valuation as tiles, then how we got the figures, the confidence and the method.
@@ -7692,8 +7719,8 @@ export function reportPdf(r) {
   const steps = [
     ["Check the details", "Make sure the property summary is right. Floor area moves the figures most. If anything is wrong, press Improve this valuation on your result and value it again for free."],
     ["Read the market", "Market insights show whether prices nearby are rising or slowing and how quickly homes are selling."],
+    ["Use the figures", "Value today helps you judge the asking price and your offer. The refinance value (GDV) is the figure to plan a refinance on. The resale value is the figure to plan a flip on. If confidence is Medium or Low, follow our recommendation under the figures."],
     ["Compare the sales", "Recent sales near you are the evidence behind the figures. Find the two or three most like this home and compare their price per sq ft."],
-    ["Use the figures", "Value today helps you judge the asking price and your offer. The refinance value (GDV) is the figure to plan a refinance on. The resale value is the figure to plan a flip on."],
     ["Share it", "Send this report to a lender, broker, agent or seller to support your figures, or to challenge theirs, pointing to the closest sales."],
   ];
   steps.forEach((st, i) => {
@@ -7791,46 +7818,8 @@ export function reportPdf(r) {
     d.y = d.para(`Price change over the last ${x1 - x0} years. This home's past values follow the average price trend for ${area}; sold prices are yearly medians from HM Land Registry` + (mk && mk.sizeMatched ? " for homes of the same type and a similar size." : " for homes of the same type."), L, d.y + 4, W, { size: 8.3, col: C.grey, lh: 11 }) + 12;
   }
 
-  // ---- Recent sales near you (cards)
-  const comps = r.comps || [];
-  newPage();
-  heading("Recent sales near you");
-  tip("Pick the two or three sales most like this home: on the same street or closest, a similar size, and sold in the last 12 to 18 months. Compare price per sq ft rather than price, as it allows for size. The condition band shows whether a sale was a home needing work, a refreshed home or a high-end one: refreshed sales are the best check on your refinance value (GDV), and sales needing work on what to pay today.");
-  d.y = d.para("Completed sales from HM Land Registry, matched to floor areas from energy certificates. The sales that count most are listed first: similar homes, nearby and recent. Click an address to see the home on Google Maps.", L, d.y, W, { size: 8.8, col: C.grey, lh: 12 }) + 10;
-  if (!comps.length) d.y = d.para("No comparable sales were kept with this valuation.", L, d.y + 6, W, { size: 9.5 }) + 6;
-  const cw2 = (W - 14) / 2, chh = 86;
-  for (let i = 0; i < comps.length; i += 2) {
-    need(chh + 10);
-    for (let j = 0; j < 2 && i + j < comps.length; j++) {
-      const c = comps[i + j], x = L + j * (cw2 + 14), y = d.y;
-      tile(x, y, cw2, chh);
-      d.fill(x, y, 3, chh, c.sameStreet ? C.olive : C.teal);
-      const name = rpFit(c.address || "Nearby sale", "F2", 9.3, cw2 - (c.sameStreet ? 82 : 24));
-      d.text(name, x + 12, y + 16, { font: "F2", size: 9.3, col: C.teal });
-      if (c.address) d.link(x + 8, y + 4, cw2 - 12, 16, rpMapUrl(c.address, r.postcode));
-      if (c.sameStreet) d.text("Same street", x + cw2 - 10, y + 16, { font: "F2", size: 7.8, col: C.olive, align: "right" });
-      const lines = [
-        ["Distance", c.miles === null || !isFinite(c.miles) ? "-" : (c.miles < 0.1 ? "under 0.1" : c.miles.toFixed(2).replace(/0$/, "")) + " miles"],
-        ["Type", c.type ? typeName(c.type, c.bedrooms) : "-"],
-        ["Size", c.sqft ? Math.round(c.sqft).toLocaleString("en-GB") + " sq ft" + (c.psf ? "  (" + rpMoney(c.psf) + " per sq ft)" : "") : "-"],
-        ["Sold price", rpMoney(c.price)], ["Sold date", rpDate(c.date)],
-      ];
-      lines.forEach((l, k) => {
-        d.text(l[0] + ":", x + 12, y + 31 + k * 11, { size: 8.3, col: C.grey });
-        d.text(rpFit(String(l[1]), k === 3 ? "F2" : "F1", 8.3, cw2 - 82), x + 64, y + 31 + k * 11, { font: k === 3 ? "F2" : "F1", size: 8.3, col: C.ink });
-      });
-      if (c.band) d.text(RP_BAND[c.band] || "", x + cw2 - 10, y + chh - 8, { font: "F2", size: 7.8, col: c.band === "high_end" ? C.olive : c.band === "needs_work" ? "#B5533C" : C.grey, align: "right" });
-    }
-    d.y += chh + 10;
-  }
-  const b = r.psfQuartiles;
-  if (b && b[0] > 0 && b[1] > 0) {
-    need(30);
-    d.y = d.para(`Condition bands (bottom right of each sale) from ${r.sales || "the"} similar sales nearby: needs work under ${rpMoney(b[0])} per sq ft, refreshed ${rpMoney(b[0])} to ${rpMoney(b[1])}, high-end over ${rpMoney(b[1])}.`, L, d.y + 2, W, { size: 8.5, col: C.grey, lh: 11.5 }) + 12;
-  }
-
   // ---- Your valuation (tiles)
-  need(260);
+  newPage();
   heading("Your valuation");
   tip("Value today: compare it with the asking price to judge your offer. Refinance value (GDV): the figure to plan your refinance on; it is filled in for you in the Deal Stacker. Resale value: the realistic sale price after a refresh, to plan a flip on. The confidence under each figure shows how much evidence supports it: with Low confidence, lean on the closest sales in this report.");
   const vals = [
@@ -7870,6 +7859,60 @@ export function reportPdf(r) {
   });
   d.y += 78;
   d.y = d.para("Use these figures in your deal unless you have stronger evidence, such as a recent sale of a similar refurbished home nearby. Your refinance value (GDV) is deliberately cautious: it is based on the lower end of what similar refreshed homes nearby have sold for.", L, d.y + 4, W, { size: 9, col: C.grey, lh: 12.5 }) + 14;
+
+  // Medium or Low confidence: point the member to the closest match (Vincent, 5 Dec 2026), same pick as the result card.
+  const rec = rpRecommend(r);
+  if (rec) {
+    const c = rec.sale, conf = r.confidence === "low" ? "Low" : "Medium";
+    const est = c.sqft > 0 && det.internal_area > 0 ? Math.round((c.price / c.sqft) * det.internal_area / 1000) * 1000 : null;
+    const gapPct = est && r.saleValue > 0 ? Math.round((est / r.saleValue - 1) * 100) : null;
+    const txt = `Our confidence in value today is ${conf}, because ${r.confidence === "low" ? "the evidence nearby is thin or mixed" : "there are fewer similar sales, or their prices vary more"}. So before you rely on it, check it against the sale most like your home: ${c.address || "the recommended sale"} (${rec.why}), which sold for ${rpMoney(c.price)}` + (c.psf ? ` at ${rpMoney(c.psf)} per sq ft` : "") + "." +
+      (est ? ` At that price per sq ft, your home's ${Math.round(det.internal_area).toLocaleString("en-GB")} sq ft points to about ${rpMoney(est)}` + (gapPct !== null ? (Math.abs(gapPct) <= 5 ? `, close to our figure, which supports it.` : `, ${Math.abs(gapPct)}% ${gapPct > 0 ? "above" : "below"} our figure.`) : ".") : "") +
+      " What we recommend: look at this sale first (it is marked Recommended below). If it is close to our figure, use our figures with confidence. If it is well apart, ask why: condition, size, position or when it sold. Then add photos of the home or correct the floor area and value it again, as this firms up the figure.";
+    tip(txt, "Our recommendation");
+  }
+
+  // ---- Recent sales near you (cards)
+  const recSale = rpRecommend(r);
+  const comps = recSale ? [recSale.sale, ...(r.comps || []).filter((c) => c !== recSale.sale)] : r.comps || [];
+  need(250);
+  heading("Recent sales near you");
+  tip("Pick the two or three sales most like this home: on the same street or closest, a similar size, and sold in the last 12 to 18 months. Compare price per sq ft rather than price, as it allows for size. The condition band shows whether a sale was a home needing work, a refreshed home or a high-end one: refreshed sales are the best check on your refinance value (GDV), and sales needing work on what to pay today.");
+  d.y = d.para("Completed sales from HM Land Registry, matched to floor areas from energy certificates. The sales that count most are listed first: similar homes, nearby and recent." + (recSale ? " When confidence is Medium or Low, the closest match to your home comes first, marked Recommended." : "") + " Click an address to see the home on Google Maps.", L, d.y, W, { size: 8.8, col: C.grey, lh: 12 }) + 10;
+  if (!comps.length) d.y = d.para("No comparable sales were kept with this valuation.", L, d.y + 6, W, { size: 9.5 }) + 6;
+  const cw2 = (W - 14) / 2, chh = 86;
+  for (let i = 0; i < comps.length; i += 2) {
+    need(chh + 10);
+    for (let j = 0; j < 2 && i + j < comps.length; j++) {
+      const c = comps[i + j], x = L + j * (cw2 + 14), y = d.y;
+      const isRec = recSale && c === recSale.sale;
+      tile(x, y, cw2, chh);
+      if (isRec) d.stroke(x, y, cw2, chh, C.olive, 1.8);
+      d.fill(x, y, 3, chh, c.sameStreet || isRec ? C.olive : C.teal);
+      const name = rpFit(c.address || "Nearby sale", "F2", 9.3, cw2 - (c.sameStreet || isRec ? 92 : 24));
+      d.text(name, x + 12, y + 16, { font: "F2", size: 9.3, col: C.teal });
+      if (c.address) d.link(x + 8, y + 4, cw2 - 12, 16, rpMapUrl(c.address, r.postcode));
+      if (isRec) { const tw = rpWidth("Recommended", "F2", 7.8) + 12; d.fill(x + cw2 - 8 - tw, y + 7, tw, 13, C.olive); d.text("Recommended", x + cw2 - 14, y + 16.5, { font: "F2", size: 7.8, col: C.white, align: "right" }); }
+      else if (c.sameStreet) d.text("Same street", x + cw2 - 10, y + 16, { font: "F2", size: 7.8, col: C.olive, align: "right" });
+      const lines = [
+        ["Distance", c.miles === null || !isFinite(c.miles) ? "-" : (c.miles < 0.1 ? "under 0.1" : c.miles.toFixed(2).replace(/0$/, "")) + " miles"],
+        ["Type", c.type ? typeName(c.type, c.bedrooms) : "-"],
+        ["Size", c.sqft ? Math.round(c.sqft).toLocaleString("en-GB") + " sq ft" + (c.psf ? "  (" + rpMoney(c.psf) + " per sq ft)" : "") : "-"],
+        ["Sold price", rpMoney(c.price)], ["Sold date", rpDate(c.date)],
+      ];
+      lines.forEach((l, k) => {
+        d.text(l[0] + ":", x + 12, y + 31 + k * 11, { size: 8.3, col: C.grey });
+        d.text(rpFit(String(l[1]), k === 3 ? "F2" : "F1", 8.3, cw2 - 82), x + 64, y + 31 + k * 11, { font: k === 3 ? "F2" : "F1", size: 8.3, col: C.ink });
+      });
+      if (c.band) d.text(RP_BAND[c.band] || "", x + cw2 - 10, y + chh - 8, { font: "F2", size: 7.8, col: c.band === "high_end" ? C.olive : c.band === "needs_work" ? "#B5533C" : C.grey, align: "right" });
+    }
+    d.y += chh + 10;
+  }
+  const b = r.psfQuartiles;
+  if (b && b[0] > 0 && b[1] > 0) {
+    need(30);
+    d.y = d.para(`Condition bands (bottom right of each sale) from ${r.sales || "the"} similar sales nearby: needs work under ${rpMoney(b[0])} per sq ft, refreshed ${rpMoney(b[0])} to ${rpMoney(b[1])}, high-end over ${rpMoney(b[1])}.`, L, d.y + 2, W, { size: 8.5, col: C.grey, lh: 11.5 }) + 12;
+  }
 
   // How we got this figure (Vincent, 4 Dec 2026)
   const bullets = (title, list, col) => {
