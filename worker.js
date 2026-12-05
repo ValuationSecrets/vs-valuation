@@ -2425,6 +2425,32 @@ async function epcNeighbourSqft(env, pc, address) {
   return areas.length ? avmMedian(areas) : null;
 }
 
+// "This is wrong" reasons a member can give for correcting data we hold (AVM_LOCK_DATA, 5 Dec 2026).
+export const CORRECTION_REASONS = {
+  area: { extended: "extended or loft converted since the energy certificate", epc_wrong: "the energy certificate figure looks wrong", floor_plan: "a floor plan gives a different figure" },
+  condition: { refurbished: "refurbished since the photos", worse: "in worse condition than the photos show", partial: "the photos don't show the whole home" },
+  garden: { shared_title: "one title covers several homes", wrong_plot: "the plot outline looks wrong" },
+};
+export function parseCorrections(c) {
+  const out = {};
+  if (!c || typeof c !== "object") return out;
+  for (const k of Object.keys(CORRECTION_REASONS)) { const r = c[k] && typeof c[k] === "object" ? c[k].reason : c[k]; if (typeof r === "string" && CORRECTION_REASONS[k][r]) out[k] = r; }
+  return out;
+}
+// A member correction of our data lowers confidence one step (however many fields they corrected) and says why.
+export function applyCorrectionConfidence(a, checks) {
+  const fixed = Object.entries(checks || {}).filter(([, v]) => v && v.source === "member");
+  if (!fixed.length) return a;
+  const down = (c) => (c === "high" ? "medium" : c === "medium" ? "low" : c);
+  a.confidence = down(a.confidence);
+  if (a.refinanceConfidence) a.refinanceConfidence = down(a.refinanceConfidence);
+  if (a.resaleConfidence) a.resaleConfidence = down(a.resaleConfidence);
+  const what = { area: "floor area", condition: "condition", garden: "garden size" };
+  const txt = fixed.map(([k, v]) => `the ${what[k]} (${CORRECTION_REASONS[k][v.reason]})`).join(" and ");
+  a.reasons = [`You corrected ${txt}, so we used your figure and lowered confidence one step.`, ...(a.reasons || [])].slice(0, 6);
+  return a;
+}
+
 // Floor-area notes for the card: an old certificate may miss an extension; a typed figure far from the certificate.
 export function epcAreaNotes(epc, memberSqft, now) {
   if (!epc) return [];
@@ -2655,6 +2681,17 @@ async function handlePd(request, env, url, cors, ctx, testId) {
         photoOverrule = { chosen: p.finish_quality, photos: lr.finish };
         p.finish_quality = lr.finish;
       }
+      // Our data wins over typed-in details (AVM_LOCK_DATA=1, Vincent 5 Dec 2026): photos set the condition and the
+      // home's own energy certificate sets the floor area. The member can only correct one with a reason; then we use
+      // their figure, lower confidence one step and log it.
+      const dataLock = env.AVM_LOCK_DATA === "1" || (id === "avmtest-runner" && b.testLock === true); // the test runner can preview it
+      const corrections = dataLock ? parseCorrections(b.corrections) : {};
+      const dataChecks = {};
+      if (dataLock && lr && lr.finish) {
+        if (corrections.condition && photoOverrule) { p.finish_quality = photoOverrule.chosen; photoOverrule = null; dataChecks.condition = { source: "member", reason: corrections.condition, photos: lr.finish }; }
+        else if (corrections.condition) dataChecks.condition = { source: "member", reason: corrections.condition, photos: lr.finish };
+        else dataChecks.condition = { source: "photos" };
+      }
       // The EPC address list already ends in the postcode; drop it so the card doesn't show it twice (4 Dec 2026).
       const address = String(b.address || "").replace(/[<>]/g, "").trim().slice(0, 120).replace(/,?\s*[A-Z]{1,2}[0-9][0-9A-Z]?\s*[0-9][A-Z]{2}\s*$/i, "").trim();
       const askingPrice = int(String(b.askingPrice == null ? "" : b.askingPrice).replace(/[£,\s]/g, ""), 10000, 20000000);
@@ -2662,6 +2699,19 @@ async function handlePd(request, env, url, cors, ctx, testId) {
       const extra = { refurbMonths: int(b.refurbMonths, 0, 24), subjectCutPct: askingPrice && firstAsking && firstAsking > askingPrice ? Math.round((1 - askingPrice / firstAsking) * 1000) / 10 : null };
 
       const month = pdMonth();
+      if (dataLock && address) {
+        try {
+          const own = await epcForAddress(env, pc, address);
+          if (own && own.sqft >= 300) {
+            if (corrections.area) dataChecks.area = { source: "member", reason: corrections.area, epc: Math.round(own.sqft), epcDate: own.date || null };
+            else {
+              if (Math.abs(p.internal_area / own.sqft - 1) > 0.02) dataChecks.area = { source: "epc", typed: p.internal_area, epcDate: own.date || null };
+              else dataChecks.area = { source: "epc", epcDate: own.date || null };
+              p.internal_area = Math.round(own.sqft);
+            }
+          }
+        } catch (e) {}
+      }
       const cacheKey = "pdval:" + (await sha(JSON.stringify(p)));
       const counterKey = `pdv:${month}:${pool}`;
       const used = parseInt((await env.USAGE.get(counterKey)) || "0", 10);
@@ -2730,6 +2780,7 @@ async function handlePd(request, env, url, cors, ctx, testId) {
           const rooms = epc && epc.rooms > 0 ? epc.rooms : p.receptions > 0 && p.bedrooms > 0 ? p.bedrooms + p.receptions : null;
           const a = await avmForProperty(env, pc, { ...p, ...extra, areaTrusted: !!epc, neighbourSqft, habitableRooms: rooms }, v.estimate, address, askingPrice);
           if (a) a.reasons = [...(a.reasons || []), ...epcAreaNotes(epc, p.internal_area)].slice(0, 5);
+          if (a && a.ok) applyCorrectionConfidence(a, dataChecks);
           out.floorArea = { used: p.internal_area, epc: epc ? epc.sqft : null, epcDate: epc ? epc.date : null, neighbours: neighbourSqft };
           out.avm = a;
           if (a && a.ok) {
@@ -2745,6 +2796,7 @@ async function handlePd(request, env, url, cors, ctx, testId) {
           }
         } catch (e) { console.error("avm failed", e && e.message); }
       }
+      if (Object.keys(dataChecks).length) out.dataChecks = dataChecks;
       // Tenure and terrace position (4 Dec 2026). "unknown" tenure: the home's own Land Registry sales, else flats leasehold.
       try {
         let tenure = pick(String(b.tenure || ""), ["freehold", "leasehold"]) || null, tenureSource = tenure ? "member" : null;
@@ -7616,6 +7668,7 @@ async function logValuation(env, member, item, out, photoSurvey) {
       conditionSource: out.conditionSource || null,
       photoFinish: out.photoRead ? out.photoRead.finish || "none" : null,
       photoSurvey: photoSurvey || undefined,
+      dataChecks: out.dataChecks || undefined,
     };
     await env.USAGE.put(key, JSON.stringify(rec), { expirationTtl: HISTORY_TTL });
   } catch (e) { console.error("valuation log failed", e && e.message); }
