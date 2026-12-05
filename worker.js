@@ -5315,7 +5315,22 @@ async function handleAvmTest(env, url, cors) {
       const f = url.searchParams.get("f") || "";
       if (!/^[A-Za-z_]{3,80}\.zip$/.test(f)) return json({ error: "file" }, 400, cors);
       const h = {}; const range = request.headers.get("Range"); if (range && /^bytes=\d*-\d*$/.test(range)) h.Range = range;
-      const res = await fetch("https://use-land-property-data.service.gov.uk/datasets/inspire/download/" + f, { headers: h, redirect: "follow" });
+      // Follow redirects by hand (the gov page redirects to a short-lived signed S3 link) and report where it fails.
+      let link = "https://use-land-property-data.service.gov.uk/datasets/inspire/download/" + f, res = null;
+      const trail = [];
+      try {
+        for (let hop = 0; hop < 6; hop++) {
+          const isGov = /^https:\/\/use-land-property-data\.service\.gov\.uk\//.test(link);
+          res = await fetch(link, { headers: isGov ? { "User-Agent": "Mozilla/5.0 (compatible; vs-valuation-test)", Accept: "*/*" } : h, redirect: "manual" });
+          trail.push(res.status + " " + new URL(link).host);
+          const loc = res.headers.get("Location");
+          if (res.status >= 300 && res.status < 400 && loc) { link = new URL(loc, link).toString(); continue; }
+          break;
+        }
+      } catch (e) {
+        return json({ error: "fetch failed", detail: String(e && e.message || e).slice(0, 200), trail }, 502, cors);
+      }
+      if (url.searchParams.get("debug") === "1" || !res.ok) return json({ status: res.status, trail, type: res.headers.get("Content-Type"), len: res.headers.get("Content-Length") }, res.ok ? 200 : 502, cors);
       const oh = new Headers(cors); oh.set("Content-Type", "application/zip");
       for (const k of ["Content-Length", "Content-Range", "Accept-Ranges"]) { const v = res.headers.get(k); if (v) oh.set(k, v); }
       oh.set("Access-Control-Expose-Headers", "Content-Length, Content-Range");
