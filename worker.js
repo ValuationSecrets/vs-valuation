@@ -1784,6 +1784,14 @@ function rentQuantile(xs, p) {
   const i = (a.length - 1) * p, lo = Math.floor(i), hi = Math.ceil(i);
   return a[lo] + (a[hi] - a[lo]) * (i - lo);
 }
+// Vincent (5 Dec 2026): the rent is never higher than the highest asking rent for comparable homes nearby
+// (the same listings used for the confidence check). Needs 3 or more listings.
+export function rentCap(listings) {
+  const rows = ((listings && listings.rows) || []).filter((x) => x.monthly > 0);
+  if (rows.length < 3) return null;
+  const top = rows.reduce((a, b) => (b.monthly > a.monthly ? b : a));
+  return { monthly: top.monthly, address: top.address || null };
+}
 export function rentAssess(modelMonthly, listings) {
   const rows = (listings && listings.rows) || [];
   const xs = rows.map((r) => r.monthly);
@@ -1812,8 +1820,11 @@ export function rentExplain(out) {
   if (!r || !(r.monthly > 0)) return [];
   const m = (n) => "£" + Math.round(n).toLocaleString("en-GB");
   const lines = [];
-  lines.push(`Monthly rent today ${m(r.monthly)}: from a rent model built on local rental data, run on this home's type, floor area, bedrooms, bathrooms, age, condition, outdoor space and parking. It gives ${m(r.weekly)} a week, which is ${m(r.monthly)} a month (a week's rent x 52 weeks, divided by 12 months).`);
-  if (r.refreshedMonthly) lines.push(`Monthly rent after a refresh ${m(r.refreshedMonthly)}: the same model with the home in average condition, as it would be after a cosmetic refresh. Use this rent with the refinance value, as tenants pay more for a refreshed home and a lender will judge the rent on that basis.`);
+  const mm = r.modelMonthly || r.monthly, capTxt = r.cap ? `the highest asking rent for a similar home nearby (${m(r.cap.monthly)} a month${r.cap.address ? ", " + r.cap.address : ""})` : "";
+  lines.push(`Monthly rent today ${m(r.monthly)}: from a rent model built on local rental data, run on this home's type, floor area, bedrooms, bathrooms, age, condition, outdoor space and parking. It gives ${m(r.weekly)} a week, which is ${m(mm)} a month (a week's rent x 52 weeks, divided by 12 months).` +
+    (r.cap && mm > r.monthly ? ` That is above ${capTxt}, and we never put the rent above that, so we use ${m(r.monthly)}.` : ""));
+  if (r.refreshedMonthly) lines.push(`Monthly rent after a refresh ${m(r.refreshedMonthly)}: the same model with the home in average condition, as it would be after a cosmetic refresh. Use this rent with the refinance value, as tenants pay more for a refreshed home and a lender will judge the rent on that basis.` +
+    (r.cap && r.modelRefreshed > r.refreshedMonthly ? ` The model gave ${m(r.modelRefreshed)}, above ${capTxt}, so we use ${m(r.refreshedMonthly)}.` : ""));
   const a = r.asking;
   if (a && a.n) {
     const used = r.refreshedMonthly || r.monthly, gap = a.median ? used / a.median - 1 : 0;
@@ -1863,11 +1874,14 @@ async function rentForProperty(env, pc, p, out) {
     }, allowNew);
   } catch (e) { console.error("rents failed", e && e.message); }
   const listings = rentListings(raw, p.property_type);
-  const monthly = rentMonthly(now.weekly);
-  const refreshed = after && after.weekly ? rentMonthly(after.weekly) : null;
+  const cap = rentCap(listings);
+  const modelMonthly = rentMonthly(now.weekly), modelRefreshed = after && after.weekly ? rentMonthly(after.weekly) : null;
+  const monthly = cap ? Math.min(modelMonthly, cap.monthly) : modelMonthly;
+  const refreshed = modelRefreshed && cap ? Math.min(modelRefreshed, cap.monthly) : modelRefreshed;
   const a = rentAssess(refreshed && needsWork ? refreshed : monthly, listings);
   return {
-    monthly, weekly: now.weekly,
+    monthly, weekly: now.weekly, modelMonthly, modelRefreshed: needsWork ? modelRefreshed : null,
+    cap: cap && (modelMonthly > cap.monthly || (needsWork && modelRefreshed > cap.monthly)) ? cap : null,
     refreshedMonthly: needsWork && refreshed ? refreshed : null,
     confidence: a.confidence, reasons: a.reasons,
     yieldToday: rentYield(monthly, out.saleValue),

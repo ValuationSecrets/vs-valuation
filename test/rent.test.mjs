@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync, writeFileSync } from "node:fs";
-import { rentMonthly, rentYield, rentListings, rentAssess, rentExplain, reportRecord, reportPdf } from "../worker.js";
+import { rentCap, rentMonthly, rentYield, rentListings, rentAssess, rentExplain, reportRecord, reportPdf } from "../worker.js";
 
 const raw = JSON.parse(readFileSync(new URL("./fixtures/rents-se15.json", import.meta.url)));
 
@@ -45,4 +45,14 @@ test("explain lines and PDF section; supplier never named", () => {
   assert.ok(s.includes("Rent and yield"));
   assert.ok(!/PropertyData|Hometrack|auction|Claude/i.test(s));
   if (process.env.RENT_SAMPLE) writeFileSync(process.env.RENT_SAMPLE, reportPdf(r));
+});
+
+test("rent never above the highest nearby asking rent", () => {
+  const l = rentListings(raw, "terraced_house");
+  const cap = rentCap(l);
+  assert.equal(cap.monthly, rentMonthly(912));
+  assert.equal(rentCap({ rows: [{ monthly: 1000 }, { monthly: 900 }] }), null);
+  const out = { saleValue: 610000, refinanceValue: 650000, rent: { monthly: cap.monthly, weekly: 1100, modelMonthly: rentMonthly(1100), cap, confidence: "low", yieldToday: "7.8" } };
+  const lines = rentExplain(out);
+  assert.ok(lines[0].includes("we never put the rent above that") && lines[0].includes("Lilford Road"));
 });
