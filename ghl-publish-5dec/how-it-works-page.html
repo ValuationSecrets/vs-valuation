@@ -1,0 +1,102 @@
+<!-- ===== Public page "How Instant Valuation works" (draft 5 Dec 2026, NOT live). Paste into one Custom Code element on a new GHL page (suggested path /how-it-works).
+     Rules: no sample sizes, no data provider names, system fonts only, VS colours. ===== -->
+<style id="vs-how">
+.vshw{--o:#9FA725;--t:#074F6E;--td:#063F58;--ink:#0B2530;--mut:#4D6470;--line:#D5E2E7;--mist:#EEF4F6;
+  color:var(--ink);background:#fff;font:16px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif;-webkit-font-smoothing:antialiased}
+.vshw *{box-sizing:border-box}
+.vshw h1,.vshw h2,.vshw h3,.vshw p,.vshw ul{margin:0}
+.vshw-w{max-width:1080px;margin:0 auto;padding:0 max(4vw,18px)}
+.vshw-hero{background:var(--td);color:#fff;padding:clamp(48px,7vw,88px) 0}
+.vshw-eyebrow{color:var(--o);font-weight:700;letter-spacing:.08em;text-transform:uppercase;font-size:13px}
+.vshw h1{font-size:clamp(32px,4.6vw,52px);line-height:1.08;letter-spacing:-.015em;margin-top:12px;max-width:760px}
+.vshw-hero p{font-size:19px;color:#D9E6EB;max-width:680px;margin-top:18px}
+.vshw-band{padding:clamp(44px,6vw,80px) 0;border-bottom:1px solid var(--line)}
+.vshw-band.m{background:var(--mist)}
+.vshw h2{font-size:clamp(26px,3.2vw,36px);line-height:1.15;color:var(--td);letter-spacing:-.01em;max-width:720px}
+.vshw-lead{font-size:18px;color:var(--mut);max-width:680px;margin-top:12px}
+.vshw-grid{display:grid;gap:18px;margin-top:30px;grid-template-columns:repeat(auto-fit,minmax(250px,1fr))}
+.vshw-card{background:#fff;border:1px solid var(--line);border-radius:14px;padding:24px}
+.vshw-card h3{font-size:19px;color:var(--td);margin-bottom:8px}
+.vshw-card p{color:var(--mut)}
+.vshw-card .tag{display:inline-block;font-size:12px;font-weight:700;letter-spacing:.06em;text-transform:uppercase;color:#4E5310;background:#EEF3D2;border-radius:999px;padding:3px 10px;margin-bottom:12px}
+.vshw-steps{list-style:none;padding:0;margin-top:28px;display:grid;gap:14px;counter-reset:s}
+.vshw-steps li{counter-increment:s;display:grid;grid-template-columns:44px 1fr;gap:14px;align-items:start;background:#fff;border:1px solid var(--line);border-radius:12px;padding:18px}
+.vshw-steps li:before{content:counter(s);width:36px;height:36px;border-radius:50%;background:var(--t);color:#fff;font-weight:700;display:flex;align-items:center;justify-content:center}
+.vshw-steps b{color:var(--td)}
+.vshw-steps span{color:var(--mut)}
+.vshw-conf{display:grid;gap:14px;margin-top:28px}
+.vshw-conf div{display:grid;grid-template-columns:110px 1fr;gap:16px;align-items:center;padding:16px 18px;border-radius:12px;background:#fff;border:1px solid var(--line)}
+.vshw-pill{font-weight:700;text-align:center;border-radius:999px;padding:6px 0;font-size:14px}
+.vshw-pill.h{background:var(--t);color:#fff}.vshw-pill.md{background:#CFE1E8;color:var(--td)}.vshw-pill.l{background:#F6E9DC;color:#6B3D12}
+.vshw-stats{display:grid;gap:18px;margin-top:30px;grid-template-columns:repeat(auto-fit,minmax(220px,1fr))}
+.vshw-stat{background:var(--td);color:#fff;border-radius:14px;padding:26px}
+.vshw-stat strong{display:block;font-size:44px;line-height:1;color:var(--o);letter-spacing:-.02em}
+.vshw-stat span{display:block;margin-top:10px;color:#D9E6EB}
+.vshw-note{margin-top:18px;color:var(--mut);font-size:15px;max-width:760px}
+.vshw-tips{margin-top:18px;padding-left:20px;color:var(--mut);display:grid;gap:6px}
+.vshw-cta{background:var(--td);color:#fff;padding:clamp(44px,6vw,72px) 0}
+.vshw-cta h2{color:#fff}
+.vshw-cta p{color:#D9E6EB;margin-top:12px;max-width:640px;font-size:18px}
+.vshw-btn{display:inline-flex;align-items:center;min-height:48px;padding:12px 22px;border-radius:10px;font-weight:650;text-decoration:none;margin-top:24px;background:var(--o);color:var(--ink)}
+.vshw-btn:hover{background:#B0B83A}
+.vshw-btn:focus-visible{outline:3px solid #fff;outline-offset:3px}
+.vshw-legal{font-size:14px;color:var(--mut);padding:24px 0}
+@media(max-width:560px){.vshw-conf div{grid-template-columns:1fr;gap:8px}.vshw-conf .vshw-pill{width:110px}}
+</style>
+<div class="vshw">
+  <header class="vshw-hero"><div class="vshw-w">
+    <div class="vshw-eyebrow">How Instant Valuation works</div>
+    <h1>Three values from one search, built on what homes actually sold for</h1>
+    <p>Instant Valuation is an automated valuation model (AVM). Unlike standard AVMs, which give you one figure, it gives you the value today, the refinance value (GDV) and the resale value, with the sales evidence behind each one.</p>
+  </div></header>
+
+  <section class="vshw-band"><div class="vshw-w">
+    <h2>The three values</h2>
+    <div class="vshw-grid">
+      <div class="vshw-card"><span class="tag">Now</span><h3>Value today</h3><p>What the home is worth now, in its current condition.</p></div>
+      <div class="vshw-card"><span class="tag">After a refresh</span><h3>Refinance value (GDV)</h3><p>What it should be worth after a cosmetic refresh. Deliberately cautious: based on the lower end of what similar refreshed homes nearby have sold for, so you're not planning a deal on an optimistic number.</p></div>
+      <div class="vshw-card"><span class="tag">Back on the market</span><h3>Resale value</h3><p>The realistic price once it's refreshed and back on the market, allowing for local price trends and how quickly homes are selling.</p></div>
+    </div>
+  </div></section>
+
+  <section class="vshw-band m"><div class="vshw-w">
+    <h2>The data we use</h2>
+    <p class="vshw-lead">Every figure comes from official records and licensed market data. We never copy data from property portals.</p>
+    <ol class="vshw-steps">
+      <li><div><b>Real sale prices.</b> <span>Completed sales from HM Land Registry, matched to floor areas from energy certificates. Similar homes nearby and recent sales count most, and the home's own last sale is brought up to date.</span></div></li>
+      <li><div><b>Condition.</b> <span>We group local sales into needs work, refreshed and high-end. The condition you choose, or that we read from your listing photos, sets where this home sits today.</span></div></li>
+      <li><div><b>Asking price.</b> <span>If the home is on the market, we find its asking price automatically, or you can enter it. It guides the figure but never replaces the sales evidence.</span></div></li>
+      <li><div><b>Known problems.</b> <span>If you tell us the home needs work such as a rewire, a new roof or damp treatment, or has a problem such as a short lease, or you upload a survey, we take an estimated cost to put it right off the value today. The refinance and resale values assume it has been put right.</span></div></li>
+      <li><div><b>The local market.</b> <span>Price trends, time on the market, the share of homes under offer and recent price cuts shape the resale value.</span></div></li>
+    </ol>
+  </div></section>
+
+  <section class="vshw-band"><div class="vshw-w">
+    <h2>What the confidence levels mean</h2>
+    <div class="vshw-conf">
+      <div><span class="vshw-pill h">High</span><p>Plenty of recent sales of similar homes nearby, and they agree closely.</p></div>
+      <div><span class="vshw-pill md">Medium</span><p>Fewer similar sales, or their prices vary more.</p></div>
+      <div><span class="vshw-pill l">Low</span><p>Limited or mixed evidence, for example few similar homes or an unusual floor area. We show you the sales behind the figure.</p></div>
+    </div>
+    <p class="vshw-note">If confidence is Medium or Low: start with the sales we recommend (the closest is marked Best match), add the seller's asking price or listing screenshots, and stress-test your deal in Deal Stacker at 5% and 10% below the GDV.</p>
+  </div></section>
+
+  <section class="vshw-band m"><div class="vshw-w">
+    <h2>How accurate it is</h2>
+    <p class="vshw-lead">We test the model on real completed sales, valuing each home using only the sales that happened before it, so it never sees the answer.</p>
+    <div class="vshw-stats">
+      <div class="vshw-stat"><strong>About 9%</strong><span>Typical difference between our value and the actual sale price</span></div>
+      <div class="vshw-stat"><strong>Over half</strong><span>Of homes valued within 10% of the price they sold for</span></div>
+      <div class="vshw-stat"><strong>Weekly</strong><span>The model is re-checked against new sales every week</span></div>
+    </div>
+    <p class="vshw-note">Accuracy is better where confidence is High: there the typical difference is under 8%, with nearly two thirds of homes within 10%. It is lower for unusual homes or areas with few sales. These figures are for value today; refinance and resale values look ahead, so treat them as working figures for your deal.</p>
+  </div></section>
+
+  <section class="vshw-cta"><div class="vshw-w">
+    <h2>Need the detail?</h2>
+    <p>Brokers, lenders and developers can ask for our full technical and methodology specification, including how we test and our accuracy by property type.</p>
+    <a class="vshw-btn" href="mailto:info@wealthdragons.co.uk?subject=Instant%20Valuation%20full%20specification">Request the full specification</a>
+  </div></section>
+
+  <div class="vshw-w vshw-legal">Automated estimate, not a RICS valuation. Instant Valuation covers homes in England and Wales.</div>
+</div>
