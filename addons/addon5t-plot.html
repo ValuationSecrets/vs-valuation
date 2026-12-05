@@ -1,0 +1,42 @@
+<style id="vs-iv5t">
+.vs5t-src{display:block;font-size:12px;color:#4a6472;margin-top:4px;font-weight:400;line-height:1.4}
+.vs5t-src button{color:#074F6E;text-decoration:underline;cursor:pointer;margin-left:4px;background:none;border:0;padding:0;font:inherit}
+.vs5t-src .r{display:block;margin:6px 0 0;text-align:left;text-decoration:none;border:1px solid #c9d4da;border-radius:6px;padding:6px 8px;width:100%;background:#fff}
+.vs5t-src .r:hover{border-color:#9FA725}
+.vs5t-src b{color:#063F58}
+.vs5t-locked{background:#eef3f5!important;color:#063F58!important;cursor:not-allowed}
+</style>
+<script>
+/* VS add-on 5t (5 Dec 2026): for houses, the garden comes from the home's measured Land Registry plot. After a
+   valuation the outdoor space field shows the plot and is locked; "This is wrong" with a reason (one title covers
+   several homes, or the outline is wrong) sends the member's choice instead, with confidence one step lower
+   (Worker vars AVM_PLOT=1 and AVM_LOCK_DATA=1). */
+(function(){if(window.__vsIv5t)return;window.__vsIv5t=true;
+var of=window.fetch,GC=null,PLOT=null;
+var REASONS=[['shared_title','One title covers several homes (for example a row or an estate)'],['wrong_plot','The plot outline looks wrong for this home']];
+function el(i){return document.getElementById(i)}
+function fmt(n){return Math.round(n).toLocaleString('en-GB')}
+function box(){var f=el('pdOut');if(!f)return null;var b=el('vs5tSrc');if(!b){b=document.createElement('span');b.id='vs5tSrc';b.className='vs5t-src';f.parentNode.appendChild(b)}return b}
+function setLocked(on){var f=el('pdOut');if(!f)return;f.disabled=on;f.classList.toggle('vs5t-locked',on)}
+function src(){return 'From the Land Registry plot ('+fmt(PLOT.m2)+' m², about '+fmt(PLOT.m2*10.764)+' sq ft)'}
+function lock(){var f=el('pdOut'),b=box();if(!f||!b||!PLOT)return;GC=null;f.value=PLOT.choice;setLocked(true);
+  b.innerHTML=src()+' · <button type="button" class="w">This is wrong</button>';
+  b.querySelector('.w').onclick=function(e){e.preventDefault();ask()}}
+function ask(){var b=box();if(!b)return;
+  b.innerHTML=src()+'. Why is it wrong?'+REASONS.map(function(r){return '<button type="button" class="r" data-r="'+r[0]+'">'+r[1]+'</button>'}).join('')+'<button type="button" class="k">Keep the plot</button>';
+  b.querySelector('.k').onclick=function(e){e.preventDefault();lock()};
+  [].forEach.call(b.querySelectorAll('.r'),function(x){x.onclick=function(e){e.preventDefault();correct(x.getAttribute('data-r'))}})}
+function correct(r){var b=box(),t='';GC=r;setLocked(false);REASONS.forEach(function(x){if(x[0]===r)t=x[1]});
+  b.innerHTML='<b>Your choice will be used</b> ('+t.toLowerCase()+'), with confidence one step lower. Press Value again to update. <button type="button" class="u">Undo</button>';
+  b.querySelector('.u').onclick=function(e){e.preventDefault();lock()};try{el('pdOut').focus()}catch(e){}}
+// A new home (the form is drawn again): forget the plot.
+function scan(){var f=el('pdOut');if(!f||f.dataset.vs5t)return;f.dataset.vs5t='1';GC=null;PLOT=null}
+new MutationObserver(scan).observe(document.documentElement,{childList:true,subtree:true});scan();
+window.fetch=function(u,o){var url=String(u&&u.url||u),isVal=/\/pd\/value(\?|$)/.test(url);
+  try{if(isVal&&GC&&o&&typeof o.body==='string'){var bd=JSON.parse(o.body);bd.gardenCorrection=GC;o=Object.assign({},o,{body:JSON.stringify(bd)})}}catch(e){}
+  var p=of.call(this,u,o);
+  if(isVal){p.then(function(r){if(!r.ok)return;r.clone().json().then(function(d){var g=d&&d.dataChecks&&d.dataChecks.garden;if(!g)return;
+    setTimeout(function(){if(g.source==='plot'&&g.m2>0){PLOT={m2:g.m2,choice:g.m2>=4047?'garden_very_large':'garden'};lock()}},300)}).catch(function(){})}).catch(function(){})}
+  return p};
+})();
+</script>

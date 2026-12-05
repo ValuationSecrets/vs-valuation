@@ -2451,6 +2451,62 @@ export function applyCorrectionConfidence(a, checks) {
   return a;
 }
 
+// Big-plot uplift (Vincent chose 5 Dec 2026 after the 25-area garden test). Houses on a measured Land Registry plot of
+// 500 m2 or more were valued about 9% low. Back-test (11,274 sales, 25 areas; 245 houses on 500 m2+): lifting every
+// comparable by (plot / 300)^0.1, capped at +10%, cut their median error 16.1% -> 14.1% (within 10%: 34% -> 38%,
+// bias -9% -> -2%); every other home unchanged. Only the subject's plot is needed. Plot sizes from PropertyData's
+// title data match Land Registry INSPIRE outlines (its plot_size is in acres).
+export const PLOT_MIN_M2 = 500;
+export function plotUplift(m2, opts = {}) {
+  const min = opts.min || PLOT_MIN_M2, cap = opts.cap > 0 ? opts.cap : 0.1;
+  if (!(m2 >= min)) return 1;
+  return Math.round(Math.min(1 + cap, Math.pow(m2 / 300, 0.1)) * 1000) / 1000;
+}
+// The home's own plot from its title: freehold titles for the UPRN, keeping one that lists this UPRN and at most one
+// other (one title covering a row or an estate is not this home's garden). m2 rounded; null when none fits.
+export function plotFromTitles(uprn, titles) {
+  for (const t of titles || []) {
+    const d = (t && t.data) || {};
+    if (!/freehold/i.test(String(d.class || ""))) continue;
+    const ups = (d.uprns || []).map(String);
+    if (!ups.includes(String(uprn)) || ups.length > 2) continue;
+    const acres = (d.polygons || []).reduce((s, p) => s + (parseFloat(p.polygon_size) || 0), 0) || parseFloat(d.plot_size) || 0;
+    if (!(acres > 0)) continue;
+    return { m2: Math.round(acres * 4046.86), title: t.title_number || null, shared: ups.length > 1 };
+  }
+  return null;
+}
+async function epcUprnForAddress(env, pc, address) {
+  if (!(env.EPC_API_TOKEN || env.EPC_API_KEY) || !address) return null;
+  const lk = "epcaddru1:" + pc.replace(" ", "");
+  let homes = JSON.parse(await env.USAGE.get(lk) || "null");
+  if (!homes) {
+    const res = await fetch(`${EPC_BASE}/api/domestic/search?postcode=${encodeURIComponent(pc)}&page_size=500`, { headers: { Accept: "application/json", Authorization: "Bearer " + (env.EPC_API_TOKEN || env.EPC_API_KEY) } });
+    if (!res.ok) return null;
+    homes = (((await res.json()) || {}).data || []).filter((r) => r.certificateNumber).map((r) => ({
+      address: [r.addressLine1, r.addressLine2, r.addressLine3, r.addressLine4].filter(Boolean).join(", ").trim().slice(0, 120),
+      cert: String(r.certificateNumber), date: String(r.registrationDate || "").slice(0, 10), uprn: epcFind(r, ["uprn", "UPRN"]) || null }));
+    await env.USAGE.put(lk, JSON.stringify(homes), { expirationTtl: PD_CACHE_TTL });
+  }
+  const h = epcMatchHome(homes.filter((x) => x.uprn), address);
+  return h ? String(h.uprn) : null;
+}
+// 2 to 3 PropertyData credits the first time; cached a year per UPRN (plot1:).
+async function plotForAddress(env, pc, address) {
+  const uprn = await epcUprnForAddress(env, pc, address);
+  if (!uprn) return null;
+  const ck = "plot1:" + uprn;
+  const hit = await env.USAGE.get(ck);
+  if (hit) return JSON.parse(hit);
+  const ut = await pdGet(env, "uprn-title", { uprn });
+  const free = ((ut.data && ut.data.title_data) || []).filter((t) => /freehold/i.test(String(t.title_class || ""))).slice(0, 2);
+  const titles = [];
+  for (const t of free) { try { titles.push(await pdGet(env, "title", { title: t.title_number })); } catch (e) {} if (plotFromTitles(uprn, titles)) break; }
+  const plot = { uprn, ...(plotFromTitles(uprn, titles) || { m2: null }) };
+  await env.USAGE.put(ck, JSON.stringify(plot), { expirationTtl: 365 * 86400 });
+  return plot;
+}
+
 // Floor-area notes for the card: an old certificate may miss an extension; a typed figure far from the certificate.
 export function epcAreaNotes(epc, memberSqft, now) {
   if (!epc) return [];
@@ -2685,7 +2741,7 @@ async function handlePd(request, env, url, cors, ctx, testId) {
       // home's own energy certificate sets the floor area. The member can only correct one with a reason; then we use
       // their figure, lower confidence one step and log it.
       const dataLock = env.AVM_LOCK_DATA === "1" || (id === "avmtest-runner" && b.testLock === true); // the test runner can preview it
-      const corrections = dataLock ? parseCorrections(b.corrections) : {};
+      const corrections = parseCorrections({ ...(dataLock && b.corrections && typeof b.corrections === "object" ? b.corrections : {}), ...(b.gardenCorrection ? { garden: b.gardenCorrection } : {}) }); // garden comes on its own from add-on 5t
       const dataChecks = {};
       if (dataLock && lr && lr.finish) {
         if (corrections.condition && photoOverrule) { p.finish_quality = photoOverrule.chosen; photoOverrule = null; dataChecks.condition = { source: "member", reason: corrections.condition, photos: lr.finish }; }
@@ -2711,6 +2767,20 @@ async function handlePd(request, env, url, cors, ctx, testId) {
             }
           }
         } catch (e) {}
+      }
+      // Big-plot uplift (AVM_PLOT=1; the test runner previews it with b.testPlot): houses only. With the data lock on,
+      // the measured plot also sets the garden choice (Large garden or plot from 1 acre), unless the member corrected it.
+      let plot = null;
+      const plotOn = env.AVM_PLOT === "1" || (id === "avmtest-runner" && b.testPlot === true);
+      if (plotOn && address && p.property_type !== "flat" && !/^lease/i.test(String(b.tenure || ""))) {
+        try { plot = await plotForAddress(env, pc, address); } catch (e) { console.error("plot failed", e && e.message); }
+        if (plot && plot.m2 > 0) {
+          if (corrections.garden) dataChecks.garden = { source: "member", reason: corrections.garden, plot: plot.m2 };
+          else {
+            extra.plotFactor = plotUplift(plot.m2, { cap: parseFloat(env.AVM_PLOT_CAP) || undefined });
+            if (dataLock) { const g = plot.m2 >= 4047 ? "garden_very_large" : "garden"; dataChecks.garden = { source: "plot", m2: plot.m2, typed: p.outdoor_space !== g ? p.outdoor_space : undefined }; p.outdoor_space = g; }
+          }
+        }
       }
       const cacheKey = "pdval:" + (await sha(JSON.stringify(p)));
       const counterKey = `pdv:${month}:${pool}`;
@@ -2781,6 +2851,8 @@ async function handlePd(request, env, url, cors, ctx, testId) {
           const a = await avmForProperty(env, pc, { ...p, ...extra, areaTrusted: !!epc, neighbourSqft, habitableRooms: rooms }, v.estimate, address, askingPrice);
           if (a) a.reasons = [...(a.reasons || []), ...epcAreaNotes(epc, p.internal_area)].slice(0, 5);
           if (a && a.ok) applyCorrectionConfidence(a, dataChecks);
+          if (a && a.ok && extra.plotFactor > 1) a.reasons = [`Land Registry plot ${plot.m2.toLocaleString("en-GB")} m² (${Math.round(plot.m2 * 10.764).toLocaleString("en-GB")} sq ft), a large plot for the area, so we added ${Math.round((extra.plotFactor - 1) * 100)}% to the nearby sales.`, ...(a.reasons || [])].slice(0, 6);
+          if (plot) out.plot = { m2: plot.m2, uplift: extra.plotFactor > 1 ? extra.plotFactor : undefined, used: !corrections.garden };
           out.floorArea = { used: p.internal_area, epc: epc ? epc.sqft : null, epcDate: epc ? epc.date : null, neighbours: neighbourSqft };
           out.avm = a;
           if (a && a.ok) {
@@ -3316,6 +3388,8 @@ export function avmValueV2(input) {
     // Test only (4 Dec 2026, offline back-tests of valuer steps): a function may reweight a comparable (c.w) or
     // adjust its price to the subject (c.adj, e.g. for condition or tenure). Never set by live valuations.
     if (typeof input.compAdjust === "function") { input.compAdjust(c, s0); if (c.adj > 0) c.v *= c.adj; }
+    // Big-plot uplift: every comparable lifted by the same factor (plotUplift), as back-tested.
+    if (input.plotFactor > 1 && input.plotFactor <= 1.2) c.v *= input.plotFactor;
   }
   const cal = input.calibration > 0 ? input.calibration : AVM_V2_CALIBRATION;
   // Test only (4 Dec 2026, ?trim=): drop comparables whose price per sq ft is far from the weighted median
@@ -4970,7 +5044,7 @@ async function avmForPropertyLevel(env, pc, p, base, address, v2On, sold, area) 
       if (here) soldV2 = sold.map((r) => { const m = geoMiles(here, geo[avmPostcodeOf(r.address)]); if (m === null) return r; geoN++; return { ...r, distance: m.toFixed(3) + " mi" }; });
     } catch (e) {}
   }
-  let w = avmValueV2({ subject: { type: p.property_type, sqft: p.internal_area, bedrooms: p.bedrooms || null, rooms: p.habitableRooms || null, areaTrusted: !!p.areaTrusted, neighbourSqft: p.neighbourSqft || null, address: address ? address + ", " + pc : pc }, sold: soldV2, area, roomsWeight: RT.roomsWeight || parseFloat(env.AVM_ROOMS_WEIGHT) || undefined, lastSale: last, calibration: (RT.calByType && RT.calByType[avmType(p.property_type)]) || RT.calibration || parseFloat(env.AVM_V2_CALIBRATION) || undefined, streetWeight, streetSales, distScale: RT.distScale || parseFloat(env.AVM_DIST_SCALE) || undefined,
+  let w = avmValueV2({ subject: { type: p.property_type, sqft: p.internal_area, bedrooms: p.bedrooms || null, rooms: p.habitableRooms || null, areaTrusted: !!p.areaTrusted, neighbourSqft: p.neighbourSqft || null, address: address ? address + ", " + pc : pc }, sold: soldV2, area, plotFactor: p.plotFactor > 1 ? p.plotFactor : undefined, roomsWeight: RT.roomsWeight || parseFloat(env.AVM_ROOMS_WEIGHT) || undefined, lastSale: last, calibration: (RT.calByType && RT.calByType[avmType(p.property_type)]) || RT.calibration || parseFloat(env.AVM_V2_CALIBRATION) || undefined, streetWeight, streetSales, distScale: RT.distScale || parseFloat(env.AVM_DIST_SCALE) || undefined,
     // Retune (4 Dec 2026, back-test on 3,741 sales): vars AVM_SIZE_BETA, AVM_MAX_MONTHS, AVM_TRIM, AVM_RECENCY. Unset = old behaviour.
     sizeBeta: RT.sizeBeta || parseFloat(env.AVM_SIZE_BETA) || undefined, maxMonths: RT.maxMonths || parseFloat(env.AVM_MAX_MONTHS) || undefined, trimPsf: RT.trimPsf || parseFloat(env.AVM_TRIM) || undefined, recencyV2: RT.recencyV2 || parseFloat(env.AVM_RECENCY) || undefined });
   if (w.ok) w.parts.located = geoN;
