@@ -37,7 +37,7 @@ function run(tune, only) {
   for (const d of data) {
     if (only && !only.has(d.key)) continue;
     const bt = W.avmBacktest(d.sold, d.growth, { tests: TESTS, lrTests: true, v2: true, useLast: true, geo: d.geo, ...tune });
-    for (const r of bt.rows) if (r.error != null) rows.push({ area: d.key, type: r.type, price: r.price, date: r.date, error: r.error });
+    for (const r of bt.rows) if (r.error != null) rows.push({ area: d.key, type: r.type, price: r.price, date: r.date, error: r.error, confidence: r.confidence || null });
   }
   return rows;
 }
@@ -50,6 +50,7 @@ const stat = (rows) => {
 const TYPES = ["flat", "terraced_house", "semi-detached_house", "detached_house"];
 const byType = (rows) => Object.fromEntries(TYPES.map((t) => [t, stat(rows.filter((r) => r.type === t))]));
 
+const byConfidence = (rows) => Object.fromEntries(["high", "medium", "low"].map((c) => { const s = stat(rows.filter((r) => r.confidence === c)); return [c, { n: s.n, medianError: s.medianError ?? null, within10: s.within10 ?? null }]; }));
 const liveRows = run(LIVE);
 const liveStat = stat(liveRows);
 console.log("live", liveStat);
@@ -63,6 +64,9 @@ around("distScale", [0.04, 0.07]);
 around("streetWeight", [0.1, 0.25]);
 around("trimPsf", [0.35, 0.7]);
 around("sizeBeta", [0.5, 0.7]);
+// Rooms matching (5 Dec 2026): only once the sales database carries room counts (AVM_ROOMS_DB backfill).
+const roomRows = data.reduce((n, d) => n + d.sold.filter((r) => Number(r.rooms) > 0).length, 0), allRows = data.reduce((n, d) => n + d.sold.length, 0);
+if (roomRows > 0.3 * allRows) around("roomsWeight", [0.5, 0.6, 0.7]);
 
 // 5-fold leave-areas-out: each fold is scored by a setting chosen without its areas.
 const folds = [0, 1, 2, 3, 4].map((f) => new Set(keys.filter((_, i) => i % 5 === f)));
@@ -70,7 +74,8 @@ const results = [];
 for (const c of candidates) {
   const rows = run(c.tune);
   const s = stat(rows), foldWins = folds.filter((f) => { const a = stat(rows.filter((r) => f.has(r.area))), b = stat(liveRows.filter((r) => f.has(r.area))); return a.medianError < b.medianError && a.within10 >= b.within10; }).length;
-  results.push({ ...c, stat: s, foldWins });
+  const foldWins10 = folds.filter((f) => { const a = stat(rows.filter((r) => f.has(r.area))), b = stat(liveRows.filter((r) => f.has(r.area))); return a.within10 > b.within10 && a.medianError <= b.medianError; }).length;
+  results.push({ ...c, stat: s, foldWins, foldWins10 });
   console.log(c.name, s, "folds won", foldWins);
 }
 // Calibration by type: fitted on four folds' live errors, applied to the fifth.
@@ -91,7 +96,10 @@ for (const c of candidates) {
 
 // A candidate is put forward only if it beats live by 0.2 points of median error, is not worse within 10%,
 // and wins in at least 4 of the 5 area folds.
-const winners = results.filter((r) => r.stat.medianError <= liveStat.medianError - 0.2 && r.stat.within10 >= liveStat.within10 && r.foldWins >= 4)
+// Small gains add up (Vincent, 5 Dec): also put forward a setting that adds at least 0.3 points within 10%, with no
+// worse median error, in at least 4 of 5 folds.
+const winners = results.filter((r) => (r.stat.medianError <= liveStat.medianError - 0.2 && r.stat.within10 >= liveStat.within10 && r.foldWins >= 4)
+    || (r.stat.within10 >= liveStat.within10 + 0.3 && r.stat.medianError <= liveStat.medianError && r.foldWins10 >= 4))
   .sort((a, b) => a.stat.medianError - b.stat.medianError);
 let combined = null;
 if (winners.length > 1) {
@@ -124,7 +132,7 @@ const pairStat = { n: pairs.length, valued: pairRows.live.length, ours: stat(pai
 
 // ---- report ----
 const day = new Date().toISOString().slice(0, 10);
-const report = { day, areas: data.length, salesScored: liveRows.length, live: { tune: LIVE, ...liveStat, byType: byType(liveRows) }, candidates: results.map((r) => ({ name: r.name, ...r.stat, foldWins: r.foldWins })),
+const report = { day, areas: data.length, salesScored: liveRows.length, live: { tune: LIVE, ...liveStat, byType: byType(liveRows), byConfidence: byConfidence(liveRows) }, candidates: results.map((r) => ({ name: r.name, ...r.stat, foldWins: r.foldWins })),
   recommendation: best ? { tune: best.tune, ...best.stat, avmTune: JSON.stringify(Object.fromEntries(Object.entries(best.tune).filter(([k, v]) => JSON.stringify(v) !== JSON.stringify(LIVE[k])))) } : null,
   pairs: pairStat, tracking: { forwardAreas: learn.forwardAreas, checked: learn.checked } };
 fs.mkdirSync(OUT, { recursive: true });
@@ -133,7 +141,9 @@ const L = [];
 L.push(`# Instant Valuation weekly learning run, ${day}`, "");
 L.push(`Live model on ${report.salesScored.toLocaleString("en-GB")} unseen sales in ${report.areas} areas: typical error ${liveStat.medianError}%, ${liveStat.within10}% within 10%, ${liveStat.within5}% within 5%, bias ${liveStat.bias}%.`, "");
 L.push("By type:", ...TYPES.map((t) => { const s = report.live.byType[t]; return s.n ? `- ${t.replace(/_/g, " ")}: ${s.medianError}% typical, ${s.within10}% within 10% (${s.n} sales)` : `- ${t.replace(/_/g, " ")}: no sales`; }), "");
-L.push("Candidates tried (typical error, within 10%, area folds won of 5):", ...results.map((r) => `- ${r.name}: ${r.stat.medianError}%, ${r.stat.within10}%, ${r.foldWins}/5`), "");
+L.push("By confidence:", ...["high", "medium", "low"].map((c) => { const s = report.live.byConfidence[c]; return s.n ? `- ${c}: ${s.medianError}% typical, ${s.within10}% within 10% (${s.n} sales)` : `- ${c}: no sales`; }), "");
+L.push("Candidates tried (typical error, within 10%, area folds won of 5 on typical error / on within 10%):", ...results.map((r) => `- ${r.name}: ${r.stat.medianError}%, ${r.stat.within10}%, ${r.foldWins}/5, ${r.foldWins10 ?? "-"}/5`), "");
+L.push(`Sales with a room count from energy certificates: ${roomRows.toLocaleString("en-GB")} of ${allRows.toLocaleString("en-GB")}` + (roomRows > 0.3 * allRows ? "." : " (rooms matching is tested once 30% have one)."), "");
 L.push(best ? `Recommendation: switch to AVM_TUNE=${report.recommendation.avmTune} (typical error ${best.stat.medianError}%, ${best.stat.within10}% within 10%). Needs Vincent's OK.` : "Recommendation: keep the live model. No candidate beat it by enough on unseen sales.", "");
 L.push(`Asking -> sold pairs matched so far: ${pairs.length} (listings checked against Land Registry: ${learn.checked}).` + (pairRows.live.length ? ` Ours at the under-offer date: ${pairStat.ours.medianError}% typical, ${pairStat.ours.within10}% within 10%. Asking price alone: ${pairStat.askingAsAValuation.medianError}% typical.` : " Pairs start arriving about 2 to 4 months after a listing goes under offer."));
 if (learn.gaps && learn.gaps.n) L.push(`Median asking -> sold gap: ${(learn.gaps.medianGap * 100).toFixed(1)}%.`);

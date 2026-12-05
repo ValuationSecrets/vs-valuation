@@ -129,3 +129,29 @@ test("GDV floor uses the value before issues, so adding issues never pulls refin
   const plain = avmGdvFloor({ saleValue: 280000, refinanceValue: 256000, refinanceConfidence: "medium" });
   assert.equal(plain.refinanceValue, 280000);
 });
+
+import { issueShare, epcWall } from "../worker.js";
+test("steel frame and flood discounts shrink with the share of comparables in the same situation", () => {
+  const full = applyIssues(base(), parseIssues([{ key: "nonstandard", sev: "other" }], "semi-detached_house"), { shares: { system: { matched: 0, n: 8, share: 0 } } });
+  assert.equal(full.saleValue, 190000);
+  assert.match(full.issues.items[0].why, /None of the 8 nearby sales/);
+  const half = applyIssues(base(), parseIssues([{ key: "nonstandard", sev: "other" }], "semi-detached_house"), { shares: { system: { matched: 3, n: 10, share: 0.25 } } });
+  assert.equal(half.issues.items[0].todayPct, 0.025);
+  assert.equal(half.saleValue, 195000);
+  const none = applyIssues(base(), parseIssues([{ key: "flood", sev: "high" }], "semi-detached_house"), { shares: { flood: { matched: 7, n: 9, share: 0.8 } } });
+  assert.equal(none.saleValue, 200000);
+  assert.equal(none.refinanceValue, 230000);
+  assert.match(none.issues.items[0].why, /7 of the 9 nearby sales we used are in the same flood zone.*nothing extra/);
+  const unknown = applyIssues(base(), parseIssues([{ key: "flood", sev: "high" }], "semi-detached_house"));
+  assert.equal(unknown.saleValue, 186000);
+  assert.match(unknown.issues.items[0].why, /couldn't check/);
+  const flooded = applyIssues(base(), parseIssues([{ key: "flood", sev: "flooded" }], "semi-detached_house"), { shares: { flood: { matched: 9, n: 9, share: 1 } } });
+  assert.equal(flooded.saleValue, 186000);
+});
+test("comparable share: weighted, needs 3 checked", () => {
+  assert.equal(issueShare([true, null, false]), null);
+  const s = issueShare([true, false, false, false]);
+  assert.equal(s.matched, 1); assert.equal(s.n, 4); assert.ok(s.share > 0.25 && s.share < 0.35);
+  assert.equal(epcWall({ sap_building_parts: [{ wall_construction: 8 }], walls: [{ description: "System built, as built, no insulation" }] }).system, true);
+  assert.equal(epcWall({ sap_building_parts: [{ wall_construction: 4 }], walls: [{ description: "Cavity wall, filled cavity" }] }).system, false);
+});

@@ -321,6 +321,71 @@ test("promo codes: admin makes one, a new person joins with it, a member adds it
   assert.equal(r.status, 400, "max reached (2 already used it)");
 });
 
+test("sponsor promo code lifts a Starter member to Partner allowances and features, never a free account", async () => {
+  const env = envNew();
+  const admin = { Authorization: "Bearer " + "a".repeat(40), Origin: "" };
+  const adm = (path, body, method = "POST") => call(env, path, { method, body, headers: { ...admin, "Sec-Fetch-Site": "same-origin" } });
+  let r = await adm("/admin/promos", { code: "SPONSOR", label: "Sponsored", level: "partner", pd: 0, xray: 0 });
+  assert.equal(r.status, 200, JSON.stringify(await r.clone().json()));
+  assert.equal((await r.json()).promo.level, "partner");
+  // No free account from the code.
+  assert.equal((await call(env, "/auth/promo-join", { body: { email: "new@example.com", code: "SPONSOR" } })).status, 400);
+  assert.ok(!env.USAGE._m.has("memberemail:new@example.com"));
+  // Starter trial member adds it: Partner allowances, branding and saved deals; real plan stays Starter.
+  await hook(env, { contact_id: "spon001xyz", email: "sp@example.com", plan: "starter", status: "trialing" });
+  const tok = (await (await call(env, "/admin/sign", { headers: admin, body: { id: "spon001xyz" } })).json()).token;
+  let me = await (await call(env, "/auth/me", { method: "GET", headers: { "X-Member-Token": tok } })).json();
+  assert.equal(me.allowances.valuations, 8);
+  r = await call(env, "/auth/promo", { headers: { "X-Member-Token": tok }, body: { code: "sponsor" } });
+  const d = await r.json();
+  assert.equal(r.status, 200, JSON.stringify(d));
+  assert.match(d.message, /Partner plan, including 100 valuations and 8 Equity X-Rays/);
+  me = await (await call(env, "/auth/me", { method: "GET", headers: { "X-Member-Token": tok } })).json();
+  assert.equal(me.allowances.valuations, 100); assert.equal(me.allowances.xray, 8);
+  assert.equal(me.member.planName, "Partner"); assert.equal(me.upgrade, null);
+  assert.equal(me.promo.levelName, "Partner");
+  assert.equal(me.member.plan, "partner", "page sees the lifted plan"); assert.equal(me.member.billingPlan, "starter");
+  const raw = JSON.parse(env.USAGE._m.get("member:spon001xyz"));
+  assert.equal(raw.plan, "starter"); assert.ok(!raw.promoLevel, "level is never stored on the member");
+  // Pausing the code puts them back to Starter.
+  await adm("/admin/promos", { code: "SPONSOR", active: false });
+  me = await (await call(env, "/auth/me", { method: "GET", headers: { "X-Member-Token": tok } })).json();
+  assert.equal(me.allowances.valuations, 8); assert.equal(me.member.planName, "Free trial");
+  // A free member cannot use it.
+  await adm("/admin/promos", { code: "SPONSOR", active: true });
+  const tokF = (await (await call(env, "/admin/sign", { headers: admin, body: { id: "free001xyz" } })).json()).token;
+  r = await call(env, "/auth/promo", { headers: { "X-Member-Token": tokF }, body: { code: "SPONSOR" } });
+  assert.equal(r.status, 400);
+});
+
+test("staff accounts: no monthly limit, Partner features, daily safety cap, needs a plan first", async () => {
+  const env = { ...envNew(), STAFF_DAILY: "2" };
+  const admin = { Authorization: "Bearer " + "a".repeat(40), Origin: "" };
+  const adm = (path, body) => call(env, path, { body, headers: { ...admin, "Sec-Fetch-Site": "same-origin" } });
+  assert.equal((await adm("/admin/member/staff", { id: "nobody123", on: true })).status, 404);
+  await hook(env, { contact_id: "staf001xyz", email: "st@example.com", plan: "starter", status: "active" });
+  let r = await adm("/admin/member/staff", { id: "staf001xyz", on: true });
+  assert.equal(r.status, 200, JSON.stringify(await r.clone().json()));
+  const tok = (await (await call(env, "/admin/sign", { headers: admin, body: { id: "staf001xyz" } })).json()).token;
+  let me = await (await call(env, "/auth/me", { method: "GET", headers: { "X-Member-Token": tok } })).json();
+  assert.equal(me.allowances.valuations, 100000); assert.equal(me.allowances.xray, 100000); assert.equal(me.allowances.staff, true);
+  assert.equal(me.member.plan, "partner"); assert.equal(me.member.billingPlan, "starter"); assert.equal(me.member.planName, "Partner (staff)"); assert.equal(me.upgrade, null);
+  const raw = JSON.parse(env.USAGE._m.get("member:staf001xyz"));
+  assert.ok(raw.staff && raw.plan === "starter");
+  // Admin list shows the staff row.
+  const list = await (await call(env, "/admin/members", { method: "GET", headers: { ...admin, "Sec-Fetch-Site": "same-origin" } })).json();
+  const row = list.members.find((m) => m.id === "staf001xyz");
+  assert.ok(row.allowances.staff);
+  // Removing staff puts them back on Starter.
+  await adm("/admin/member/staff", { id: "staf001xyz", on: false });
+  me = await (await call(env, "/auth/me", { method: "GET", headers: { "X-Member-Token": tok } })).json();
+  assert.equal(me.allowances.valuations, 8); assert.ok(!me.allowances.staff);
+  // A free member can't be made staff.
+  await call(env, "/admin/sign", { headers: admin, body: { id: "free002xyz" } });
+  const tf = (await (await call(env, "/admin/sign", { headers: admin, body: { id: "free002xyz" } })).json()).token;
+  await call(env, "/auth/me", { method: "GET", headers: { "X-Member-Token": tf } });
+});
+
 test("training progress is saved per member and follows them", async () => {
   const env = envNew();
   const sign = async (id) => (await (await call(env, "/admin/sign", { headers: { Authorization: "Bearer " + "a".repeat(40) }, body: { id } })).json()).token;

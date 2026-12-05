@@ -89,3 +89,36 @@ test("report PDF: own design with cover, the home, local market, trend chart, th
   for (const t of ["Your property summary", "Market insights", "Recent sales near you"]) assert.ok(!s.includes(t), "no " + t);
   assert.ok(!/hometrack|auction|claude|anthropic|\bEIG\b/i.test(s));
 });
+
+test("recommended sales: best match plus others within 15 points, up to 3 (same rule as the result card)", async () => {
+  const { rpRecommend } = await import("../worker.js");
+  const base = { confidence: "medium", at: "2026-12-05T10:00:00Z", details: { internal_area: 1000, bedrooms: 3, property_type: "terraced_house" } };
+  const sale = (sqft, miles, date, extra = {}) => ({ price: sqft * 300, sqft, psf: 300, miles, date, bedrooms: 3, type: "terraced_house", ...extra });
+  const comps = [sale(1300, 1, "2024-12-05"), sale(1000, 0.1, "2026-11-05"), sale(1050, 0.1, "2026-09-05"), sale(1100, 0.2, "2026-06-05"), sale(1000, 0.1, "2026-10-05", { psf: 330, price: 330000 })];
+  const r = rpRecommend({ ...base, comps });
+  assert.equal(r.picks.length, 3);
+  assert.equal(r.sale, comps[1]);
+  assert.deepEqual(r.picks.map((p) => comps.indexOf(p.sale)), [1, 4, 2]);
+  assert.equal(r.estimate, 310000);
+  assert.equal(rpRecommend({ ...base, confidence: "high", comps }), null);
+  const one = rpRecommend({ ...base, comps: [sale(1000, 0, "2026-11-05", { sameStreet: true }), sale(1600, 2, "2020-01-01")] });
+  assert.equal(one.picks.length, 1);
+  assert.match(one.why, /^on your street, about the same size, same bedrooms, sold 1 month ago$/);
+});
+
+test("report keeps one row per sale when the same sale comes in two address forms", () => {
+  const o = JSON.parse(JSON.stringify(out));
+  const s = (address, date, price, extra = {}) => ({ address, date, price, sqft: 2207, miles: 0.12, ...extra });
+  o.sales = [
+    s("2, Daubeney Gate, MK5 6EH", "2026-01-15", 770000),
+    s("2, Daubeney Gate, Shenley Church End, MK5 6EH", "2026-01-15", 770000, { bedrooms: 5 }),
+    s("3, Willets Rise, MK5 6JW", "2025-10-17", 1170000),
+    s("3, Willets Rise, Shenley Church End, MK5 6JW", "2025-10-20", 1170000),
+    s("3, Willets Rise, MK5 6JW", "2019-05-01", 600000),
+    s("13, Willets Rise, MK5 6JW", "2026-08-18", 1160000),
+  ];
+  const r = reportRecord(o, "c".repeat(20), "m1", "2026-12-05T10:00:00Z");
+  assert.deepEqual(r.comps.map((c) => c.address), ["2, Daubeney Gate, MK5 6EH", "3, Willets Rise, MK5 6JW", "3, Willets Rise, MK5 6JW", "13, Willets Rise, MK5 6JW"]);
+  assert.equal(r.comps[2].price, 600000);
+  assert.equal(r.comps[0].bedrooms, 5);
+});
