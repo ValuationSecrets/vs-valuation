@@ -125,7 +125,7 @@ export default {
       const req = new Request(url.origin + "/pd/value", { method: "POST", headers: { "content-type": "application/json" }, body });
       return handlePd(req, env, new URL(url.origin + "/pd/value"), cors, ctx, "avmtest-runner");
     }
-    if (request.method === "GET" && (url.pathname === "/avm-test" || url.pathname === "/avm-test/summary" || url.pathname === "/avm-test/repeat" || url.pathname === "/avm-test/vs-pd" || url.pathname === "/avm-test/h2h" || url.pathname === "/avm-test/db" || url.pathname === "/avm-test/national" || url.pathname === "/avm-test/live" || url.pathname === "/avm-test/epcfacts" || url.pathname === "/avm-test/dump" || url.pathname === "/avm-test/epcx" || url.pathname === "/avm-test/learn" || url.pathname === "/avm-test/dbprio")) {
+    if (request.method === "GET" && (url.pathname === "/avm-test" || url.pathname === "/avm-test/summary" || url.pathname === "/avm-test/repeat" || url.pathname === "/avm-test/vs-pd" || url.pathname === "/avm-test/h2h" || url.pathname === "/avm-test/db" || url.pathname === "/avm-test/national" || url.pathname === "/avm-test/live" || url.pathname === "/avm-test/epcfacts" || url.pathname === "/avm-test/dump" || url.pathname === "/avm-test/epcx" || url.pathname === "/avm-test/learn" || url.pathname === "/avm-test/uprn" || url.pathname === "/avm-test/dbprio")) {
       if (env.AVM_TEST_OPEN !== "1" || !env.USAGE) return json({ error: "Not found" }, 404, cors);
       return handleAvmTest(env, url, cors);
     }
@@ -5307,6 +5307,34 @@ async function handleAvmTest(env, url, cors) {
       ex = { done: true, bySale, certs, failed: ex.failed };
       await env.USAGE.put("avmepcx:" + key, JSON.stringify(ex), { expirationTtl: PD_CACHE_TTL });
       return json({ done: true, sales: Object.keys(bySale).length, certs, failed: ex.failed }, 200, cors);
+    }
+    if (url.pathname === "/avm-test/uprn") {
+      // Test only (5 Dec 2026, garden/plot test): each sold home's UPRN from its energy certificate listing, for one
+      // built area, so plot outlines can be matched offline. Open data; cached per area (avmuprn:<pc>).
+      const pc = pdPostcode(url.searchParams.get("pc") || "");
+      if (!pc) return json({ error: "postcode" }, 400, cors);
+      const key = pc.replace(" ", "");
+      const hit = JSON.parse(await env.USAGE.get("avmuprn:" + key) || "null");
+      if (hit && url.searchParams.get("redo") !== "1") return json(hit, 200, cors);
+      const rows = JSON.parse(await env.USAGE.get("avmlr:" + key) || "[]");
+      const auth = { Accept: "application/json", Authorization: "Bearer " + (env.EPC_API_TOKEN || env.EPC_API_KEY) };
+      const pcs = [...new Set(rows.map((r) => avmPostcodeOf(r.address)).filter(Boolean))];
+      const out = {}; let sample = null, failed = 0;
+      for (let i = 0; i < pcs.length; i += 10) {
+        await Promise.all(pcs.slice(i, i + 10).map(async (p) => {
+          try {
+            const res = await fetch(`${EPC_BASE}/api/domestic/search?postcode=${encodeURIComponent(p)}&page_size=500`, { headers: auth });
+            if (!res.ok) { failed++; return; }
+            const data = ((await res.json()) || {}).data || [];
+            if (!sample && data[0]) sample = Object.keys(data[0]);
+            const homes = data.map((r) => ({ address: [r.addressLine1, r.addressLine2, r.addressLine3, r.addressLine4].filter(Boolean).join(", ").trim(), cert: String(r.certificateNumber || ""), date: String(r.registrationDate || "").slice(0, 10), uprn: epcFind(r, ["uprn", "UPRN"]) }));
+            for (const r of rows) if (avmPostcodeOf(r.address) === p) { const h = epcMatchComp(homes, r.address); if (h && h.uprn) out[avmSaleKey(r.address)] = String(h.uprn); }
+          } catch (e) { failed++; }
+        }));
+      }
+      const res = { pc, rows: rows.length, withUprn: Object.keys(out).length, failed, sampleKeys: sample, uprn: out };
+      await env.USAGE.put("avmuprn:" + key, JSON.stringify(res), { expirationTtl: PD_CACHE_TTL });
+      return json(res, 200, cors);
     }
     if (url.pathname === "/avm-test/learn") {
       // Weekly learning loop data (5 Dec 2026): built areas, matched asking -> sold pairs and their gaps, the live
