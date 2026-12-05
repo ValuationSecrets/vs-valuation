@@ -8927,6 +8927,24 @@ export function rpPalette(B) {
 // unknown) + 8 per bedroom apart + 20 for another type - 5 same street; sort by score; take the best and the next ones
 // only if within 15 points of the best, up to 3. The first is the "Best match". estimate = average price per sq ft of
 // the picks as sold x the home's floor area, rounded to £1,000.
+// What each recommended sale says the home is worth on its own (its price per sq ft as sold x the home's floor area,
+// rounded to £1,000), and all of them together (their average price per sq ft, the same figure as the result card).
+export function rpRecommendedValues(r, rec) {
+  const sqft = Math.round(Number((r.details || {}).internal_area) || 0);
+  if (!rec || !rec.picks || !rec.picks.length || !(sqft > 0)) return null;
+  const psfOf = (x) => x.psf || (x.sqft ? Math.round(x.price / x.sqft) : 0);
+  const each = rec.picks.map((p, i) => ({ label: i === 0 ? "Best match" : "Recommended", address: String(p.sale.address || "Nearby sale").replace(/,\s*[A-Z]{1,2}\d[A-Z\d]?\s*\d[A-Z]{2}\s*$/i, ""), psf: psfOf(p.sale) }))
+    .filter((e) => e.psf > 0).map((e) => ({ ...e, value: Math.round((e.psf * sqft) / 1000) * 1000 }));
+  if (!each.length) return null;
+  each.forEach((e, i) => { e.key = "ABC"[i]; });
+  // The value uses the rounded price per sq ft shown, so the line adds up for the reader.
+  const combo = (set) => { const psf = Math.round(set.reduce((t, e) => t + e.psf, 0) / set.length); return { keys: set.map((e) => e.key).join(" + "), psf, value: Math.round((psf * sqft) / 1000) * 1000 }; };
+  // Pairs (Vincent, 5 Dec 2026: "what if they choose 2 of the 3"), then all of them together.
+  const pairs = [];
+  for (let i = 0; i < each.length; i++) for (let j = i + 1; j < each.length; j++) pairs.push(combo([each[i], each[j]]));
+  return { sqft, each, pairs: each.length > 2 ? pairs : [], all: each.length > 1 ? combo(each) : null };
+}
+
 export function rpRecommend(r) {
   const conf = String(r.confidence || "").toLowerCase();
   if (conf !== "medium" && conf !== "low") return null;
@@ -8952,7 +8970,7 @@ export function rpRecommend(r) {
   if (!picks.length) return null;
   const ps = picks.map((p) => p.sale.psf || (p.sale.sqft ? Math.round(p.sale.price / p.sale.sqft) : 0)).filter((v) => v > 0);
   const avg = ps.length ? ps.reduce((t, v) => t + v, 0) / ps.length : null;
-  return { picks, sale: picks[0].sale, why: picks[0].why, psf: avg ? Math.round(avg) : null, estimate: avg && sqft > 0 ? Math.round((avg * sqft) / 1000) * 1000 : null };
+  return { picks, sale: picks[0].sale, why: picks[0].why, psf: avg ? Math.round(avg) : null, estimate: avg && sqft > 0 ? Math.round((Math.round(avg) * sqft) / 1000) * 1000 : null };
 }
 
 // Layout (5 Dec 2026, Vincent): Valuation Secrets' own report design. A teal cover with the three figures at a glance,
@@ -9263,6 +9281,34 @@ export function reportPdf(r) {
   tip("Pick the two or three sales most like this home: on the same street or closest, a similar size, and sold in the last 12 to 18 months. Compare price per sq ft rather than price, as it allows for size. The condition band shows whether a sale was a home needing work, a refreshed home or a high-end one: refreshed sales are the best check on your refinance value (GDV), and sales needing work on what to pay today.");
   d.y = d.para("Completed sales from HM Land Registry, matched to floor areas from energy certificates, listed with the sales that count most first." + (recSale ? (recSale.picks.length === 1 ? " The sale we recommend you check comes first." : ` The ${recSale.picks.length} sales we recommend you check come first, best match at the top.`) : "") + " Click an address to see it on Google Maps.", L, d.y, W, { size: 8.8, col: C.grey, lh: 12 }) + 8;
   const recList = recSale ? recSale.picks.map((p) => p.sale) : [];
+  // What each recommended sale says the home is worth on its own, and all of them together (Vincent, 5 Dec 2026:
+  // members read the report away from the site, so they can't try the combinations in the compare tool).
+  const one = rpRecommendedValues(r, recSale);
+  if (one) {
+    const sq = one.sqft.toLocaleString("en-GB");
+    const rows = [...one.each.map((e) => [e.key, `${e.label}: ${rpFit(e.address, "F1", 8.5, 200)}, ${rpMoney(e.psf)} per sq ft`, e.value]),
+      ...one.pairs.map((c) => [c.keys, `Average ${rpMoney(c.psf)} per sq ft`, c.value]),
+      ...(one.all ? [[one.all.keys, `All ${one.each.length} together, average ${rpMoney(one.all.psf)} per sq ft`, one.all.value]] : []),
+      ["Ours", "Our value today, from all the sales weighed together", r.saleValue]];
+    const intro = `Choose the sale or sales most like this home and read off what they say it is worth: their price per sq ft as sold, averaged when you use more than one, times your ${sq} sq ft. Sales in the high-end band point higher and sales needing work point lower, so lean on those whose condition is most like this home's.`;
+    const lines = rpWrap(intro, "F1", 8.8, W - 32);
+    const h = 30 + lines.length * 12 + rows.length * 16 + 8;
+    need(h + 10);
+    const y0 = d.y;
+    d.fill(L, y0, W, h, "#F6F7E8"); d.stroke(L, y0, W, h, C.olive, 1.2); d.fill(L, y0, 4, h, C.olive);
+    d.text("What the recommended sales say your home is worth", L + 16, y0 + 16, { font: "F2", size: 9.3, col: C.deep });
+    lines.forEach((l, i) => d.text(l, L + 16, y0 + 31 + i * 12, { size: 8.8, col: C.ink }));
+    let yy = y0 + 31 + lines.length * 12 + 8;
+    rows.forEach((rw, i) => {
+      const last = i === rows.length - 1;
+      if (last) d.line(L + 16, yy - 4, R - 12, yy - 4, C.line, 0.8);
+      d.text(rw[0], L + 16, yy + 9, { font: "F2", size: 8.8, col: last ? C.grey : C.teal });
+      d.text(rpFit(rw[1], "F1", 8.5, W - 190), L + 84, yy + 9, { size: 8.5, col: last ? C.grey : C.ink });
+      d.text(rpMoney(rw[2]), R - 12, yy + 9, { font: "F2", size: 10.5, col: C.deep, align: "right" });
+      yy += 16;
+    });
+    d.y = y0 + h + 12;
+  }
   const comps = [...recList, ...(r.comps || []).filter((c) => !recList.includes(c))];
   if (!comps.length) d.y = d.para("No comparable sales were kept with this valuation.", L, d.y + 6, W, { size: 9.5 }) + 6;
   const rh = 38;
@@ -9272,13 +9318,13 @@ export function reportPdf(r) {
     if (isRec) d.fill(L, y, W, rh, "#F6F7E8"); else if (i % 2 === 0) d.fill(L, y, W, rh, C.tint);
     if (isRec) d.stroke(L, y, W, rh, C.olive, 1.2);
     d.fill(L, y, 3, rh, isRec || c.sameStreet ? C.olive : C.teal);
-    const tags = [isRec ? (recRank === 0 ? "BEST MATCH" : "RECOMMENDED") : null, c.sameStreet ? "SAME STREET" : null].filter(Boolean);
-    const tagW = tags.reduce((t, s) => t + rpWidth(s, "F2", 6.8) + 14, 0);
+    const tags = [isRec ? "ABC"[recRank] + " · " + (recRank === 0 ? "BEST MATCH" : "RECOMMENDED") : null, c.sameStreet ? "SAME STREET" : null].filter(Boolean);
+    const tagW = tags.reduce((t, s) => t + rpWidth(rpAnsi(s), "F2", 6.8) + 14, 0);
     const name = rpFit(c.address || "Nearby sale", "F2", 9.3, 330 - tagW);
     d.text(name, L + 12, y + 15, { font: "F2", size: 9.3, col: C.teal });
     if (c.address) d.link(L + 8, y + 3, 330, 16, rpMapUrl(c.address, r.postcode));
     let tx = L + 12 + rpWidth(rpAnsi(name), "F2", 9.3) + 8;
-    for (const t of tags) { const w = rpWidth(t, "F2", 6.8) + 8; d.fill(tx, y + 6.5, w, 11, t === "RECOMMENDED" || t === "BEST MATCH" ? C.olive : C.teal); d.text(t, tx + 4, y + 14.5, { font: "F2", size: 6.8, col: C.white }); tx += w + 6; }
+    for (const t of tags) { const w = rpWidth(rpAnsi(t), "F2", 6.8) + 8; d.fill(tx, y + 6.5, w, 11, /BEST MATCH|RECOMMENDED/.test(t) ? C.olive : C.teal); d.text(t, tx + 4, y + 14.5, { font: "F2", size: 6.8, col: C.white }); tx += w + 6; }
     const facts = [
       c.miles === null || !isFinite(c.miles) ? null : (c.miles < 0.1 ? "under 0.1" : c.miles.toFixed(2).replace(/0$/, "")) + " miles",
       c.type ? typeName(c.type, c.bedrooms) : null,
