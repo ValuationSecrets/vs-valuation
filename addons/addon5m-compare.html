@@ -4,6 +4,8 @@
 #ivSales .iv-row.iv-picked{border-color:#9FA725;background:#fbfcf4}
 #ivSales .iv-row.iv-rec{border:2px solid #9FA725;box-shadow:0 0 0 3px rgba(159,167,37,.15)}
 .iv-rec-tag{font-size:13px;color:#1f3a45;margin:0 0 6px}
+.iv-rec-est{font-size:14px;color:#1f3a45;margin:0 0 10px;padding:10px 12px;border-radius:8px;background:#f4f8fa;border-left:4px solid #9FA725}
+.iv-rec-est button{font:inherit;font-size:13px;border:0;background:none;color:#074F6E;text-decoration:underline;cursor:pointer;padding:0}
 .iv-rec-tag span,.iv-rec-pill{display:inline-block;background:#9FA725;color:#fff;font-weight:700;font-size:12px;border-radius:10px;padding:1px 8px;margin-right:4px}
 .iv-cmp-act{display:flex;gap:10px;align-items:center;margin-top:6px;font-size:13px;color:#074F6E}
 .iv-cmp-act label{display:inline-flex;gap:5px;align-items:center;cursor:pointer;color:#1f3a45}
@@ -71,19 +73,24 @@ var FINWORD={unmodernised:'needs full modernisation',below_average:'is in below 
 function avgAdj(s){if(!s.avg||!s.value||!FINWORD[s.finish])return null;var p=Math.round((s.value/s.avg-1)*100);return Math.abs(p)>=2?p:null}
 function salesOf(d){return ((d.sales&&d.sales.length?d.sales:d.comparables)||[]).slice(0,8)}
 function subj(){var d=LAST||{},p=d.details||{};return {address:d.address||(REQ&&REQ.body.address)||'Your home',postcode:d.postcode||p.postcode,type:p.property_type,sqft:p.internal_area,beds:p.bedrooms,baths:p.bathrooms,age:p.construction_date,finish:p.finish_quality,value:d.saleValue,gdv:d.refinanceValue,tenure:d.tenure&&typeof d.tenure==='object'?d.tenure.tenure:d.tenure,fromPhotos:d.conditionSource==='photos'||d.conditionSource==='screenshots',avg:d.avm&&d.avm.evidence&&d.avm.evidence.v2&&Number(d.avm.evidence.v2.value)||null,g12:d.avm&&d.avm.evidence&&d.avm.evidence.resaleMarket&&typeof d.avm.evidence.resaleMarket.growth12m==='number'?d.avm.evidence.resaleMarket.growth12m:null}}
-var REC=-1,RECWHY='';
-function recPick(){var d=LAST||{},s=subj(),c=String(d.confidence||'').toLowerCase();REC=-1;RECWHY='';
-  if(c!=='medium'&&c!=='low')return;var best=1e9;
-  for(var i=0;i<SALES.length;i++){var x=SALES[i];if(!x||!(x.price>0))continue;
-    var sq=x.sqft,ago=monthsAgo(x.date),mi=x.miles!=null&&x.miles!==''?Number(x.miles):(x.sameStreet?0:0.5);
-    var sc=(sq&&s.sqft?Math.abs(sq/s.sqft-1)*100:25)+mi*40+(ago!=null?ago*0.6:12)+(x.bedrooms&&s.beds!=null&&x.bedrooms!==s.beds?8*Math.abs(x.bedrooms-s.beds):0)+(s.type&&x.type&&x.type!==s.type?20:0)-(x.sameStreet?5:0);
-    if(sc<best){best=sc;REC=i}}
-  if(REC<0)return;var r=SALES[REC],bits=[],ago=monthsAgo(r.date);
+// Recommended sales (Vincent, 5 Dec 2026): on Medium and Low valuations, up to 3 closest matches, best first.
+// Score: size difference (%), distance (x40 per mile), months since sale (x0.6), bedroom and type differences; same street helps.
+// A sale is only recommended when it scores within 15 points of the best match. Same rule as the PDF report.
+var RECS=[];
+function recScore(x,s){var sq=x.sqft,ago=monthsAgo(x.date),mi=x.miles!=null&&x.miles!==''?Number(x.miles):(x.sameStreet?0:0.5);
+  return (sq&&s.sqft?Math.abs(sq/s.sqft-1)*100:25)+mi*40+(ago!=null?ago*0.6:12)+(x.bedrooms&&s.beds!=null&&x.bedrooms!==s.beds?8*Math.abs(x.bedrooms-s.beds):0)+(s.type&&x.type&&x.type!==s.type?20:0)-(x.sameStreet?5:0)}
+function recWhy(r,s){var bits=[],ago=monthsAgo(r.date);
   if(r.sameStreet)bits.push('on your street');else if(r.miles!=null&&r.miles!=='')bits.push(Number(r.miles)<0.1?'under 0.1 miles away':Number(r.miles).toFixed(1)+' miles away');
   if(r.sqft&&s.sqft){var dp=Math.round((r.sqft/s.sqft-1)*100);bits.push(Math.abs(dp)<5?'about the same size':Math.abs(dp)+'% '+(dp>0?'bigger':'smaller'))}
   if(r.bedrooms&&s.beds!=null&&r.bedrooms===s.beds)bits.push('same bedrooms');
   if(ago!=null)bits.push('sold '+(ago<1?'this month':ago+' month'+(ago===1?'':'s')+' ago'));
-  RECWHY=bits.join(', ')}
+  return bits.join(', ')}
+function recPick(){var d=LAST||{},s=subj(),c=String(d.confidence||'').toLowerCase();RECS=[];
+  if(c!=='medium'&&c!=='low')return;var all=[];
+  for(var i=0;i<SALES.length;i++){var x=SALES[i];if(x&&x.price>0)all.push({i:i,sc:recScore(x,s)})}
+  all.sort(function(a,b){return a.sc-b.sc});
+  for(var k=0;k<all.length&&RECS.length<3;k++)if(!RECS.length||all[k].sc<=all[0].sc+15)RECS.push({i:all[k].i,why:recWhy(SALES[all[k].i],s)})}
+function recRank(idx){for(var k=0;k<RECS.length;k++)if(RECS[k].i===idx)return k;return -1}
 function toDs(v){var g=el('vsds-gdv');if(!g||!(v>0))return;
   location.hash='deal-stack';
   setTimeout(function(){g.value=String(Math.round(v));g.dispatchEvent(new Event('input',{bubbles:true}));g.dispatchEvent(new Event('change',{bubbles:true}));
@@ -99,20 +106,27 @@ function decorate(){
   recPick();
   if(!rows.length||!SALES.length)return;
   if(!box.querySelector('.iv-cmp-hint')){var h4=null,hs=box.querySelectorAll('h4');for(var i=0;i<hs.length;i++)if(/sales behind/.test(hs[i].textContent))h4=hs[i];
-    if(h4){var hint=document.createElement('div');hint.className='iv-cmp-hint';hint.innerHTML='Tap any sale to compare it side by side with your home. Tick the ones that are most like yours to see your own estimate from them.'+(REC>=0?' We have marked the closest match as Recommended.':'');h4.parentNode.insertBefore(hint,h4.nextSibling);
+    if(h4){var hint=document.createElement('div');hint.className='iv-cmp-hint';hint.innerHTML='Tap any sale to compare it side by side with your home. Tick the ones that are most like yours to see your own estimate from them.'+(RECS.length?' We have put the '+(RECS.length===1?'closest match':RECS.length+' closest matches')+' first and marked '+(RECS.length===1?'it':'them')+' Recommended. You decide whether to use them.':'');h4.parentNode.insertBefore(hint,h4.nextSibling);
       var own=document.createElement('div');own.id='ivOwn';own.className='iv-own';own.style.display='none';hint.parentNode.insertBefore(own,hint.nextSibling)}}
   for(var j=0;j<rows.length&&j<SALES.length;j++){(function(r,idx){if(r.__cmp)return;r.__cmp=1;r.classList.add('iv-cmp');
     var a=document.createElement('div');a.className='iv-cmp-act';a.innerHTML='<button type="button" class="iv-cmp-btn">Compare</button><label><input type="checkbox"> Use in my estimate</label>';
     (r.firstElementChild||r).appendChild(a);
-    if(idx===REC){r.classList.add('iv-rec');var bd=document.createElement('div');bd.className='iv-rec-tag';bd.innerHTML='<span>Recommended</span> Closest match to your home'+(RECWHY?': '+esc(RECWHY):'')+'. Compare it, then decide whether to use it.';(r.firstElementChild||r).insertBefore(bd,(r.firstElementChild||r).firstChild)}
+    var rk=recRank(idx);r.__idx=idx;if(rk>=0){r.classList.add('iv-rec');var bd=document.createElement('div');bd.className='iv-rec-tag';bd.innerHTML='<span>'+(rk===0?'Best match':'Recommended')+'</span> '+esc((RECS[rk].why||'').replace(/^./,function(x){return x.toUpperCase()}))+'.';(r.firstElementChild||r).insertBefore(bd,(r.firstElementChild||r).firstChild)}
     var cb=a.querySelector('input');cb.checked=!!PICK[idx];
     cb.addEventListener('click',function(e){e.stopPropagation();PICK[idx]=cb.checked;sync()});
     a.querySelector('label').addEventListener('click',function(e){e.stopPropagation()});
     r.addEventListener('click',function(){openCmp(idx)});})(rows[j],j)}
+  // recommended sales first, best match at the top
+  if(RECS.length&&!box.__recOrd){box.__recOrd=1;var first=rows[0],par=first&&first.parentNode;
+    if(par)for(var q=RECS.length-1;q>=0;q--){var rr=rows[RECS[q].i],top=par.querySelector('.iv-row');if(rr&&rr.parentNode===par&&top&&top!==rr)par.insertBefore(rr,top)}
+    var ownb=el('ivOwn');if(ownb&&RECS.length){var s=subj(),ps=RECS.map(function(o){var x=SALES[o.i];return x.psf||(x.sqft?Math.round(x.price/x.sqft):0)}).filter(function(v){return v>0});
+      if(ps.length&&s.sqft){var av=ps.reduce(function(a,b){return a+b},0)/ps.length,fg=Math.round(av*s.sqft/1000)*1000,re=document.createElement('div');re.id='ivRecEst';re.className='iv-rec-est';
+        re.innerHTML='The '+(ps.length===1?'recommended sale points':ps.length+' recommended sales point')+' to about <b>'+gbp(fg)+'</b> for your home ('+gbp(av)+' per sq ft as sold, times your '+Number(s.sqft).toLocaleString('en-GB')+' sq ft). <button type="button" id="ivRecTick">Tick '+(ps.length===1?'it':'them')+' for my estimate</button>';
+        ownb.parentNode.insertBefore(re,ownb);el('ivRecTick').onclick=function(){RECS.forEach(function(o){PICK[o.i]=true});sync()}}}}
   sync();
 }
 function sync(){var box=el('ivSales');if(!box)return;var rows=box.querySelectorAll('.iv-row');
-  for(var i=0;i<rows.length;i++){var on=!!PICK[i];rows[i].classList.toggle('iv-picked',on);var cb=rows[i].querySelector('.iv-cmp-act input');if(cb)cb.checked=on}
+  for(var i=0;i<rows.length;i++){var ix=rows[i].__idx!=null?rows[i].__idx:i,on=!!PICK[ix];rows[i].classList.toggle('iv-picked',on);var cb=rows[i].querySelector('.iv-cmp-act input');if(cb)cb.checked=on}
   var own=el('ivOwn');if(!own)return;var s=subj(),ps=[];
   for(var k in PICK)if(PICK[k]&&SALES[k]&&SALES[k].price>0&&(SALES[k].psf||SALES[k].sqft))ps.push(SALES[k].psf||Math.round(SALES[k].price/SALES[k].sqft));
   if(!ps.length||!s.sqft){if(own.style.display!=='none')own.style.display='none';return}
@@ -134,7 +148,7 @@ function cmpTag(a,b,unit,more,less){if(!(a>0&&b>0))return '';var p=pct(a,b);if(M
 function openCmp(idx){
   var c=SALES[idx];if(!c)return;var s=subj(),old=el('ivCmpModal');if(old)old.remove();
   var m=document.createElement('div');m.id='ivCmpModal';m.setAttribute('role','dialog');m.setAttribute('aria-modal','true');
-  m.innerHTML='<div class="box"><div class="hd"><div><h3>Your home vs '+esc(c.address||'this sale')+'</h3><div class="sub">'+(idx===REC?'<span class="iv-rec-pill">Recommended</span> Closest match to your home. ':'')+'Sale '+(idx+1)+' of '+SALES.length+' behind your valuation</div></div><button type="button" class="x" aria-label="Close">&times;</button></div><div class="bd" id="ivCmpBody"></div></div>';
+  m.innerHTML='<div class="box"><div class="hd"><div><h3>Your home vs '+esc(c.address||'this sale')+'</h3><div class="sub">'+(recRank(idx)>=0?'<span class="iv-rec-pill">'+(recRank(idx)===0?'Best match':'Recommended')+'</span> ':'')+'Sale '+(idx+1)+' of '+SALES.length+' behind your valuation</div></div><button type="button" class="x" aria-label="Close">&times;</button></div><div class="bd" id="ivCmpBody"></div></div>';
   document.body.appendChild(m);
   m.addEventListener('click',function(e){if(e.target===m)close()});m.querySelector('.x').onclick=close;
   document.addEventListener('keydown',esck);

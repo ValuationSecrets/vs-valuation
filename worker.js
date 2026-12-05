@@ -3421,10 +3421,21 @@ export function avmJoinLrEpc(sales, epcHomes) {
 }
 
 // Merge our rows with PropertyData's, keeping PropertyData's copy of a sale both have (it has distance and bedrooms).
+// The same sale is one key whichever source it came from (5 Dec 2026): PropertyData adds the locality
+// ("2, Daubeney Gate, Shenley Church End, MK5 6EH") where Land Registry doesn't ("2, Daubeney Gate, MK5 6EH"), so the old
+// first-14-letters key kept both and every such sale counted twice. Key = date, price, postcode and the house/flat numbers.
+export function avmSameSaleKey(r) {
+  const a = String((r && r.address) || "").toUpperCase();
+  const pcm = a.match(/([A-Z]{1,2}\d[A-Z\d]?)\s*(\d[A-Z]{2})\s*$/);
+  const pc = pcm ? pcm[1] + pcm[2] : String((r && r.postcode) || "").toUpperCase().replace(/\s+/g, "");
+  const nums = (pcm ? a.slice(0, pcm.index) : a).match(/\d+[A-Z]?\b/g);
+  const id = pc && nums ? pc + "#" + nums.join(".") : a.replace(/[^A-Z0-9]/g, "").slice(0, 14);
+  return id + "|" + String((r && r.date) || "").slice(0, 10) + "|" + Math.round(Number(r && r.price) || 0);
+}
 export function avmMergeSold(pdRows, lrRows) {
-  const key = (r) => String(r.address || "").toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 14) + "|" + String(r.date).slice(0, 10) + "|" + Math.round(Number(r.price));
-  const seen = new Set((pdRows || []).map(key));
-  return [...(pdRows || []), ...(lrRows || []).filter((r) => !seen.has(key(r)))];
+  const seen = new Set(), out = [];
+  for (const r of [...(pdRows || []), ...(lrRows || [])]) { const k = avmSameSaleKey(r); if (seen.has(k)) continue; seen.add(k); out.push(r); }
+  return out;
 }
 
 const EPC_STEP = 45; // about 15 KV writes per area in total (one per step)
@@ -4759,8 +4770,18 @@ export function avmApplyV2(a, v1Mid, w, type, opts = {}) {
   // in the figure (real distance, same street and postcode count most), not the old model's list.
   let shown = a.comparables;
   if (opts.streetConf && w.parts.topComps && w.parts.topComps.length) {
-    const seen = new Set(), key = (c) => String(c.address || "").toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 14) + "|" + String(c.date).slice(0, 10);
-    shown = [...(w.parts.streetList || []).slice(0, 4), ...w.parts.topComps].filter((c) => { const k = key(c); if (seen.has(k)) return false; seen.add(k); return true; }).slice(0, 12);
+    const seen = new Set();
+    shown = [...(w.parts.streetList || []).slice(0, 4), ...w.parts.topComps].filter((c) => { const k = avmSameSaleKey(c); if (seen.has(k)) return false; seen.add(k); return true; }).slice(0, 12);
+  }
+  // Say what actually made it Low (Vincent, 5 Dec 2026): the evidence line alone ("prices broadly agree") read as reassuring.
+  const cf = avmConfFeatures(w, { ok: true, evidence: a.evidence, asIsValue: v1Mid });
+  if (conf === "low" && !cf.floorAdj && !cf.mixed && cf.spread >= 0) {
+    const ps = (shown || []).map((c) => Number(c.psf) || (c.price > 0 && Number(c.sqft || c.sqf) > 0 ? Math.round(c.price / Number(c.sqft || c.sqf)) : 0)).filter((x) => x > 0).sort((x, y) => x - y);
+    const gbp = (x) => "£" + Math.round(x).toLocaleString("en-GB");
+    const range = ps.length >= 3 ? ` (the sales below run from ${gbp(ps[0])} to ${gbp(ps[ps.length - 1])} per sq ft)` : "";
+    const det = type === "detached_house" && cf.spread <= 0.35;
+    if (reasons.length && /; prices (agree closely|broadly agree)\.$/.test(reasons[0])) reasons[0] = reasons[0].replace(/; prices (agree closely|broadly agree)\.$/, det ? "; prices vary more than we need for a detached home." : "; but prices vary widely.");
+    reasons.splice(reasons.length ? 1 : 0, 0, `This is why confidence is Low: the prices per sq ft of similar sales nearby differ a lot${range}, so no single figure stands out${det ? ". Detached homes differ more from one another, so we need their prices to agree more closely" : ""}. Comparing your home with the closest sales below is the best way to firm it up.`);
   }
   return {
     ...a,
