@@ -1,34 +1,34 @@
-<!-- VS add-on: readable logo slogan in the member side menu (marker __vsLogoTag, 5 Dec 2026).
-     The logo image has "PROPERTY INTELLIGENCE" baked in at about 4px high in the side menu. On wide screens this
-     clears the tiny slogan from the image and shows it as real text under the logo. Phones keep the logo as it is. -->
+<!-- VS add-on: readable logo slogan (marker __vsLogoTag, 5 Dec 2026). Append at the very end of the Home custom code AND
+     before </body> on the Welcome page. The logo images have "PROPERTY INTELLIGENCE" baked in at 4-7px high, unreadable,
+     especially on phones. This paints over the tiny slogan in the image and shows it as real text under the logo, on every
+     screen size. Works on: member side menu logo (480x141, transparent) and the front-page header/footer logo (640x192, teal). -->
 <style id="vs-logotag">
-.vs-logotag{display:block;margin:-5px 0 0;padding-left:2px;font:700 11px/1.2 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;letter-spacing:.2em;color:#fff;text-transform:uppercase;white-space:nowrap}
-.rail .brand.vs-logotag-on{flex-direction:column!important;align-items:flex-start!important}
-@media (max-width:900px){.vs-logotag{display:none}}
+.vs-logowrap{display:inline-flex!important;flex-direction:column;align-items:flex-start;line-height:1;flex:none}
+.vs-logowrap>img{flex:none}
+.vs-logowrap .vs-logotag{display:block;margin:-1px 0 0;padding-left:2px;font:700 10px/1.2 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif!important;letter-spacing:.1em;color:#fff;text-transform:uppercase;white-space:nowrap}
+@media (min-width:901px){.vs-logowrap .vs-logotag{font-size:11px!important;letter-spacing:.18em}}
 </style>
 <script>
 (function(){if(window.__vsLogoTag)return;window.__vsLogoTag=1;
-var MQ=window.matchMedia('(min-width:901px)');
-function clean(img,cb){
-  if(img.__vsClean)return cb(img.__vsClean);
-  try{var c=document.createElement('canvas'),w=img.naturalWidth,h=img.naturalHeight;if(w!==480||h!==141)return cb(null);
-    c.width=w;c.height=h;var x=c.getContext('2d');x.drawImage(img,0,0);x.clearRect(168,118,312,23);
-    img.__vsOrig=img.src;img.__vsClean=c.toDataURL('image/png');cb(img.__vsClean)}catch(e){cb(null)}
+// Known logo images: size -> where the baked slogan is (x, y, w, h in image pixels); fill null = make transparent
+var KNOWN={'480x141':{r:[168,118,312,23],fill:null},'640x192':{r:[214,158,426,34],fill:'rgb(6,63,88)'}};
+var cache={};
+function cleaned(img){
+  var k=img.naturalWidth+'x'+img.naturalHeight,cfg=KNOWN[k];if(!cfg)return null;
+  var key=k+':'+img.src.length+':'+img.src.slice(-40);if(cache[key])return cache[key];
+  try{var c=document.createElement('canvas');c.width=img.naturalWidth;c.height=img.naturalHeight;var x=c.getContext('2d');x.drawImage(img,0,0);
+    var r=cfg.r;if(cfg.fill){x.fillStyle=cfg.fill;x.fillRect(r[0],r[1],r[2],r[3])}else x.clearRect(r[0],r[1],r[2],r[3]);
+    return cache[key]=c.toDataURL('image/png')}catch(e){return null}
 }
-function run(){
-  var img=document.querySelector('.rail .brand .brand-logo');if(!img)return;
-  if(!img.complete||!img.naturalWidth){img.addEventListener('load',run,{once:true});return}
-  var b=img.parentNode,t=b.querySelector('.vs-logotag');
-  if(MQ.matches){
-    if(img.__vsOrig&&img.src===img.__vsClean&&t)return;
-    clean(img,function(u){
-      if(!u)return;img.src=u;
-      if(!t){t=document.createElement('span');t.className='vs-logotag';t.textContent='Property Intelligence';img.insertAdjacentElement('afterend',t)}
-      b.classList.add('vs-logotag-on');
-    });
-  }else if(img.__vsOrig&&img.src!==img.__vsOrig){img.src=img.__vsOrig;b.classList.remove('vs-logotag-on')}
+function fix(img){
+  if(img.__vsTag)return;
+  if(!img.complete||!img.naturalWidth){if(!img.__vsWait){img.__vsWait=1;img.addEventListener('load',function(){img.__vsWait=0;fix(img)},{once:true})}return}
+  var u=cleaned(img);if(!u)return;img.__vsTag=1;
+  var w=document.createElement('span');w.className='vs-logowrap';img.parentNode.insertBefore(w,img);w.appendChild(img);
+  var t=document.createElement('span');t.className='vs-logotag';t.textContent='Property Intelligence';w.appendChild(t);
+  img.src=u;
 }
-if(MQ.addEventListener)MQ.addEventListener('change',run);
+function run(){[].forEach.call(document.querySelectorAll('.rail .brand .brand-logo, .vsfp-logo img'),fix)}
 if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',run);else run();
 new MutationObserver(function(){clearTimeout(run.t);run.t=setTimeout(run,200)}).observe(document.documentElement,{childList:true,subtree:true});
 })();
