@@ -232,6 +232,7 @@ export default {
     if (env.USAGE) ctx.waitUntil(refCron(env).catch((e) => console.error("referral cron failed", e && e.message)));
     if (env.USAGE) ctx.waitUntil(avmPairCron(env).catch((e) => console.error("pair cron failed", e && e.message)));
     if (env.USAGE) ctx.waitUntil(avmTrackCron(env).catch((e) => console.error("track cron failed", e && e.message)));
+    if (env.USAGE) ctx.waitUntil(avmRoomsCron(env).catch((e) => console.error("rooms cron failed", e && e.message)));
   },
 };
 
@@ -2344,7 +2345,7 @@ async function epcForAddress(env, pc, address) {
       await env.USAGE.put(ck, JSON.stringify(facts), { expirationTtl: PD_CACHE_TTL * 12 });
     } catch (e) { return null; }
   }
-  return facts && facts.floorAreaSqft ? { sqft: facts.floorAreaSqft, date: h.date, cert: h.cert } : null;
+  return facts && facts.floorAreaSqft ? { sqft: facts.floorAreaSqft, date: h.date, cert: h.cert, rooms: facts.rooms || null } : null;
 }
 // One comparable's facts for the side-by-side (4 Dec 2026, Vincent): its energy certificate (size, era, form, rooms,
 // rating) and its own Land Registry sale history. Free open data, cached (postcode list 30 days, certificate 1 year).
@@ -2724,7 +2725,9 @@ async function handlePd(request, env, url, cors, ctx, testId) {
           let neighbourSqft = null;
           try { epc = await epcForAddress(env, pc, address); } catch (e) {}
           if (!epc && address && p.property_type !== "flat") { try { neighbourSqft = await epcNeighbourSqft(env, pc, address); } catch (e) {} }
-          const a = await avmForProperty(env, pc, { ...p, ...extra, areaTrusted: !!epc, neighbourSqft }, v.estimate, address, askingPrice);
+          // Habitable rooms for rooms matching: the home's own certificate, else bedrooms + reception rooms from the form.
+          const rooms = epc && epc.rooms > 0 ? epc.rooms : p.receptions > 0 && p.bedrooms > 0 ? p.bedrooms + p.receptions : null;
+          const a = await avmForProperty(env, pc, { ...p, ...extra, areaTrusted: !!epc, neighbourSqft, habitableRooms: rooms }, v.estimate, address, askingPrice);
           if (a) a.reasons = [...(a.reasons || []), ...epcAreaNotes(epc, p.internal_area)].slice(0, 5);
           out.floorArea = { used: p.internal_area, epc: epc ? epc.sqft : null, epcDate: epc ? epc.date : null, neighbours: neighbourSqft };
           out.avm = a;
@@ -2902,7 +2905,7 @@ export function avmComparables(sold, subject, asOf, growthRate) {
     const t = avmType(r.type);
     if (!t || (t === "flat") !== isFlat) continue; // never mix flats and houses
     const idx = Math.pow(1 + (growthRate || 0), months / 12);
-    base.push({ price, sqf, months, t, miles: avmMiles(r.distance), psf: (price * idx) / sqf, date: r.date, address: r.address, bedrooms: r.bedrooms, era: r.era ?? null, form: r.form ?? null, tenure: r.tenure ?? null, epcx: r.epcx });
+    base.push({ price, sqf, months, t, miles: avmMiles(r.distance), psf: (price * idx) / sqf, date: r.date, address: r.address, bedrooms: r.bedrooms, era: r.era ?? null, form: r.form ?? null, tenure: r.tenure ?? null, epcx: r.epcx, rooms: Number(r.rooms) > 0 ? Number(r.rooms) : null });
   }
   const pick = (sameTypeOnly, sizeLo, sizeHi) => base.filter((c) => (!sameTypeOnly || c.t === type) && c.sqf >= subject.sqft * sizeLo && c.sqf <= subject.sqft * sizeHi);
   let comps = pick(true, 0.6, 1.6);
@@ -3253,6 +3256,10 @@ export function avmValueV2(input) {
     c.w = recency * dist * size * (c.t === subject.type ? 1 : 0.5) * sameStreet * samePc;
     // Test only (4 Dec 2026): build era and form from energy certificates (input.eraWeight, back-test ?eraw=).
     if (input.eraWeight > 0 && avmSameBuild(c, s0) === false) c.w *= input.eraWeight;
+    // Rooms matching (5 Dec 2026, Vincent approved building it): a comparable with a different number of habitable
+    // rooms (energy certificate) counts for less, by roomsWeight per room of difference. Back-test 11,274 sales in
+    // 25 areas: about +0.5 points within 10% in all 5 groups of areas. Off unless roomsWeight is set.
+    if (input.roomsWeight > 0 && input.roomsWeight < 1 && s0.rooms > 0 && c.rooms > 0 && c.rooms !== s0.rooms) c.w *= Math.pow(input.roomsWeight, Math.min(4, Math.abs(c.rooms - s0.rooms)));
     // Test only (4 Dec 2026, offline back-tests of valuer steps): a function may reweight a comparable (c.w) or
     // adjust its price to the subject (c.adj, e.g. for condition or tenure). Never set by live valuations.
     if (typeof input.compAdjust === "function") { input.compAdjust(c, s0); if (c.adj > 0) c.v *= c.adj; }
@@ -3544,6 +3551,7 @@ SELECT ?pc ?paon ?saon ?street ?amount ?date ?ptype ?cat WHERE {
   }
   const rows = avmJoinLrEpc(st.sales, st.homes);
   await env.USAGE.put("avmlr:" + pcKey, JSON.stringify(rows), { expirationTtl: PD_CACHE_TTL });
+  await env.USAGE.delete("avmrooms:ok:" + pcKey).catch(() => {}); // rebuilt rows have no room counts yet
   return { done: true, sales: st.sales.length, rows: rows.length, homes: st.homes.length, log: st.log.slice(-5) };
 }
 async function avmSoldPlus(env, pc, useLr) {
@@ -3607,7 +3615,7 @@ export function avmBacktest(sold, area, opts = {}) {
         const prev = sold.filter((r) => r !== t && avmSaleKey(r.address) === key && String(r.date) < String(t.date) && Number(r.price) > 20000).sort((a, b) => String(b.date).localeCompare(String(a.date)))[0];
         if (prev) lastSale = { price: Number(prev.price), date: prev.date };
       }
-      const w = avmValueV2({ subject: { type: avmType(t.type), sqft: Number(t.sqf), bedrooms: Number(t.bedrooms) || null, address: t.address, exclude: t.address, era: t.era ?? null, form: t.form ?? null, tenure: t.tenure ?? null, epcx: t.epcx, areaTrusted: !!opts.areaTrusted }, sold: soldT, lastSale, eraWeight: opts.eraWeight, compAdjust: opts.compAdjust, trimPsf: opts.trimPsf, sizeBeta: opts.sizeBeta, asOf: t.date, growthRate, subjectMiles: subjMiles, calibration: (opts.calByType && opts.calByType[avmType(t.type)]) || opts.calibration, distScale: opts.distScale, streetBonus: opts.streetBonus, postcodeBonus: opts.postcodeBonus, streetWeight: opts.streetWeight, streetMonths: opts.streetMonths, streetStrongWeight: opts.streetStrongWeight, streetStrongGap: opts.streetStrongGap, streetStrongN: opts.streetStrongN, tierMin: opts.tierMin, maxMonths: opts.maxMonths, recencyV2: opts.recencyV2 });
+      const w = avmValueV2({ subject: { type: avmType(t.type), sqft: Number(t.sqf), bedrooms: Number(t.bedrooms) || null, address: t.address, exclude: t.address, era: t.era ?? null, form: t.form ?? null, tenure: t.tenure ?? null, epcx: t.epcx, rooms: Number(t.rooms) > 0 ? Number(t.rooms) : null, areaTrusted: !!opts.areaTrusted }, sold: soldT, lastSale, eraWeight: opts.eraWeight, roomsWeight: opts.roomsWeight, compAdjust: opts.compAdjust, trimPsf: opts.trimPsf, sizeBeta: opts.sizeBeta, asOf: t.date, growthRate, subjectMiles: subjMiles, calibration: (opts.calByType && opts.calByType[avmType(t.type)]) || opts.calibration, distScale: opts.distScale, streetBonus: opts.streetBonus, postcodeBonus: opts.postcodeBonus, streetWeight: opts.streetWeight, streetMonths: opts.streetMonths, streetStrongWeight: opts.streetStrongWeight, streetStrongGap: opts.streetStrongGap, streetStrongN: opts.streetStrongN, tierMin: opts.tierMin, maxMonths: opts.maxMonths, recencyV2: opts.recencyV2 });
       if (!w.ok) { rows.push({ date: t.date, type: avmType(t.type), price: Number(t.price), skipped: w.reason }); continue; }
       // The confidence label members would see comes from the v1 spread (avmApplyV2 keeps it).
       const v1 = avmValue({ subject: { type: avmType(t.type), sqft: Number(t.sqf), exclude: t.address }, sold, asOf: t.date, growthRate, condition: 3, maxMonths: opts.maxMonths, recency: opts.recency, dist: opts.dist });
@@ -3894,8 +3902,83 @@ async function avmTrackCron(env) {
   await env.USAGE.put("avmtrack:cur", JSON.stringify({ i: (cur.i + pick.length) % areas.length, day }));
   for (const a of pick) { const pc = pdPostcode(a.slice(0, -3) + " " + a.slice(-3)); if (pc) { try { await avmAsking(env, pc); } catch (e) {} } }
 }
+// Rooms backfill (5 Dec 2026, Vincent approved rooms matching): adds each sale's habitable room count from its
+// newest energy certificate to our sales database (avmlr:<pc> rows get rooms), one area at a time, a budget of
+// AVM_ROOMS_STEPS look-ups (default 150) per cron run. Switched on with AVM_ROOMS_DB=1. Free open data.
+// avmrooms:st:<pc> holds progress; avmrooms:ok:<pc> marks a finished area (removed when the area is rebuilt).
+export function avmRoomsApply(rows, roomsByAddr) {
+  let n = 0;
+  const out = (rows || []).map((r) => { const k = avmSaleKey(r.address); const v = roomsByAddr[k]; if (v > 0) n++; return { ...r, rooms: v > 0 ? v : null }; });
+  return { rows: out, withRooms: n };
+}
+async function avmRoomsCron(env) {
+  if (env.AVM_ROOMS_DB !== "1") return null;
+  let budget = parseInt(env.AVM_ROOMS_STEPS || "150", 10) || 150;
+  const list = async (prefix) => { const out = []; let cursor; do { const page = await env.USAGE.list({ prefix, cursor, limit: 1000 }); out.push(...page.keys.map((k) => k.name.slice(prefix.length))); cursor = page.list_complete ? null : page.cursor; } while (cursor); return out; };
+  const done = new Set(await list("avmrooms:ok:"));
+  const busy = await list("avmrooms:st:");
+  const todo = (await list("avmlr:")).filter((a) => !done.has(a));
+  const key = busy.find((a) => todo.includes(a)) || todo[0];
+  if (!key) return { idle: true, done: done.size };
+  const token = env.EPC_API_TOKEN || env.EPC_API_KEY;
+  if (!token) return null;
+  const auth = { Accept: "application/json", Authorization: "Bearer " + token };
+  const rows = JSON.parse(await env.USAGE.get("avmlr:" + key) || "[]");
+  let st = JSON.parse(await env.USAGE.get("avmrooms:st:" + key) || "null");
+  if (!st) st = { pcs: [...new Set(rows.map((r) => avmPostcodeOf(r.address)).filter(Boolean))], certOf: {}, rooms: {}, failed: 0 };
+  // 1) postcode lists (shared cache with the comparable look-ups), matching each sale to its certificate
+  while (st.pcs.length && budget > 0) {
+    const batch = st.pcs.splice(0, Math.min(10, budget));
+    budget -= batch.length;
+    await Promise.all(batch.map(async (pc) => {
+      const lk = "epcaddr1:" + pc.replace(" ", "");
+      let homes = JSON.parse(await env.USAGE.get(lk) || "null");
+      if (!homes) {
+        try {
+          const res = await fetch(`${EPC_BASE}/api/domestic/search?postcode=${encodeURIComponent(pc)}&page_size=500`, { headers: auth });
+          if (!res.ok) { st.failed++; return; }
+          homes = (((await res.json()) || {}).data || []).filter((r) => r.certificateNumber).map((r) => ({
+            address: [r.addressLine1, r.addressLine2, r.addressLine3, r.addressLine4].filter(Boolean).join(", ").trim().slice(0, 120),
+            cert: String(r.certificateNumber), date: String(r.registrationDate || "").slice(0, 10) }));
+          await env.USAGE.put(lk, JSON.stringify(homes), { expirationTtl: PD_CACHE_TTL });
+        } catch (e) { st.failed++; return; }
+      }
+      for (const r of rows) if (avmPostcodeOf(r.address) === pc) { const h = epcMatchComp(homes, r.address); if (h) st.certOf[avmSaleKey(r.address)] = h.cert; }
+    }));
+  }
+  // 2) certificates (room count only)
+  const need = [...new Set(Object.values(st.certOf))].filter((c) => !(c in st.rooms));
+  for (let i = 0; i < need.length && budget > 0; i += 20) {
+    const batch = need.slice(i, i + Math.min(20, budget));
+    budget -= batch.length;
+    await Promise.all(batch.map(async (cert) => {
+      try {
+        const cached = JSON.parse(await env.USAGE.get("pdcert2:" + cert) || "null");
+        if (cached && "rooms" in cached) { st.rooms[cert] = cached.rooms || 0; return; }
+        const res = await fetch(`${EPC_BASE}/api/certificate?certificate_number=${encodeURIComponent(cert)}`, { headers: auth });
+        const doc = res.ok ? ((await res.json()) || {}).data : null;
+        st.rooms[cert] = doc ? (epcFacts(doc).rooms || 0) : 0;
+        if (!doc) st.failed++;
+      } catch (e) { st.rooms[cert] = 0; st.failed++; }
+    }));
+  }
+  const left = st.pcs.length + [...new Set(Object.values(st.certOf))].filter((c) => !(c in st.rooms)).length;
+  if (left) { await env.USAGE.put("avmrooms:st:" + key, JSON.stringify(st), { expirationTtl: 7 * 86400 }); return { area: key, left }; }
+  // 3) write the room counts into the sales rows (re-read in case the area was rebuilt meanwhile)
+  const fresh = JSON.parse(await env.USAGE.get("avmlr:" + key) || "[]");
+  const byAddr = Object.fromEntries(Object.entries(st.certOf).map(([k, c]) => [k, st.rooms[c] || 0]));
+  const { rows: out, withRooms } = avmRoomsApply(fresh, byAddr);
+  // Keep the area's own expiry, so the monthly rebuild with new sales still happens on time.
+  let exp = null;
+  try { const k = (await env.USAGE.list({ prefix: "avmlr:" + key, limit: 5 })).keys.find((x) => x.name === "avmlr:" + key); exp = k && k.expiration; } catch (e) {}
+  const opts = exp && exp * 1000 > Date.now() + 3600e3 ? { expiration: exp } : { expirationTtl: PD_CACHE_TTL };
+  if (out.length) await env.USAGE.put("avmlr:" + key, JSON.stringify(out), opts);
+  await env.USAGE.put("avmrooms:ok:" + key, JSON.stringify({ at: new Date().toISOString(), rows: out.length, withRooms, failed: st.failed }), { expirationTtl: PD_CACHE_TTL });
+  await env.USAGE.delete("avmrooms:st:" + key);
+  return { area: key, done: true, rows: out.length, withRooms };
+}
 // Asking -> sold gaps from the matched pairs, overall and by type (for the 9 AM report and the weekly retune).
-const AVM_TUNE_KEYS = ["sizeBeta", "maxMonths", "trimPsf", "recencyV2", "calibration", "streetWeight", "distScale", "calByType"];
+const AVM_TUNE_KEYS = ["sizeBeta", "maxMonths", "trimPsf", "recencyV2", "calibration", "streetWeight", "distScale", "roomsWeight", "calByType"];
 export function avmTuning(env) {
   const base = env.AVM_RETUNE === "1" ? { sizeBeta: 0.6, maxMonths: 60, trimPsf: 0.5, recencyV2: 24, calibration: 0.97, streetWeight: 0.15, distScale: 0.05 } : {};
   let t = {};
@@ -4834,7 +4917,7 @@ async function avmForPropertyLevel(env, pc, p, base, address, v2On, sold, area) 
       if (here) soldV2 = sold.map((r) => { const m = geoMiles(here, geo[avmPostcodeOf(r.address)]); if (m === null) return r; geoN++; return { ...r, distance: m.toFixed(3) + " mi" }; });
     } catch (e) {}
   }
-  let w = avmValueV2({ subject: { type: p.property_type, sqft: p.internal_area, bedrooms: p.bedrooms || null, areaTrusted: !!p.areaTrusted, neighbourSqft: p.neighbourSqft || null, address: address ? address + ", " + pc : pc }, sold: soldV2, area, lastSale: last, calibration: (RT.calByType && RT.calByType[avmType(p.property_type)]) || RT.calibration || parseFloat(env.AVM_V2_CALIBRATION) || undefined, streetWeight, streetSales, distScale: RT.distScale || parseFloat(env.AVM_DIST_SCALE) || undefined,
+  let w = avmValueV2({ subject: { type: p.property_type, sqft: p.internal_area, bedrooms: p.bedrooms || null, rooms: p.habitableRooms || null, areaTrusted: !!p.areaTrusted, neighbourSqft: p.neighbourSqft || null, address: address ? address + ", " + pc : pc }, sold: soldV2, area, roomsWeight: RT.roomsWeight || parseFloat(env.AVM_ROOMS_WEIGHT) || undefined, lastSale: last, calibration: (RT.calByType && RT.calByType[avmType(p.property_type)]) || RT.calibration || parseFloat(env.AVM_V2_CALIBRATION) || undefined, streetWeight, streetSales, distScale: RT.distScale || parseFloat(env.AVM_DIST_SCALE) || undefined,
     // Retune (4 Dec 2026, back-test on 3,741 sales): vars AVM_SIZE_BETA, AVM_MAX_MONTHS, AVM_TRIM, AVM_RECENCY. Unset = old behaviour.
     sizeBeta: RT.sizeBeta || parseFloat(env.AVM_SIZE_BETA) || undefined, maxMonths: RT.maxMonths || parseFloat(env.AVM_MAX_MONTHS) || undefined, trimPsf: RT.trimPsf || parseFloat(env.AVM_TRIM) || undefined, recencyV2: RT.recencyV2 || parseFloat(env.AVM_RECENCY) || undefined });
   if (w.ok) w.parts.located = geoN;
@@ -5229,13 +5312,13 @@ async function handleAvmTest(env, url, cors) {
       // Weekly learning loop data (5 Dec 2026): built areas, matched asking -> sold pairs and their gaps, the live
       // tuning. Public listing facts and Land Registry only; no member data.
       const list = async (prefix) => { const out = []; let c; do { const pg = await env.USAGE.list({ prefix, cursor: c, limit: 1000 }); out.push(...pg.keys.map((k) => k.name.slice(prefix.length))); c = pg.list_complete ? null : pg.cursor; } while (c); return out; };
-      const [areas, pairAreas, fwdAreas] = await Promise.all([list("avmlr:"), list("avmpair:"), list("avmfwd:")]);
+      const [areas, pairAreas, fwdAreas, roomsDone, roomsBusy] = await Promise.all([list("avmlr:"), list("avmpair:"), list("avmfwd:"), list("avmrooms:ok:"), list("avmrooms:st:")]);
       const pairs = [];
       let checked = 0;
       for (const a of pairAreas.filter((x) => x !== "day")) { const st = JSON.parse(await env.USAGE.get("avmpair:" + a) || "null"); if (st) { checked += Object.keys(st.checked || {}).length; pairs.push(...(st.pairs || []).map((p) => ({ area: a, ...p }))); } }
       let tracked = 0;
       if (url.searchParams.get("tracked") === "1") for (const a of fwdAreas) { const f = JSON.parse(await env.USAGE.get("avmfwd:" + a) || "null"); tracked += (f && f.list ? f.list.length : 0); }
-      return json({ at: new Date().toISOString(), areas, forwardAreas: fwdAreas.length, tracked: tracked || undefined, checked, pairs, gaps: avmPairStats(pairs), tune: avmTuning(env) }, 200, cors);
+      return json({ at: new Date().toISOString(), areas, forwardAreas: fwdAreas.length, tracked: tracked || undefined, checked, pairs, gaps: avmPairStats(pairs), tune: avmTuning(env), rooms: { areasDone: roomsDone.length, inProgress: roomsBusy, on: env.AVM_ROOMS_DB === "1" } }, 200, cors);
     }
     if (url.pathname === "/avm-test/dump") {
       // Test only (4 Dec 2026): one tested area's sales, growth and postcode locations as JSON, so model ideas can be
