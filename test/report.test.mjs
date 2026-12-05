@@ -78,13 +78,14 @@ test("market summary: area trend, similar sales by year, last 12 months and last
   assert.ok(m.change12m > 0 && m.change5y > 0);
 });
 
-test("report PDF has the cover, market insights, trend chart and sale cards", () => {
+test("report PDF: own design with cover, the home, local market, trend chart, three values and sales", () => {
   const o = JSON.parse(JSON.stringify(out));
   o.avm.market = { district: "LS6", areaPoints: [2021, 2022, 2023, 2024, 2025, 2026].map((y, i) => ({ label: "Dec " + y, value: 300000 + i * 4000 })), change12m: 0.013, change5y: 0.067, typeYears: [2021, 2022, 2023, 2024, 2025, 2026].map((y, i) => ({ year: y, median: 380000 + i * 3000, n: 5 })), sizeMatched: true, sales12m: 7, median12m: 395000, lastSale: { price: 250000, date: "2016-04-01" } };
   o.avm.evidence.resaleMarket = { listings: 8, underOffer: 0.5, daysOnMarket: 70, reducedShare: 0.25, typicalCutPct: 5 };
   const r = reportRecord(o, "b".repeat(20), "m1", "2026-12-05T10:00:00Z");
   assert.equal(r.demand.listings, 8);
   const s = Array.from(reportPdf(r), (c) => String.fromCharCode(c)).join("");
-  for (const t of ["Property Valuation", "Your property summary", "Market insights", "Recent sales near you", "Your valuation", "10 weeks", "+1.3%", "Estimated value of this home", "Average sold price of similar terraced houses nearby", "\xA3250,000", "About us"]) assert.ok(s.includes(t), t);
+  for (const t of ["Instant Valuation", "At a glance", "Getting the most from this report", "The home", "The local market", "The three values", "The sales behind the figures", "70 days", "+1.3%", "moved in line with the local trend", "Similar terraced houses sold close by", "\xA3250,000", "About Valuation Secrets"]) assert.ok(s.includes(t), t);
+  for (const t of ["Your property summary", "Market insights", "Recent sales near you"]) assert.ok(!s.includes(t), "no " + t);
   assert.ok(!/hometrack|auction|claude|anthropic|\bEIG\b/i.test(s));
 });
