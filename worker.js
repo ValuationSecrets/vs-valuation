@@ -8958,7 +8958,9 @@ export function rpRecommend(r) {
 // Layout (5 Dec 2026, Vincent): Valuation Secrets' own report design. A teal cover with the three figures at a glance,
 // numbered sections (getting the most from it, the home, the local market, the three values with our recommendation
 // on Medium or Low confidence, the sales behind the figures, how we got them), plain help in each section.
-export function reportPdf(r) {
+export function reportPdf(r, opts = {}) {
+  // Equity X-Ray (5 Dec 2026): the same report with the deal appraisal added (opts.xray from xrayPdfParts).
+  const X = opts.xray || null;
   const B = r.brand && r.brand.name ? r.brand : null;
   const C = rpPalette(B);
   const d = new RpDoc();
@@ -9026,22 +9028,23 @@ export function reportPdf(r) {
   } else {
     d.text("VALUATION SECRETS", L, 70, { font: "F2", size: 12, col: C.olive });
   }
-  d.text(B ? "Property valuation" : "Instant Valuation", L, 210, { font: "F2", size: 34, col: C.white });
-  d.text("Property report", L, 240, { size: 18, col: "#C9D6DB" });
+  d.text(X ? "Equity X-Ray" : B ? "Property valuation" : "Instant Valuation", L, 210, { font: "F2", size: 34, col: C.white });
+  d.text(X ? "Deal report and valuation" : "Property report", L, 240, { size: 18, col: "#C9D6DB" });
   d.fill(L, 268, 48, 3, C.olive);
   let cy = 304;
   for (const l of rpWrap(r.address || r.postcode || "", "F2", 15, W).slice(0, 2)) { d.text(l, L, cy, { font: "F2", size: 15, col: C.white }); cy += 20; }
   if (r.address) d.text(r.postcode || "", L, cy, { size: 13, col: C.white });
   d.text("Prepared " + made + "   ·   Ref " + String(r.id || "").slice(0, 8).toUpperCase(), L, 405, { size: 9.5, col: "#C9D6DB" });
   d.text("At a glance", L, 490, { font: "F2", size: 13, col: C.deep });
-  if (vals.length) {
-    const cw = W / vals.length;
-    vals.forEach((v, i) => {
+  const glance = X ? X.glance : vals;
+  if (glance.length) {
+    const cw = W / glance.length, gs = glance.length > 3 ? 18 : 22;
+    glance.forEach((v, i) => {
       const x = L + i * cw;
       if (i) d.line(x, 506, x, 590, C.line, 0.8);
       const px = x + (i ? 16 : 0);
       d.text(v[0], px, 520, { size: 9.5, col: C.grey });
-      d.text(rpMoney(v[1]), px, 548, { font: "F2", size: 22, col: C.deep });
+      d.text(rpMoney(v[1]), px, 548, { font: "F2", size: gs, col: C.deep });
       if (v[2]) { d.fill(px, 559, 7, 7, confCol(v[2])); d.text(RP_CONF[v[2]] || "", px + 11, 566, { font: "F2", size: 8.5, col: C.ink }); }
     });
   }
@@ -9049,14 +9052,15 @@ export function reportPdf(r) {
   d.line(L, 608, R, 608, C.line, 0.8);
   d.text(rpFit(facts0.join("   ·   "), "F1", 10, W), L, 628, { size: 10, col: C.grey });
   if (r.rent && r.rent.monthly) d.text(rpFit(`Monthly rent ${rpMoney(r.rent.monthly)}` + (r.rent.refreshedMonthly ? `, ${rpMoney(r.rent.refreshedMonthly)} after a refresh` : "") + (r.rent.yieldToday ? `   ·   Gross yield ${r.rent.yieldToday}%` : ""), "F2", 10, W), L, 646, { font: "F2", size: 10, col: C.teal });
-  d.para("Inside: how to use this report, the home, the local market, the three values with our recommendation, " + (r.rent && r.rent.monthly ? "rent and yield, " : "") + "and every sale behind the figures.", L, 672, W, { size: 9.5, col: C.ink, lh: 13 });
+  if (X) d.para(X.inside, L, 672, W, { size: 9.5, col: C.ink, lh: 13 });
+  else d.para("Inside: how to use this report, the home, the local market, the three values with our recommendation, " + (r.rent && r.rent.monthly ? "rent and yield, " : "") + "and every sale behind the figures.", L, 672, W, { size: 9.5, col: C.ink, lh: 13 });
   if (B) { const c = [B.phone, B.email, B.web].filter(Boolean).join(" · "); if (c) d.text(rpFit(c, "F1", 9, W), L, 790, { size: 9, col: C.grey }); }
   else { d.text("valuationsecrets.co.uk", L, 790, { font: "F2", size: 9.5, col: C.teal }); d.text("Valuation Secrets is a trading name of Wealth Dragons UK Ltd.", L, 804, { size: 8, col: C.light }); }
 
   // ---- Getting the most from this report
   newPage();
   heading("Getting the most from this report");
-  const steps = [
+  const steps = X ? X.steps : [
     ["Check the details", "Make sure the details of the home are right. Floor area moves the figures most. If anything is wrong, press Improve this valuation on your result and value it again for free."],
     ["Read the market", "See whether prices nearby are rising or slowing and how quickly homes are selling."],
     ["Use the figures", "Value today helps you judge the asking price and your offer. The refinance value (GDV) is the figure to plan a refinance on. The resale value is the figure to plan a flip on. If confidence is Medium or Low, follow our recommendation under the figures."],
@@ -9073,6 +9077,8 @@ export function reportPdf(r) {
     d.y += Math.max(20, lines.length * 12.5 + 2) + 8;
   });
   d.y += 10;
+  // ---- Equity X-Ray: the deal sections, before the valuation evidence.
+  if (X) X.sections({ d, C, L, R, W, heading, sub, tip, need, newPage, made });
 
   // ---- The home: a two-column list of facts
   heading("The home");
@@ -9357,6 +9363,292 @@ export function reportPdf(r) {
     d.text(`Page ${i + 1} of ${n}`, R, 816, { size: 7.8, col: C.light, align: "right" });
   });
   return d.bytes();
+}
+
+// ===================== Equity X-Ray: automatic deal report (5 Dec 2026) =====================
+// Vincent, 5 Dec 2026: the X-Ray is the premium report, so it holds everything in the Instant Valuation report plus the
+// deal appraisal, and it is made automatically (no team step). It starts from a member's Instant Valuation (its
+// reportRecord): value today, refinance value (GDV), resale value, rent, floor area, condition and issues are reused,
+// so the member only adds the deal: strategy, funding, buying as, cash available and the asking price if known.
+// Defaults are the VS spec's (Build Spec, Equity X-Ray): refinance 75% LTV, £1,000 lender fee; bridge 75%, 0.85% a month;
+// letting 12%, voids 8%; flip profit 20% of the resale value; agent 1.5% + VAT. Lenders' rent test 125% (company) or
+// 145% (personal) at 5.5%. Ceiling = the lower of the flip maximum and the refinance price leaving £25,000 in; opening
+// offer = the lower of 92% of the ceiling and 25% below value today. No IEE fee and no Hometrack data in an X-Ray.
+export const XRAY_DEF = {
+  ltv: 0.75, payRate: 0.055, stressRate: 0.055, icrCompany: 1.25, icrPersonal: 1.45, refiLenderFee: 1000, refiLegal: 1250,
+  bridgeLtv: 0.75, bridgeRate: 0.0085, bridgeFee: 0.02, mortgageRate: 0.055, mortgageFee: 1000,
+  refiMonths: 6, flipMonths: 9, holdingPerMonth: 250, buyLegal: 2000, survey: 750,
+  agentPct: 0.015, vat: 0.2, saleLegal: 1500, letting: 0.12, voids: 0.08, flipProfitPct: 0.2, contingency: 0.1,
+  leaveIn: 25000, openingOfCeiling: 0.92, openingBelowToday: 0.25,
+};
+
+// Stamp duty on an investment purchase (higher rates: additional homes and all company purchases), by nation.
+// England and NI: SDLT higher rates from 1 April 2025 (gov.uk). Wales: LTT higher residential rates from 11 Dec 2024
+// (gov.wales). Scotland: LBTT 2026-27 plus the 8% Additional Dwelling Supplement (gov.scot). Checked 5 Dec 2026.
+const XRAY_TAX = {
+  england: { name: "Stamp Duty Land Tax (higher rates)", bands: [[125000, 0.05], [250000, 0.07], [925000, 0.10], [1500000, 0.15], [Infinity, 0.17]] },
+  wales: { name: "Land Transaction Tax (higher rates)", bands: [[180000, 0.05], [250000, 0.085], [400000, 0.10], [750000, 0.125], [1500000, 0.15], [Infinity, 0.17]] },
+  scotland: { name: "LBTT plus Additional Dwelling Supplement", bands: [[145000, 0.08], [250000, 0.10], [325000, 0.13], [750000, 0.18], [Infinity, 0.20]] },
+};
+export function xrayNation(postcode) {
+  const pc = String(postcode || "").toUpperCase().replace(/\s+/g, "");
+  const area = (pc.match(/^[A-Z]{1,2}/) || [""])[0], district = parseInt((pc.match(/^[A-Z]{1,2}(\d{1,2})/) || [])[1] || "0", 10);
+  if (["AB", "DD", "DG", "EH", "FK", "G", "HS", "IV", "KA", "KW", "KY", "ML", "PA", "PH", "ZE"].includes(area)) return "scotland";
+  if (area === "TD" && district !== 15) return "scotland";
+  if (["CF", "LD", "LL", "NP", "SA"].includes(area) || (area === "SY" && district >= 15 && district <= 25)) return "wales";
+  return "england";
+}
+export function xrayStampDuty(price, postcode) {
+  const nation = xrayNation(postcode), t = XRAY_TAX[nation];
+  if (!(price >= 40000)) return { tax: 0, nation, name: t.name };
+  let tax = 0, lo = 0;
+  for (const [hi, rate] of t.bands) { if (price > lo) tax += (Math.min(price, hi) - lo) * rate; lo = hi; }
+  return { tax: Math.round(tax), nation, name: t.name };
+}
+
+// Works: a cosmetic refresh (the refinance and resale values assume one) plus the cost to put right any issues the
+// member flagged (rewire, damp, short lease...), which those values also assume are fixed. From the member's photo
+// estimate when there is one, else a rule of thumb per sq ft by condition, with contingency.
+const XRAY_REFRESH_PSF = { unmodernised: 32, below_average: 20, average: 8, high: 0, very_high: 0 };
+export function xrayWorks(r, given) {
+  const det = r.details || {}, sqft = Number(det.internal_area) || 0;
+  const issues = r.issues ? Math.round(Number(r.issues.costToPutRight) || 0) : 0;
+  let refresh, source;
+  if (given && Number(given.refresh) >= 0 && given.refresh !== null && given.refresh !== undefined && given.refresh !== "") { refresh = Math.round(Number(given.refresh)); source = given.source || "photos"; }
+  else { refresh = Math.round(((XRAY_REFRESH_PSF[det.finish_quality] ?? 8) * (sqft || 800)) / 100) * 100; source = "rule"; }
+  const contingency = Math.round((refresh * XRAY_DEF.contingency) / 100) * 100;
+  return { refresh, contingency, issues, total: refresh + contingency + issues, source };
+}
+
+// Every cost of buying at price p and holding for m months, and what is borrowed to buy.
+function xrayCosts(p, m, inp) {
+  const D = XRAY_DEF, sd = xrayStampDuty(p, inp.postcode);
+  const f = inp.funding;
+  let loan = 0, fin = 0, finLabel = "";
+  if (f === "bridging") { loan = p * D.bridgeLtv; fin = loan * D.bridgeFee + loan * D.bridgeRate * m; finLabel = `Bridging loan costs (${Math.round(D.bridgeLtv * 100)}% loan, ${Math.round(D.bridgeFee * 100)}% fee, ${Math.round(D.bridgeRate * 10000) / 100}% a month for ${m} months)`; }
+  else if (f === "mortgage") { loan = p * D.ltv; fin = D.mortgageFee + (loan * D.mortgageRate * m) / 12; finLabel = `Mortgage costs while the work is done (${Math.round(D.ltv * 100)}% loan, ${m} months)`; }
+  const rows = [["Purchase price", p], [sd.name, sd.tax], ["Legal fees (buying)", D.buyLegal], ["Survey", D.survey],
+    ["Works, including " + Math.round(D.contingency * 100) + "% contingency", inp.works.total], [`Holding costs (${m} months: insurance, council tax, utilities)`, D.holdingPerMonth * m]];
+  if (fin > 0) rows.push([finLabel, Math.round(fin)]);
+  const total = rows.reduce((t, x) => t + x[1], 0);
+  return { rows, total: Math.round(total), loan: Math.round(loan), sdlt: sd.tax, finance: Math.round(fin), cashToComplete: Math.round(p - loan + sd.tax + D.buyLegal + D.survey + (f === "bridging" ? loan * D.bridgeFee : f === "mortgage" ? D.mortgageFee : 0)) };
+}
+// Largest price (to £100) where f(p) stays at or above zero, for f falling as the price rises.
+function xraySolve(f, hi) {
+  let lo = 0; hi = Math.max(10000, hi);
+  if (f(lo) < 0) return 0;
+  for (let i = 0; i < 60; i++) { const mid = (lo + hi) / 2; if (f(mid) >= 0) lo = mid; else hi = mid; }
+  return Math.floor(lo / 100) * 100;
+}
+function xrayRefi(p, inp, adj = {}) {
+  const D = XRAY_DEF, gdv = inp.gdv * (adj.gdv || 1), rent = inp.rent * (adj.rent || 1);
+  const c = xrayCosts(p, D.refiMonths, inp);
+  const icr = inp.buyer === "individual" ? D.icrPersonal : D.icrCompany;
+  const byLtv = gdv * D.ltv, byRent = rent > 0 ? (rent * 12) / (icr * D.stressRate) : byLtv;
+  const loan = Math.min(byLtv, byRent);
+  const refiCosts = D.refiLenderFee + D.refiLegal;
+  const cashLeft = c.total + refiCosts - loan;
+  const netRent = rent * 12 * (1 - D.letting - D.voids), interest = loan * D.payRate;
+  return { costs: c, gdv, rent, loan: Math.round(loan), byLtv: Math.round(byLtv), byRent: Math.round(byRent), rentLimited: byRent < byLtv, icr, refiCosts,
+    cashLeft: Math.round(cashLeft), equity: Math.round(gdv - loan), netRent: Math.round(netRent), interest: Math.round(interest), cashflow: Math.round(netRent - interest),
+    cashOnCash: cashLeft > 500 ? (netRent - interest) / cashLeft : null };
+}
+function xrayFlip(p, inp, adj = {}) {
+  const D = XRAY_DEF, sale = inp.resale * (adj.gdv || 1);
+  const c = xrayCosts(p, D.flipMonths, inp);
+  const agent = sale * D.agentPct * (1 + D.vat);
+  const profit = sale - agent - D.saleLegal - c.total;
+  const cashIn = c.total - c.loan;
+  return { costs: c, sale: Math.round(sale), agent: Math.round(agent), saleLegal: D.saleLegal, profit: Math.round(profit), roi: cashIn > 0 ? profit / cashIn : null, cashIn: Math.round(cashIn) };
+}
+export function xrayRefiMax(inp, leaveIn, adj) { return xraySolve((p) => leaveIn - xrayRefi(p, inp, adj).cashLeft, inp.gdv * 1.5); }
+export function xrayFlipMax(inp, target, adj) { return xraySolve((p) => xrayFlip(p, inp, adj).profit - target, inp.resale * 1.5); }
+
+// The whole appraisal from a report record and the member's deal answers.
+// deal: { strategy: refinance|flip|both, funding: cash|mortgage|bridging, buyer: company|individual, cash, askingPrice, targetProfit, rent, works }
+export function xrayAppraisal(r, deal = {}) {
+  const D = XRAY_DEF;
+  const strategy = ["refinance", "flip", "both"].includes(deal.strategy) ? deal.strategy : "both";
+  const gdv = Number(r.refinanceValue) || Number(r.resaleValue) || Number(r.saleValue) || 0;
+  const resale = Number(r.resaleValue) || gdv;
+  const rent = Number(deal.rent) > 0 ? Number(deal.rent) : (r.rent && (r.rent.refreshedMonthly || r.rent.monthly)) || 0;
+  const inp = { postcode: r.postcode, gdv, resale, rent, funding: ["cash", "mortgage", "bridging"].includes(deal.funding) ? deal.funding : "bridging",
+    buyer: deal.buyer === "individual" ? "individual" : "company", works: xrayWorks(r, deal.works) };
+  if (!(gdv > 0)) return null;
+  const target = Number(deal.targetProfit) > 0 ? Math.round(Number(deal.targetProfit)) : Math.round((resale * D.flipProfitPct) / 1000) * 1000;
+  const doRefi = strategy !== "flip", doFlip = strategy !== "refinance";
+  const refiAllBack = doRefi ? xrayRefiMax(inp, 0) : null;
+  const refiLeave = doRefi ? xrayRefiMax(inp, D.leaveIn) : null;
+  const flipMax = doFlip ? xrayFlipMax(inp, target) : null;
+  const flipBreakEven = doFlip ? xrayFlipMax(inp, 0) : null;
+  const ceiling = Math.min(...[refiLeave, flipMax].filter((x) => x !== null));
+  const today = Number(r.saleValue) || 0;
+  const opening = Math.floor(Math.min(ceiling * D.openingOfCeiling, today > 0 ? today * (1 - D.openingBelowToday) : Infinity) / 1000) * 1000;
+  const ladder = doRefi ? [0, 10000, 25000, 50000, 75000, 100000].map((x) => ({ leaveIn: x, price: xrayRefiMax(inp, x) })) : [];
+  const flipLadder = doFlip ? [...new Set([0, Math.round(target / 2 / 1000) * 1000, target, Math.round((target * 1.5) / 1000) * 1000])].map((t) => ({ profit: t, price: xrayFlipMax(inp, t) })) : [];
+  const what = [["As shown", {}], ["Values 5% lower", { gdv: 0.95 }], ["Values 10% lower", { gdv: 0.9 }]];
+  if (doRefi && rent > 0) what.push(["Rent 10% lower", { rent: 0.9 }]);
+  const sens = what.map(([label, adj]) => ({ label, refi: doRefi ? xrayRefiMax(inp, D.leaveIn, adj) : null, flip: doFlip && !adj.rent ? xrayFlipMax(inp, target, adj) : null }));
+  const asking = Number(deal.askingPrice) > 0 ? Math.round(Number(deal.askingPrice)) : r.asking && r.asking.price ? r.asking.price : null;
+  const atCeiling = { refi: doRefi ? xrayRefi(ceiling, inp) : null, flip: doFlip ? xrayFlip(ceiling, inp) : null };
+  const cashNeeded = Math.max(atCeiling.refi ? atCeiling.refi.costs.total - atCeiling.refi.costs.loan : 0, atCeiling.flip ? atCeiling.flip.costs.total - atCeiling.flip.costs.loan : 0);
+  const cash = Number(deal.cash) > 0 ? Math.round(Number(deal.cash)) : null;
+  return { strategy, inp, target, today, gdv, resale, rent, refiAllBack, refiLeave, flipMax, flipBreakEven, ceiling, opening, ladder, flipLadder, sens, asking,
+    atCeiling, cashNeeded: Math.round(cashNeeded), cash, short: cash !== null && cashNeeded > cash ? Math.round(cashNeeded - cash) : 0,
+    sdlt: xrayStampDuty(ceiling, r.postcode) };
+}
+
+// The parts reportPdf adds for an X-Ray: cover figures, the "how to use" steps and the deal sections.
+export function xrayPdfParts(r, a) {
+  const D = XRAY_DEF, m = rpMoney, pc = (x) => (x === null || x === undefined || !isFinite(x) ? "-" : (Math.round(x * 1000) / 10).toFixed(1).replace(/\.0$/, "") + "%");
+  const fundName = { cash: "cash", mortgage: "a buy-to-let mortgage", bridging: "a bridging loan" }[a.inp.funding];
+  const buyerName = a.inp.buyer === "individual" ? "in your own name" : "through a limited company";
+  const glance = [["Opening offer", a.opening, null], ["Maximum offer", a.ceiling, null], ["Value today", a.today, r.confidence], ["Refinance value (GDV)", a.gdv, r.refinanceConfidence]];
+  return {
+    glance,
+    inside: "Inside: our offer advice, the refinance and flip plans with every cost, what happens if values or rent come in lower, then the full valuation: the home, the local market, the three values, " + (r.rent && r.rent.monthly ? "rent and yield, " : "") + "and every sale behind the figures.",
+    steps: [
+      ["Start with the offer", "Our recommendation gives an opening offer and a maximum. Open low and do not go above the maximum, however the talks go."],
+      ["Check the plan", "The refinance and flip plans list every cost. Change nothing in your head: if your works quote, rent or funding differs, the maximum moves, so value it again with your figures."],
+      ["Test the downside", "The what-if table shows the maximum if values or rent come in lower. A deal that still works at 10% lower is a safer deal."],
+      ["Read the evidence", "The second half is the full valuation report: the home, the local market and every sale behind the figures."],
+      ["Use it to negotiate", "Share the sales evidence with the agent or seller to back your offer."],
+    ],
+    sections(k) {
+      const { d, C, L, R, W, heading, sub, tip, need, newPage } = k;
+      // A simple table: rows of [label, value, opts]; opts.bold, opts.hl (highlight), opts.sub (smaller grey label)
+      const table = (rows, { widths, head, title } = {}) => {
+        const wd = widths || [W - 130, 130];
+        // Keep a table (and its title) on one page when it fits on one.
+        const h = (title ? 20 : 0) + (head ? 20 : 0) + rows.length * 19;
+        if (h < 640) need(h + 4);
+        if (title) sub(title);
+        if (head) {
+          need(22);
+          d.fill(L, d.y, W, 20, C.deep);
+          let x = L;
+          head.forEach((h, i) => { d.text(h, i ? x + wd[i] - 8 : x + 8, d.y + 13.5, { font: "F2", size: 8.6, col: C.white, align: i ? "right" : "left" }); x += wd[i]; });
+          d.y += 20;
+        }
+        rows.forEach((row, ri) => {
+          const o = row[row.length - 1] && typeof row[row.length - 1] === "object" ? row[row.length - 1] : {};
+          const cells = o === row[row.length - 1] ? row.slice(0, -1) : row;
+          need(20);
+          if (o.hl) d.fill(L, d.y, W, 19, "#EEF1D2"); else if (ri % 2 === 0) d.fill(L, d.y, W, 19, C.tint);
+          let x = L;
+          cells.forEach((c, i) => {
+            const s = typeof c === "number" ? m(c) : String(c ?? "-");
+            const font = o.bold || (i && o.hl) ? "F2" : i ? "F2" : "F1";
+            if (i) d.text(rpFit(s, font, 9, wd[i] - 12), x + wd[i] - 8, d.y + 13, { font, size: 9, col: C.deep, align: "right" });
+            else d.text(rpFit(s, font, 9, wd[0] - 12), x + 8, d.y + 13, { font: o.bold ? "F2" : "F1", size: 9, col: o.bold ? C.deep : C.ink });
+            x += wd[i];
+          });
+          d.y += 19;
+        });
+        d.y += 10;
+      };
+      const tiles = (list) => {
+        need(70);
+        const gap = 10, bw = (W - gap * (list.length - 1)) / list.length;
+        list.forEach((t, i) => {
+          const x = L + i * (bw + gap);
+          d.fill(x, d.y, bw, 62, i < 2 ? C.deep : C.tint);
+          d.text(t[0], x + 10, d.y + 17, { size: 8.6, col: i < 2 ? "#C9D6DB" : C.grey });
+          d.text(m(t[1]), x + 10, d.y + 42, { font: "F2", size: 17, col: i < 2 ? C.white : C.deep });
+          if (t[2]) d.text(rpFit(t[2], "F1", 7.8, bw - 20), x + 10, d.y + 55, { size: 7.8, col: i < 2 ? "#C9D6DB" : C.grey });
+        });
+        d.y += 74;
+      };
+
+      // ---- Our recommendation
+      d.y += 6;
+      heading("Our offer advice");
+      tiles([["Opening offer", a.opening, "Where to start talks"], ["Maximum offer", a.ceiling, "Do not go above this"],
+        a.refiAllBack !== null ? ["All money back (refinance)", a.refiAllBack, "Price that leaves no cash in"] : ["Break-even (flip)", a.flipBreakEven, "Price with no profit at all"],
+        a.flipMax !== null ? ["Flip maximum", a.flipMax, m(a.target) + " profit before tax"] : ["Leaves " + m(D.leaveIn) + " in", a.refiLeave, "Refinance maximum"]]);
+      const why = [];
+      if (a.strategy === "both") why.push(`The maximum is the lower of two prices: the most you can pay and still make ${m(a.target)} profit on a flip (${m(a.flipMax)}), and the most you can pay and leave no more than ${m(D.leaveIn)} in the deal after refinancing (${m(a.refiLeave)}). Staying under both keeps both exits open.`);
+      else if (a.strategy === "refinance") why.push(`The maximum is the most you can pay and leave no more than ${m(D.leaveIn)} in the deal after refinancing.`);
+      else why.push(`The maximum is the most you can pay and still make ${m(a.target)} profit before tax when you sell.`);
+      why.push(`The opening offer is the lower of 92% of the maximum and 25% below value today (${m(a.today)}), so you have room to move.`);
+      if (a.asking) why.push(`The asking price is ${m(a.asking)}, ${a.asking > a.ceiling ? m(a.asking - a.ceiling) + " above our maximum. At that price this deal does not work on our figures, so negotiate hard or walk away." : m(a.ceiling - a.asking) + " below our maximum, so there is room in the deal."}`);
+      if (a.cash !== null) why.push(a.short > 0 ? `At the maximum price you need about ${m(a.cashNeeded)} of your own cash until the refinance or sale, ${m(a.short)} more than the ${m(a.cash)} you told us you have.` : `At the maximum price you need about ${m(a.cashNeeded)} of your own cash until the refinance or sale. You told us you have ${m(a.cash)}, so that is covered.`);
+      for (const w of why) { need(30); d.y = d.para(w, L, d.y + 9, W, { size: 9.5, lh: 13.5 }) + 6; }
+      d.y += 4;
+      tip(`Based on buying ${buyerName} with ${fundName}. The figures use our refinance value (GDV) ${m(a.gdv)} and resale value ${m(a.resale)} from the valuation in the second half of this report. Every assumption is listed at the end of this section.`, "How we worked it out");
+
+      // ---- Refinance plan
+      if (a.atCeiling.refi) {
+        const x = a.atCeiling.refi;
+        need(170); heading("Refinance plan");
+        tip("Buy, do a cosmetic refresh, let it, then refinance on the higher value to take your money back out. This shows the deal at our maximum offer. The table below it shows the most you can pay for each amount of cash you are happy to leave in.");
+        table([...x.costs.rows, ["Total cost", x.costs.total, { bold: true, hl: true }]], { title: "Buying and refreshing at " + m(a.ceiling) });
+        table([
+          ["Refinance value (GDV)", a.gdv],
+          [`Most a lender offers at ${Math.round(D.ltv * 100)}% of value`, x.byLtv],
+          ...(a.rent > 0 ? [[`Most the rent supports (${m(a.rent)} a month, ${Math.round(x.icr * 100)}% cover at ${pc(D.stressRate)})`, x.byRent]] : []),
+          ["New mortgage" + (x.rentLimited ? " (limited by the rent)" : ""), x.loan, { bold: true }],
+          ["Refinance costs (lender fee, legal and valuation)", x.refiCosts],
+          [x.cashLeft > 0 ? "Your cash left in the deal" : "Cash you take out on top", Math.abs(x.cashLeft), { bold: true, hl: true }],
+          ["Equity in the home after refinancing", x.equity],
+          ...(a.rent > 0 ? [
+            [`Rent a year, less ${Math.round(D.letting * 100)}% letting and ${Math.round(D.voids * 100)}% empty periods`, x.netRent],
+            [`Mortgage interest a year at ${pc(D.payRate)}`, x.interest],
+            ["Cash flow a year, before repairs, insurance and tax", x.cashflow, { bold: true }],
+            ["Return on the cash left in", x.cashOnCash === null ? "All money out" : pc(x.cashOnCash)],
+          ] : []),
+        ], { title: "Refinancing after " + D.refiMonths + " months" });
+        if (x.rentLimited) tip(`The rent limits the mortgage here, not the value. Lenders want the rent to cover the interest ${Math.round(x.icr * 100)}% over at ${pc(D.stressRate)}. ${a.inp.buyer === "individual" ? "Buying through a company usually needs only 125% cover, so it could borrow more." : "A higher rent, or a lender with a lower test rate, lets you borrow more."}`, "Worth knowing", true);
+        table(a.ladder.map((l) => [l.leaveIn ? "Leave " + m(l.leaveIn) + " in" : "All your money back out", l.price, l.leaveIn === D.leaveIn ? { hl: true } : {}]), { head: ["Cash left in after refinancing", "Most you can pay"], title: "Most you can pay for the cash you leave in" });
+      }
+
+      // ---- Flip plan
+      if (a.atCeiling.flip) {
+        const x = a.atCeiling.flip;
+        need(170); heading("Flip plan");
+        tip("Buy, refresh and sell. This shows the deal at our maximum offer, sold at our resale value, the realistic price once refreshed and back on the market.");
+        table([...x.costs.rows, ["Total cost", x.costs.total, { bold: true }],
+          ["Sale price (our resale value)", x.sale], [`Agent's fee (${pc(D.agentPct)} plus VAT)`, x.agent], ["Legal fees (selling)", x.saleLegal],
+          ["Profit before tax", x.profit, { bold: true, hl: true }], ["Return on your cash", pc(x.roi)]], { title: "Buying and refreshing at " + m(a.ceiling) + ", sold after " + D.flipMonths + " months" });
+        table(a.flipLadder.map((l) => [l.profit ? m(l.profit) + " profit" : "Break even", l.price, l.profit === a.target ? { hl: true } : {}]), { head: ["Profit before tax", "Most you can pay"], title: "Most you can pay for the profit you want" });
+      }
+
+      // ---- What if
+      need(200); heading("What if values or rent come in lower?");
+      tip("Lenders' surveyors and buyers do not always agree with any valuation. This shows how the most you can pay changes if the refinance and resale values, or the rent, come in lower. If the deal only works on the first row, keep your offer well below the maximum.");
+      const head = ["", ...(a.strategy !== "flip" ? ["Refinance, " + m(D.leaveIn) + " left in"] : []), ...(a.strategy !== "refinance" ? ["Flip, " + m(a.target) + " profit"] : [])];
+      const wds = head.length === 3 ? [W - 300, 150, 150] : [W - 150, 150];
+      table(a.sens.map((s) => [s.label, ...(a.strategy !== "flip" ? [s.refi] : []), ...(a.strategy !== "refinance" ? [s.flip === null ? "-" : s.flip] : []), s.label === "As shown" ? { hl: true } : {}]), { head, widths: wds });
+
+      // ---- Works and assumptions
+      need(160); heading("Works and assumptions");
+      const wk = a.inp.works;
+      table([
+        [wk.source === "rule" ? "Cosmetic refresh (rule of thumb for this size and condition)" : "Cosmetic refresh (from your photos)", wk.refresh],
+        [`Contingency (${Math.round(D.contingency * 100)}%)`, wk.contingency],
+        ...(wk.issues ? [["Putting right the issues you flagged (see the valuation)", wk.issues]] : []),
+        ["Works budget", wk.total, { bold: true, hl: true }],
+      ]);
+      if (wk.source === "rule") tip("We had no photo estimate for this home, so the works budget is a rule of thumb for its size and condition. Add photos, or your builder's quote, and value it again for a closer figure. Structural work, roofs, extensions and energy upgrades are not included unless you flagged them.", "About the works");
+      table([
+        ["Buying as", a.inp.buyer === "individual" ? "Individual" : "Limited company"], ["Funding while the work is done", { cash: "Cash", mortgage: "Buy-to-let mortgage", bridging: "Bridging loan" }[a.inp.funding]],
+        ["Stamp duty", a.sdlt.name], ["Refinance", `${Math.round(D.ltv * 100)}% of GDV, ${pc(D.payRate)} interest`],
+        ["Lender's rent test", `${Math.round(D.icrCompany * 100)}% company, ${Math.round(D.icrPersonal * 100)}% personal, at ${pc(D.stressRate)}`],
+        ["Monthly rent used", a.rent > 0 ? m(a.rent) : "None"], ["Flip profit wanted", m(a.target)],
+        ["Time to refinance / to sell", `${D.refiMonths} months / ${D.flipMonths} months`],
+      ], { widths: [W - 260, 260] });
+      tip("Stamp duty uses the higher rates for additional homes and company purchases. If this would be your only home, or you qualify for a relief, it may be lower. Check stamp duty, lending and tax with your solicitor, broker and accountant before you buy.", "Please note");
+      newPage();
+      d.text("THE VALUATION", L, d.y + 6, { font: "F2", size: 9, col: C.olive });
+      d.y += 16;
+      d.y = d.para("The rest of this report is the full Instant Valuation behind the deal figures: the home, the local market, the three values and every sale we used.", L, d.y + 6, W, { size: 9.5, col: C.grey, lh: 13 }) + 10;
+    },
+  };
+}
+export function xrayPdf(r, deal) {
+  const a = xrayAppraisal(r, deal);
+  if (!a) return null;
+  return reportPdf(r, { xray: xrayPdfParts(r, a) });
 }
 
 // ---------------------------------------------------------------------------
