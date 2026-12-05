@@ -124,3 +124,13 @@ test("monthly cap and rules from vars", () => {
   assert.equal(a.status, "no_reward");
   assert.equal(a.reward, 0);
 });
+
+test("avm-stats carries report counts only", async () => {
+  const env = setup();
+  reply = goodRead;
+  await upload(env, { key: "pd:a", consent: true, files: [{ name: "v.pdf", data: pdf() }] });
+  const res = await worker.fetch(new Request("https://w/avm-stats?fresh=1"), env, {});
+  const d = await res.json();
+  assert.deepEqual(d.valReports, { total: 1, autoCredited: 1, approved: 1, awaitingReview: 0, rejected: 0, noReward: 0 });
+  assert.ok(!JSON.stringify(d.valReports).includes("member1"));
+});

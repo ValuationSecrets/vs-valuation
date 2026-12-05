@@ -1795,7 +1795,7 @@ async function valrepRoute(request, env, url, cors, id) {
   const rec = {
     rid, at: now, member: id, key: item.key, address: item.address, postcode: item.postcode, homeKey, hash,
     files: keepFiles ? files.map((f, i) => ({ n: i, name: f.name, type: f.type, size: f.size })) : [],
-    read, checks: a.checks, kind: a.kind, reward: a.reward, status: a.status, gap: a.gap,
+    read, checks: a.checks, kind: a.kind, reward: a.reward, status: a.status, gap: a.gap, auto: a.status === "approved", decidedAt: a.status === "approved" ? now : undefined,
     ours: { saleValue: item.saleValue || null, refinanceValue: item.refinanceValue || null, confidence: item.confidence || null, type: item.type || null, sqft: item.sqft || null, beds: item.beds ?? null, valuedAt: item.at || null },
   };
   const recKey = `valrep:${String(9e12 - Date.now()).padStart(13, "0")}:${rid}`;
@@ -1806,7 +1806,7 @@ async function valrepRoute(request, env, url, cors, id) {
     await env.USAGE.put("valrepaddr:" + homeKey, rid, { expirationTtl: VALREP_KEEP_TTL });
     await env.USAGE.put(`valrepn:${month}:${id}`, String(ctx.monthCount + 1), { expirationTtl: 40 * 86400 });
   }
-  if (a.status === "approved") { await valrepGrant(env, id, rid, a.reward); rec.decidedAt = now; }
+  if (a.status === "approved") await valrepGrant(env, id, rid, a.reward);
   await valrepSetMine(env, id, rid, { key: item.key, status: a.status, reward: a.reward, kind: a.kind, at: now });
   const msg = {
     approved: `Thank you. We've added ${a.reward} free valuations to your account.`,
@@ -1977,7 +1977,7 @@ async function avmStats(env, fresh) {
   };
   const len = (v) => (Array.isArray(v) ? v.length : v && Array.isArray(v.rows) ? v.rows.length : v && Array.isArray(v.list) ? v.list.length : 0);
   const sumOf = (vals) => ({ areas: vals.length, rows: vals.reduce((t, v) => t + len(v), 0) });
-  const [lr, train, fwd, live] = await Promise.all(["avmlr:", "avmtrain:", "avmfwd:", "avmlive:"].map(all));
+  const [lr, train, fwd, live, vreps] = await Promise.all(["avmlr:", "avmtrain:", "avmfwd:", "avmlive:", "valrep:"].map(all));
   const q = JSON.parse((await env.USAGE.get(AVM_DBQ)) || "null");
   const model = JSON.parse((await env.USAGE.get("avmnat:model")) || "null");
   const now = new Date().toISOString();
@@ -1988,6 +1988,8 @@ async function avmStats(env, fresh) {
     backtest: JSON.parse((await env.USAGE.get("avmstats:backtest")) || "null"),
     fit: JSON.parse((await env.USAGE.get("avmstats:fit")) || "null"),
     forwardTest: avmForwardStats(live),
+    // Valuation report uploads (5 Dec 2026): counts only, no member data.
+    valReports: { total: vreps.length, autoCredited: vreps.filter((r) => r.status === "approved" && r.auto).length, approved: vreps.filter((r) => r.status === "approved").length, awaitingReview: vreps.filter((r) => r.status === "pending").length, rejected: vreps.filter((r) => ["rejected", "revoked"].includes(r.status)).length, noReward: vreps.filter((r) => ["duplicate", "no_reward"].includes(r.status)).length },
     propertyDataCredits: { today: parseInt((await env.USAGE.get("pdcred:day:" + now.slice(0, 10))) || "0", 10), thisMonth: parseInt((await env.USAGE.get("pdcred:month:" + now.slice(0, 7))) || "0", 10), countedSince: "2026-12-04" },
   };
   await env.USAGE.put("avmstats:cache", JSON.stringify(out), { expirationTtl: 1800 });
