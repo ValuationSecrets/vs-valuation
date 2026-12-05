@@ -5317,13 +5317,16 @@ async function handleAvmTest(env, url, cors) {
       const h = {}; const range = url.searchParams.get("range"); /* no request object here, so the byte range comes as ?range=bytes=a-b */ if (range && /^bytes=\d*-\d*$/.test(range)) h.Range = range;
       // Follow redirects by hand (the gov page redirects to a short-lived signed S3 link) and report where it fails.
       let link = "https://use-land-property-data.service.gov.uk/datasets/inspire/download/" + f, res = null;
-      const trail = [];
+      const trail = [], jar = new Map();
       try {
         for (let hop = 0; hop < 6; hop++) {
           const isGov = /^https:\/\/use-land-property-data\.service\.gov\.uk\//.test(link);
-          res = await fetch(link, { headers: isGov ? { "User-Agent": "Mozilla/5.0 (compatible; vs-valuation-test)", Accept: "*/*" } : h, redirect: "manual" });
-          trail.push(res.status + " " + new URL(link).host);
+          res = await fetch(link, { headers: isGov ? { "User-Agent": "Mozilla/5.0 (compatible; vs-valuation-test)", Accept: "*/*", ...(jar.size ? { Cookie: [...jar].map(([k, v]) => k + "=" + v).join("; ") } : {}) } : h, redirect: "manual" });
+          // The gov site sets session cookies on a redirect and expects them back (otherwise it loops), so keep them.
+          const sc = typeof res.headers.getSetCookie === "function" ? res.headers.getSetCookie() : (res.headers.get("Set-Cookie") ? [res.headers.get("Set-Cookie")] : []);
+          for (const c of sc) { const m = /^\s*([^=;\s]+)=([^;]*)/.exec(c); if (m) jar.set(m[1], m[2]); }
           const loc = res.headers.get("Location");
+          trail.push(res.status + " " + new URL(link).host + (loc ? " -> " + new URL(loc, link).pathname.slice(0, 80) : "") + (sc.length ? " cookies:" + sc.map((c) => c.split("=")[0]).join(",") : ""));
           if (res.status >= 300 && res.status < 400 && loc) { link = new URL(loc, link).toString(); continue; }
           break;
         }
