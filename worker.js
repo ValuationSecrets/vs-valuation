@@ -51,7 +51,7 @@ export default {
       ? {
           "Access-Control-Allow-Origin": origin,
           "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
-          "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Member-Token, X-Draft-Id, X-File-Name, X-File-Kind",
+          "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Member-Token, X-Draft-Id, X-File-Name, X-File-Kind, Range",
           "Access-Control-Max-Age": "86400",
           Vary: "Origin",
         }
@@ -125,7 +125,7 @@ export default {
       const req = new Request(url.origin + "/pd/value", { method: "POST", headers: { "content-type": "application/json" }, body });
       return handlePd(req, env, new URL(url.origin + "/pd/value"), cors, ctx, "avmtest-runner");
     }
-    if (request.method === "GET" && (url.pathname === "/avm-test" || url.pathname === "/avm-test/summary" || url.pathname === "/avm-test/repeat" || url.pathname === "/avm-test/vs-pd" || url.pathname === "/avm-test/h2h" || url.pathname === "/avm-test/db" || url.pathname === "/avm-test/national" || url.pathname === "/avm-test/live" || url.pathname === "/avm-test/epcfacts" || url.pathname === "/avm-test/dump" || url.pathname === "/avm-test/epcx" || url.pathname === "/avm-test/learn" || url.pathname === "/avm-test/uprn" || url.pathname === "/avm-test/dbprio")) {
+    if (request.method === "GET" && (url.pathname === "/avm-test" || url.pathname === "/avm-test/summary" || url.pathname === "/avm-test/repeat" || url.pathname === "/avm-test/vs-pd" || url.pathname === "/avm-test/h2h" || url.pathname === "/avm-test/db" || url.pathname === "/avm-test/national" || url.pathname === "/avm-test/live" || url.pathname === "/avm-test/epcfacts" || url.pathname === "/avm-test/dump" || url.pathname === "/avm-test/epcx" || url.pathname === "/avm-test/learn" || url.pathname === "/avm-test/uprn" || url.pathname === "/avm-test/inspire" || url.pathname === "/avm-test/dbprio")) {
       if (env.AVM_TEST_OPEN !== "1" || !env.USAGE) return json({ error: "Not found" }, 404, cors);
       return handleAvmTest(env, url, cors);
     }
@@ -5307,6 +5307,19 @@ async function handleAvmTest(env, url, cors) {
       ex = { done: true, bySale, certs, failed: ex.failed };
       await env.USAGE.put("avmepcx:" + key, JSON.stringify(ex), { expirationTtl: PD_CACHE_TTL });
       return json({ done: true, sales: Object.keys(bySale).length, certs, failed: ex.failed }, 200, cors);
+    }
+    if (url.pathname === "/avm-test/inspire") {
+      // Test only (5 Dec 2026, garden/plot pilot Vincent approved): passes one council's free Land Registry INSPIRE
+      // plot outline file through, so the plot test can read it in the browser (the download site sends no CORS
+      // headers). Only that site's INSPIRE zips; nothing stored.
+      const f = url.searchParams.get("f") || "";
+      if (!/^[A-Za-z_]{3,80}\.zip$/.test(f)) return json({ error: "file" }, 400, cors);
+      const h = {}; const range = request.headers.get("Range"); if (range && /^bytes=\d*-\d*$/.test(range)) h.Range = range;
+      const res = await fetch("https://use-land-property-data.service.gov.uk/datasets/inspire/download/" + f, { headers: h, redirect: "follow" });
+      const oh = new Headers(cors); oh.set("Content-Type", "application/zip");
+      for (const k of ["Content-Length", "Content-Range", "Accept-Ranges"]) { const v = res.headers.get(k); if (v) oh.set(k, v); }
+      oh.set("Access-Control-Expose-Headers", "Content-Length, Content-Range");
+      return new Response(res.body, { status: res.status, headers: oh });
     }
     if (url.pathname === "/avm-test/uprn") {
       // Test only (5 Dec 2026, garden/plot test): each sold home's UPRN from its energy certificate listing, for one
